@@ -55,6 +55,10 @@ from app.core.membership_governor import MembershipGovernor
 from app.learning.corpus_harvester import CorpusHarvester
 from app.learning.knowledge_model import KnowledgeModel
 from app.learning.signal_lifecycle import SignalStatus
+try:
+    from app.sales_copilot.chat_miner import SalesChatMiner
+except Exception:
+    SalesChatMiner = None
 
 
 # Configure logging
@@ -5125,6 +5129,26 @@ class LeadValidator:
         if hasattr(self, 'auto_reply_engine') and self.auto_reply_engine:
             return await self.auto_reply_engine.fallback_loop()
 
+    async def chat_miner_trigger_loop(self):
+        """Listens for Redis trigger `copilot:mine_chats:trigger` to run read-only lead chat mining."""
+        if not SalesChatMiner:
+            logging.warning("Chat Miner module unavailable. Trigger loop disabled.")
+            return
+        logging.info("Chat Miner trigger listener active (Redis key: copilot:mine_chats:trigger).")
+        while not self.shutdown_event.is_set():
+            try:
+                if self.redis_conn and self.redis_conn.get("copilot:mine_chats:trigger") == "1":
+                    self.redis_conn.delete("copilot:mine_chats:trigger")
+                    logging.info("SalesChatMiner: Trigger received! Starting strictly scoped read-only chat mining...")
+                    miner = SalesChatMiner(self.user_client, self.db_helper, self.redis_conn)
+                    summary = await miner.run_mine()
+                    logging.info(f"SalesChatMiner: Run finished -> {summary}")
+            except asyncio.CancelledError:
+                break
+            except Exception as cm_err:
+                logging.error(f"SalesChatMiner trigger loop error: {cm_err}", exc_info=True)
+            await asyncio.sleep(5)
+
 
 
     async def start(self):
@@ -5304,6 +5328,8 @@ class LeadValidator:
             self.channel_hygiene_task = asyncio.create_task(self.channel_hygiene_loop())
             # Start adaptive self-learning loop: mines Tamer's Admin channels for ground-truth patterns
             self.adaptive_learning_task = asyncio.create_task(self.adaptive_learning_loop())
+            # Start read-only Sales Copilot chat miner trigger listener
+            self.chat_miner_task = asyncio.create_task(self.chat_miner_trigger_loop())
         else:
             logging.warning("User client not initialized. Auto-joiner, Campaign dispatcher, Follow-up dispatcher and Auto Dialog Scanner are disabled.")
         
@@ -5359,6 +5385,7 @@ class LeadValidator:
                 getattr(self, 'channel_hygiene_task', None),
                 getattr(self, 'rescan_scheduler_task', None),
                 getattr(self, 'adaptive_learning_task', None),
+                getattr(self, 'chat_miner_task', None),
             ]
             valid_tasks = [t for t in tasks_to_cancel if t and not t.done()]
             for t in valid_tasks:

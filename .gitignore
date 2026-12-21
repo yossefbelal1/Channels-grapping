@@ -72,3 +72,8 @@ deep_audit_results.txt
 report_data.txt
 full_verification_proof.json
 
+# AI Sales Copilot raw private chat dumps (NEVER COMMIT)
+config/copilot/mined_chats_raw.jsonl
+config/copilot/mining_report.json
+config/copilot/*_raw*
+
