@@ -1,0 +1,172 @@
+{
+  "version": "2026-12-22.v1-mined",
+  "source_evidence": "AI-read directly from 463 real substantive Telegram chats (474 matched, 6,173 msgs, 2026-07-12 to 2026-12-19). Zero real wallets/usernames stored here.",
+  "status": "DRAFT_FOR_TAMER_REVIEW",
+  "currency": "USD",
+  "latest_active_offers": {
+    "effective_since": "2026-11-18",
+    "model_note": "Target-based delivery (NOT time-capped): Tamer keeps running the campaign until the agreed real member count is reached, even if it takes longer than 30 days.",
+    "exchange_internal": {
+      "arabic_name": "تبادل إعلاني (داخلي)",
+      "description": "بننشر قناتك في شبكة قنواتنا (+100 قناة فوركس) مقابل نشر كام إعلان من عندنا عندك في اليوم بنظام جدول منظم. الإعلان بيتحذف أوتوماتيك خلال 15 دقيقة بالكتير.",
+      "posting_frequency": "كل ساعة أو ساعتين (ويمكن تقليله لكل 3 ساعات أو 4 مرات/يوم لو العميل تضايق من كثرة الإعلانات).",
+      "auto_delete_minutes": 15,
+      "free_trial_allowed": true,
+      "packages": [
+        {
+          "id": "exchange_starter",
+          "price_usd": 30,
+          "target_members_min": 150,
+          "target_members_max": 200,
+          "notes": "Under strong pushback, Tamer historically flexed volume to 250 members at $30 rather than cutting the $30 price floor."
+        },
+        {
+          "id": "exchange_growth",
+          "price_usd": 50,
+          "target_members_min": 400,
+          "target_members_max": 500,
+          "notes": "Best value anchor vs Meta/TikTok/TON Ads ($100-$300 for same reach)."
+        }
+      ]
+    },
+    "external_posting": {
+      "arabic_name": "نشر خارجي (بدون إعلانات داخل قناتك)",
+      "description": "بننشر قناتك في شبكتنا من غير ما ننزل أي إعلان في قناتك — قناتك بتفضل نظيفة 100%.",
+      "free_trial_allowed": false,
+      "payment_policy": "الدفع مقدم (أو 50% مقدم و50% بعد اكتمال العدد للعملاء الكبار/المترددين بعد ثقة).",
+      "emergency_micro_test_max_members": 20,
+      "packages": [
+        {
+          "id": "external_starter",
+          "price_usd": 50,
+          "target_members_min": 150,
+          "target_members_max": 200
+        },
+        {
+          "id": "external_growth",
+          "price_usd": 90,
+          "target_members_min": 400,
+          "target_members_max": 500
+        }
+      ]
+    },
+    "free_trial": {
+      "duration_days": 7,
+      "label_ar": "فترة تجريبية مجانية لمدة أسبوع (تبادل فقط)",
+      "expected_yield_members": "20-50 عضو (حسب نشاط ومحتوى القناة وظروف السوق)",
+      "applies_only_to": "exchange_internal",
+      "eligibility_rules": [
+        "قناة فوركس / ذهب / تداول / إدارة حسابات حقيقية ونشطة (ليست فارغة تماماً).",
+        "حجم القناة مناسب (القنوات الصغيرة جداً ~300–450 عضو كانت تُحوّل غالباً لدفع مقدم أو تجربة قصيرة جداً 1–2 يوم).",
+        "القناة غير محظورة من الإعلانات وتقبل فكرة التبادل (لو صاحبها رافض أي إعلان داخل قناته -> وجّهه للنشر الخارجي المدفوع).",
+        "الأولوية في طابور النشر دائماً للمشتركين المدفوعين، ثم القنوات التجريبية بنظام جدول."
+      ]
+    },
+    "optional_addons_observed": [
+      {
+        "name": "بوت إرجاع الأعضاء المغادرين (Win-back / Feedback Automation)",
+        "observed_price_usd": "150-300 (project setup, Sep 2026 — pending Tamer confirmation)",
+        "notes": "Reported 6%-11% return rate of leaving members."
+      },
+      {
+        "name": "باقات المظهر (مشاهدات/تفاعل/أعضاء وهمي منفصلة)",
+        "status": "DISCOURAGED_BY_TAMER_IN_NOV_2026",
+        "notes": "Earlier pitched at $20/mo as a strictly separate aesthetic package; in Oct-Nov 2026 Tamer actively advises owners to REMOVE fake views/bots because real traders detect them and leave."
+      }
+    ]
+  },
+  "deprecated_legacy_offers_DO_NOT_PITCH": [
+    {
+      "period": "2026-07-11 to 2026-08-07",
+      "offer": "أول شهر مجاناً بالكامل 0.00$ ثم 30$ شهرياً شامل كل حاجة",
+      "reason": "Deprecated — replaced by 1-week free Exchange trial + target-based packages."
+    },
+    {
+      "period": "2026-08-16 to 2026-10-18",
+      "offer": "نشر خارجي: 30$ لـ 150 عضو / 80$ لـ 350-500 عضو",
+      "reason": "Superseded on 2026-11-18 by External: $50 (150-200) and $90 (400-500)."
+    },
+    {
+      "period": "2026-09-18 to 2026-10-24",
+      "offer": "تجربة مجانية لمدة أسبوعين أو شهر",
+      "reason": "Shortened to 1 week (أسبوع واحد فقط) by Nov 2026."
+    }
+  ],
+  "hard_price_floor": {
+    "status": "PLACEHOLDER_PENDING_TAMER_CONFIRMATION",
+    "exchange_min_usd": 30,
+    "external_min_usd": 50,
+    "rule": "NEVER discount below $30 for Exchange or $50 for External without Tamer's explicit approval. If lead counter-offers lower (e.g. $20), hold the price floor and offer slightly higher member volume or a clear value comparison vs TON/Meta Ads."
+  },
+  "operational_workflow": {
+    "step_1_public_channel_audit": {
+      "trigger": "Lead replies positively after Message #2 (4 proof photos) or asks for trial/details.",
+      "action": "Ask for the channel link ('ابعتلي قناة حضرتك أشوفها الأول'). Once joined ('تم الانضمام'), check: (a) Forex/Gold niche fit, (b) real views-to-subscribers ratio (spot fake subs), (c) content quality (analyses vs raw spam).",
+      "private_channel_tip": "Public channels are accepted, BUT Tamer explicitly recommends switching to a **Private Channel** ('الخاصة أحسن بتزود العدد أكتر') unless the channel is actively running Telegram Ads."
+    },
+    "step_2_trial_or_paid_routing": {
+      "if_wants_no_ads_in_channel": "Route directly to External Posting ($50 / 150-200 or $90 / 400-500) — Upfront payment (no free trial).",
+      "if_channel_active_and_open_to_exchange": "Offer 1-week Free Exchange Trial (expected 20-50 real members), set expectations clearly upfront (scheduled rotation / evaluate at end of week).",
+      "if_channel_empty_or_very_small": "Advise posting real before/after analyses first; if <~400 members, prefer upfront starter package ($30) over free trial."
+    },
+    "step_3_admin_onboarding": {
+      "when": "Happens immediately after joining the channel (BOTH before Free Trial AND after Paid agreement).",
+      "permissions_exchange": "Admin with **Post & Delete ONLY** ('ارفعني أدمن وافتح عني النشر والمسح فقط'). Explain why: automated bot posts/deletes ads in 15 min + creates Tamer's own named tracking link so the owner monitors exact member count.",
+      "permissions_external": "Admin with **ALL permissions DISABLED (including Posting)** ('اقفل عني كل الصلاحيات حتى النشر — محتاج أدمن فقط عشان السيستم يعمل لينك تتبع ويقرأ الإحصائيات').",
+      "trust_reassurance": "Share Tamer's network folder link (~50 channels already under his admin) + confirm zero control over members/settings/channel deletion."
+    },
+    "step_4_paid_transition_and_closing": {
+      "default_payment": "100% upfront via Binance Pay ID or USDT (TRC20/BEP20) — injected ONLY by action_hydrator.py from .env, never by LLM.",
+      "trust_fallback": "If high-value lead fears scam, allow **50% upfront + 50% on target completion** (requires Tamer approval in Copilot Mode).",
+      "refund_safety_net_observed": "Optionally reassure serious leads that first 2 days support refund/review if needed (confirm with Tamer).",
+      "payment_verify": "On receipt screenshot / 'حولت', move to PAYMENT_VERIFY and alert Tamer immediately. Never self-confirm payment."
+    }
+  },
+  "payment_and_admin_placeholders": {
+    "binance_template_env": "BINANCE_PAYMENT_TEMPLATE",
+    "admin_exchange_template_env": "ADMIN_REQUEST_EXCHANGE_TEMPLATE",
+    "admin_external_template_env": "ADMIN_REQUEST_EXTERNAL_TEMPLATE",
+    "network_folder_link_env": "TAMER_ADDLIST_URL"
+  },
+  "observed_canned_templates_active": {
+    "msg_1_greeting": "السلام عليكم / أهلاً بك، السلام عليكم ورحمة الله",
+    "msg_2_photo_pitch": "محتاج مدير اعلانات؟؟؟. شغلي تبادل اعلاني استهداف اعضاء يخصوا مجال قناتك.\nفيه ---فترة تجريبية مجانا--- للتاكد من شغلي\nو دي بعض صور نمو قنواتنا",
+    "rate_card_latest_nov_2026": "السلام عليكم ورحمة الله وبركاته\nانا تامر معلن تبادل اقدر امنحك اعضاء حقيقين مهتمين بالتداول و ادارة الحسابات\n\nتبادل\n30$ 150-200 عضو\n50$ 400-500 عضو\n\nنشر خارجي\n50$ 150-200 عضو\n90$ 400-500 عضو\n\nالفترة المجانية اسبوع (تبادل فقط).\nلو حابب نبدء شغل مع بعض عرفني و نبدء ان شاء الله",
+    "win_win_pitch": "الفكرة كلها اننا بنكمل بعض. انا من مصلحتي اجبلك أعضاء تستفاد و تكسب من وراهم علشان نستمر شغل مع بعض و اعتبر قناتك دخل لي ثابت — فاهم فالمصلحة مشتركة كدة كدة.",
+    "value_explainer": "الفكرة ببساطة: أنا بمسك لك جانب الإعلانات والترويج لقناتك بالكامل؛ بننشر قناتك في شبكة قنوات فوركس وتداول نشطة (+100 قناة)، وده بيدخلك أعضاء حقيقيين مهتمين بمجالك مش مجرد أرقام. ابعتلي رابط قناتك نشوفها ونبدأ التجربة المجانية أسبوع إن شاء الله."
+  },
+  "objection_playbooks": [
+    {
+      "objection": "أعضاء وهميين / بوتات / رشق؟",
+      "winning_angle": "Direct denial + opt-in mechanism ('كله حقيقي بيدخلوا بإرادتهم من النشر في شبكتي') + folder proof + Win-Win anchor."
+    },
+    {
+      "objection": "السعر غالي / غيرك أرخص",
+      "winning_angle": "Anchor against Meta/TikTok/TON Ads ($100-$300 for 600 leads vs $50) + quality warning ('أرخص من كده كله وهمي') + hold $30/$50 floor."
+    },
+    {
+      "objection": "خايف أرفعك أدمن / اشتغل بدون أدمن",
+      "winning_angle": "Explain minimum permissions (Post+Delete only for Exchange; ZERO permissions for External) + named tracking invite link + 50-channel folder proof."
+    },
+    {
+      "objection": "الإعلانات كتير على القناة / الأعضاء بتخرج",
+      "winning_angle": "Note auto-delete within 15 min + offer posting cap (every 3h / 4x daily) OR upsell cleanly to External Posting (zero ads in their channel)."
+    },
+    {
+      "objection": "الدفع بعد ما تخلص / اشتغل ببلاش الأول (نشر خارجي)",
+      "winning_angle": "Empathize with scam fear, hold firm upfront rule for External, offer Exchange 1-week free trial OR 50/50 split on big orders."
+    },
+    {
+      "objection": "هتكسبني / هتضمنلي يشتركوا VIP؟",
+      "winning_angle": "Anti-hype honesty: 'أنا بضمن وصول قناتك لمتداولين حقيقيين، وتحويلهم لعملاء يعتمد على شغلك وعرضك — إحنا بنكمل بعض.'"
+    },
+    {
+      "objection": "لسه ما دخلش أعضاء / بطيء",
+      "winning_angle": "Transparent rotation explanation ('شغال بنظام جدول عشان ما أظلمكش') + evaluate at end of the full week."
+    },
+    {
+      "objection": "مش مهتم / لا شكراً",
+      "winning_angle": "Zero pressure: optional single polite Win-Win check if soft ('مش دلوقتي'), immediate respectful exit if firm ('بالتوفيق يغالي 🤝')."
+    }
+  ]
+}
