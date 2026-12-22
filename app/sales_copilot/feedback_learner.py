@@ -4,6 +4,7 @@ Self-learning persistence ledger (`ai_reply_feedback`), correction selector,
 metrics calculator, and `/distill` Markdown reporter.
 """
 
+import json
 import logging
 from typing import Any, Dict, List, Optional
 from psycopg2.extras import RealDictCursor
@@ -77,10 +78,12 @@ class FeedbackLearner:
         cached_tokens: int = 0,
         output_tokens: int = 0,
         estimated_cost_usd: float = 0.0,
+        referral_payload: Optional[Dict[str, Any]] = None,
     ) -> int:
         conn = self._get_conn()
         opt = lambda i: options[i] if i < len(options) else {"text": "", "action_tag": "NONE", "should_pin": False}
         o1, o2, o3 = opt(0), opt(1), opt(2)
+        ref_json = json.dumps(referral_payload, ensure_ascii=False) if referral_payload is not None else None
 
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
             cur.execute(
@@ -92,7 +95,8 @@ class FeedbackLearner:
                     option_2, option_2_action, option_2_pin,
                     option_3, option_3_action, option_3_pin,
                     guardrail_warning, decision,
-                    model_used, thinking_level, input_tokens, cached_tokens, output_tokens, estimated_cost_usd
+                    model_used, thinking_level, input_tokens, cached_tokens, output_tokens, estimated_cost_usd,
+                    referral_payload
                 )
                 VALUES (
                     %s, %s, %s, %s, %s,
@@ -101,7 +105,8 @@ class FeedbackLearner:
                     %s, %s, %s,
                     %s, %s, %s,
                     %s, 'pending',
-                    %s, %s, %s, %s, %s, %s
+                    %s, %s, %s, %s, %s, %s,
+                    %s
                 )
                 RETURNING id;
                 """,
@@ -114,6 +119,7 @@ class FeedbackLearner:
                     guardrail_warning or None,
                     model_used, thinking_level,
                     int(input_tokens), int(cached_tokens), int(output_tokens), float(estimated_cost_usd),
+                    ref_json,
                 ),
             )
             fid = int(_col(cur.fetchone(), "id"))
@@ -482,7 +488,7 @@ class FeedbackLearner:
                 """
                 SELECT lc.*, l.channel_username
                 FROM lead_conversations lc
-                LEFT JOIN leads l ON l.id = lc.lead_id
+                LEFT JOIN leads l ON l.id = COALESCE(lc.lead_id, lc.inherited_lead_id)
                 ORDER BY lc.updated_at DESC, lc.id DESC
                 LIMIT %s;
                 """,

@@ -69,6 +69,16 @@ _UNVERIFIED_GUARANTEE_RE = re.compile(
     re.IGNORECASE,
 )
 
+_AWKWARD_ADMIN_PHRASE_RE = re.compile(r"ابعتلي\s+[أا]رفعني", re.IGNORECASE)
+
+
+def clean_awkward_admin_phrasing(text: str) -> str:
+    """Fix stitched 'ابعتلي ارفعني أدمن' artifacts cleanly into 'ارفعني أدمن'."""
+    if not text:
+        return text
+    cleaned = re.sub(r"ابعتلي\s+(?=[أا]رفعني)", "", text)
+    return re.sub(r"[ \t]{2,}", " ", cleaned).strip()
+
 
 @dataclass
 class ValidationResult:
@@ -167,6 +177,9 @@ class ActionHydrator:
         if _UNVERIFIED_GUARANTEE_RE.search(text):
             res.warnings.append("وعد ضمان أرقام غير متحقق منه في نص الرد")
             res.is_safe_for_autopilot = False
+
+        if _AWKWARD_ADMIN_PHRASE_RE.search(text):
+            res.warnings.append("صياغة غير طبيعية: ابعتلي ارفعني (استخدم ارفعني أدمن مباشرة)")
 
         return res
 

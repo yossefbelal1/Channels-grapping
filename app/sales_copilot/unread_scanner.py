@@ -152,7 +152,7 @@ class UnreadLeadScanner:
                            l.vip, l.account_management, l.subscription, l.gold_score,
                            EXTRACT(EPOCH FROM (NOW() - lc.last_outbound_at)) / 3600.0 AS hours_since_out
                     FROM lead_conversations lc
-                    LEFT JOIN leads l ON l.id = lc.lead_id
+                    LEFT JOIN leads l ON l.id = COALESCE(lc.lead_id, lc.inherited_lead_id)
                     WHERE (
                         COALESCE(lc.last_outbound_message_id, 0) > COALESCE(lc.last_inbound_message_id, 0)
                         OR (lc.last_outbound_message_id IS NULL AND lc.last_message_sender = 'outbound')
@@ -162,7 +162,7 @@ class UnreadLeadScanner:
                       AND COALESCE(lc.followup_count, 0) < 2
                       AND UPPER(COALESCE(lc.stage, '')) NOT IN (
                           'REJECTED', 'DECLINED', 'DO_NOT_CONTACT',
-                          'CLOSED_WON', 'CLOSED_PAID', 'ADMIN_GRANTED'
+                          'CLOSED_WON', 'CLOSED_PAID', 'ADMIN_GRANTED', 'REFERRED_TO_OWNER'
                       )
                     ORDER BY lc.last_outbound_at ASC
                     LIMIT %s;
@@ -257,7 +257,7 @@ class UnreadLeadScanner:
                        l.outreach_priority, l.outreach_priority_score,
                        l.vip, l.account_management, l.subscription, l.gold_score
                 FROM lead_conversations lc
-                LEFT JOIN leads l ON l.id = lc.lead_id;
+                LEFT JOIN leads l ON l.id = COALESCE(lc.lead_id, lc.inherited_lead_id);
                 """
             )
             for r in cur.fetchall():
@@ -266,7 +266,7 @@ class UnreadLeadScanner:
                 tg_id = _col(d, "telegram_user_id")
                 uname = str(_col(d, "contact_username") or "").strip().lstrip("@").lower()
                 stage = str(_col(d, "stage") or "").upper()
-                if stage in ("CLOSED_WON", "DECLINED", "ADMIN_GRANTED"):
+                if stage in ("CLOSED_WON", "DECLINED", "ADMIN_GRANTED", "REFERRED_TO_OWNER"):
                     if tg_id:
                         excluded_ids.add(int(tg_id))
                     if uname:

@@ -7,7 +7,7 @@ and sends nuanced/objection turns to Gemini Helium ('low' or 'medium').
 
 import re
 from dataclasses import dataclass
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from app.sales_copilot.playbooks import get_playbook_snippet, pinned_templates
 from app.sales_copilot.styles import detect_language, get_style_module
@@ -66,6 +66,111 @@ _TRIAL_PATTERNS = (
 )
 
 _CHANNEL_LINK_PATTERN = r"(?:https?://)?t\.me/[A-Za-z0-9_+/]+"
+
+_REFERRAL_CUE_PATTERNS = (
+    r"تواصل\s*خاص",
+    r"تواصل\s*(?:مع|ويا)",
+    r"كلم\s*(?:ال|ده|هذا|@)?",
+    r"المدير",
+    r"المالك",
+    r"ال[أا]دمن",
+    r"ال[إا]دارة",
+    r"المس[ؤئ]ول",
+    r"صاحب\s*القناة",
+    r"راسل",
+    r"(?:على|ع)\s*الخاص",
+    r"\bdm\b",
+    r"\bcontact\b",
+    r"\bowner\b",
+    r"\badmin\b",
+    r"\bmanager\b",
+    r"reach\s*out",
+)
+
+_REFERRAL_HANDLE_RE = re.compile(
+    r"(?:@([A-Za-z][A-Za-z0-9_]{3,31})|(?:https?://)?t\.me/([A-Za-z][A-Za-z0-9_]{3,31})(?![A-Za-z0-9_/+]))",
+    re.IGNORECASE,
+)
+
+_REFERRAL_SKIP_HANDLES = {
+    "tamerchatmang_ads_bot",
+    "joinchat",
+    "addlist",
+    "share",
+    "proxy",
+    "socks",
+}
+
+
+def detect_owner_referral(
+    text: str,
+    self_handle: str = "tamerads1",
+    channel_username: Optional[str] = None,
+    current_stage: str = "",
+    recent_messages: Optional[List[Dict[str, Any]]] = None,
+) -> Optional[Dict[str, Any]]:
+    """
+    Pre-Scrub Owner/Manager Referral Detector.
+    Must run BEFORE PIIScrubber masks @username / t.me/<user> links.
+    Catches merged turns ('@AYMAN5600\\nتواصل خاص') AND split consecutive lead bubbles.
+    """
+    combined = (text or "").strip()
+    cue_in_text = _matches_any(combined, _REFERRAL_CUE_PATTERNS)
+
+    # Also stitch the immediately preceding consecutive inbound lead messages
+    # so split bubbles ('@AYMAN5600' then 'تواصل خاص') are always caught together.
+    if recent_messages:
+        tail_lead: List[str] = []
+        for m in reversed(recent_messages):
+            role = str(m.get("sender_role") or m.get("role") or "").lower()
+            if role not in ("lead", "user", "client", "inbound"):
+                break
+            mt = str(m.get("content_text") or m.get("text") or "").strip()
+            if mt:
+                tail_lead.append(mt)
+            if len(tail_lead) >= 3:
+                break
+        if tail_lead:
+            stitched = "\n".join(reversed(tail_lead))
+            if combined and combined not in stitched:
+                combined = stitched + "\n" + combined
+            elif not combined:
+                combined = stitched
+
+    if not combined:
+        return None
+
+    # Ignore private invite links explicitly (t.me/+... / joinchat)
+    excluded = set(_REFERRAL_SKIP_HANDLES)
+    if self_handle:
+        excluded.add(self_handle.strip().lstrip("@").lower())
+    if channel_username:
+        excluded.add(channel_username.strip().lstrip("@").lower())
+
+    candidate_handle: Optional[str] = None
+    for m in _REFERRAL_HANDLE_RE.finditer(combined):
+        raw_h = (m.group(1) or m.group(2) or "").strip()
+        low_h = raw_h.lower()
+        if not low_h or low_h in excluded:
+            continue
+        candidate_handle = raw_h
+        break
+
+    if not candidate_handle:
+        return None
+
+    cue_matched = cue_in_text or _matches_any(combined, _REFERRAL_CUE_PATTERNS)
+    residual_words = re.sub(r"https?://\S+|t\.me/\S+|@[A-Za-z0-9_]+", "", combined, flags=re.IGNORECASE).strip().split()
+    stage_up = str(current_stage or "").upper()
+    is_standalone = len(residual_words) <= 3 and stage_up in ("", "POST_OFFER", "PITCH_SENT", "INQUIRY")
+
+    if cue_matched or is_standalone:
+        return {
+            "referred_handle": candidate_handle,
+            "cue_matched": bool(cue_matched),
+            "combined_text": combined,
+        }
+    return None
 
 
 def _matches_any(text: str, patterns: tuple) -> bool:

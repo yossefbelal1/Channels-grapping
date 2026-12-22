@@ -21,6 +21,7 @@ STAGE_LABELS: Dict[str, str] = {
     "PAYMENT_VERIFY": "🔎 مراجعة إيصال",
     "ADMIN_PENDING": "🔑 بانتظار الأدمن",
     "ADMIN_GRANTED": "👑 تم رفعك أدمن!",
+    "REFERRED_TO_OWNER": "🤝 تم التحويل للمالك",
     "CLOSED_WON": "🏆 عميل حالي",
     "DECLINED": "🚫 غير مهتم",
     "DO_NOT_CONTACT": "⛔ عدم تواصل (DNC)",
@@ -35,6 +36,8 @@ ACTION_BADGES: Dict[str, str] = {
     "SEND_NETWORK_FOLDER": "📂 مجلد",
     "ALERT_TAMER_PAYMENT": "🔎 مراجعة دفع",
     "MARK_DECLINED": "🚫 إغلاق",
+    "REFERRAL_SUPPORT_THANKS": "🙏 شكر الدعم",
+    "REFERRAL_OWNER_OPENER": "📩 افتتاحية المالك",
 }
 
 OPTION_TITLES = (
@@ -353,6 +356,83 @@ def build_suggestion_keyboard(
             {"text": "💰 تأكيد استلام الدفع", "callback_data": f"sc:payok:{feedback_id}"},
             {"text": "🏁 إغلاق كعميل حالي", "callback_data": f"sc:closewon:{feedback_id}"},
         ])
+    if unread_next_idx is not None:
+        rows.append([
+            {"text": "⏭️ تخطي للعميل التالي", "callback_data": f"sc:unread:skip:{unread_next_idx - 1}"},
+        ])
+    return {"inline_keyboard": rows}
+
+
+def render_referral_handoff_card(
+    lead_label: str,
+    referred_handle: str,
+    status_badge_ar: str,
+    can_message_owner: bool,
+    incoming_text: str,
+    support_reply: str,
+    referred_owner_opener: str,
+    coach_tip: str = "",
+    guardrail_warning: str = "",
+    channel_username: Optional[str] = None,
+    channel_audit_badge: Optional[str] = None,
+    lead_intel_badge: Optional[str] = None,
+    progress_label: Optional[str] = None,
+    model_used: Optional[str] = None,
+    dry_run: bool = True,
+) -> str:
+    mode_badge = f"⚡ {esc(model_used)}" if model_used else "🧠 Gemini"
+    dry_tag = " · 🟡 تجريبي" if dry_run else " · 🟢 LIVE"
+    prog_part = f" [{esc(progress_label)}]" if progress_label else ""
+    ch_part = f" (<code>@{esc(channel_username.lstrip('@'))}</code>)" if channel_username else ""
+    clean_ref = esc(str(referred_handle or "").strip().lstrip("@"))
+
+    lines = [
+        f"<b>🤝 إحالة لمالك/مدير القناة — {esc(lead_label)}{prog_part}</b>{ch_part}",
+        f"{stage_label('REFERRED_TO_OWNER')}  |  {mode_badge}{dry_tag}",
+        "━━━━━━━━━━━━━━━━━━",
+    ]
+    if lead_intel_badge:
+        lines.append(f"💎 <b>{esc(lead_intel_badge, 220)}</b>")
+    if channel_audit_badge:
+        lines.append(f"📊 <b>فحص القناة (موروث للمالك):</b> {esc(channel_audit_badge, 160)}")
+    lines.append(f"👤 <b>الحساب المحوَّل إليه:</b> <code>@{clean_ref}</code> — {esc(status_badge_ar, 120)}")
+    lines.append(f"<b>📩 رسالة الدعم:</b>\n<blockquote>{esc(incoming_text, 280)}</blockquote>")
+    if guardrail_warning:
+        lines.append(f"<b>{esc(guardrail_warning)}</b>")
+    if coach_tip:
+        lines.append(f"💡 <b>نصيحة البيع:</b> {esc(coach_tip, 220)}")
+    lines.append("")
+    lines.append(f"<b>1️⃣ شكر الدعم (يُرسل للدعم):</b>\n<blockquote>{esc(support_reply, 260)}</blockquote>")
+    if can_message_owner:
+        lines.append(f"<b>2️⃣ أول رسالة لـ @{clean_ref} (يُرسل للمالك):</b>\n<blockquote>{esc(referred_owner_opener, 420)}</blockquote>")
+    else:
+        lines.append(f"<b>2️⃣ مراسلة @{clean_ref}:</b> <i>⛔ محجوبة تلقائياً — {esc(status_badge_ar, 120)}</i>")
+
+    if dry_run:
+        lines.append("\n<i>🟡 وضع تجريبي (DRY_RUN): الضغط يُحاكي الجدولة فقط بدون إرسال فعلي.</i>")
+    else:
+        lines.append("\n<i>🗓️ عند الاعتماد تُجدوَل الرسائل في الطابور الآمن (1–3 دقائق بين كل محادثة).</i>")
+    return "\n".join(lines)
+
+
+def build_referral_handoff_keyboard(
+    feedback_id: int,
+    can_message_owner: bool = True,
+    dry_run: bool = True,
+    unread_next_idx: Optional[int] = None,
+) -> Dict[str, Any]:
+    tag = "🧪 تجريب: " if dry_run else "🚀 "
+    rows: List[List[Dict[str, str]]] = []
+    if can_message_owner:
+        rows.append([{"text": f"{tag}اعتماد (شكر الدعم + مراسلة المالك)", "callback_data": f"sc:ref_both:{feedback_id}"}])
+        rows.append([{"text": "📩 مراسلة المالك فقط", "callback_data": f"sc:ref_owner:{feedback_id}"}])
+    else:
+        rows.append([{"text": "🙏 شكر الدعم فقط (بدون مراسلة الهدف)", "callback_data": f"sc:ref_sup_only:{feedback_id}"}])
+    rows.append([
+        {"text": "🔄 اقتراح بديل", "callback_data": f"sc:alt:{feedback_id}"},
+        {"text": "✏️ تعديل", "callback_data": f"sc:edit:{feedback_id}"},
+        {"text": "❌ رفض", "callback_data": f"sc:reject:{feedback_id}"},
+    ])
     if unread_next_idx is not None:
         rows.append([
             {"text": "⏭️ تخطي للعميل التالي", "callback_data": f"sc:unread:skip:{unread_next_idx - 1}"},

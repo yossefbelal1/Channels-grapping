@@ -814,6 +814,190 @@ class TestV25Hardening(unittest.IsolatedAsyncioTestCase):
         self.assertIn("REJECTED", q_up)
         self.assertIn("DO_NOT_CONTACT", q_up)
 
+    def test_referral_detector_catches_username_and_tawasol_khas(self):
+        from app.sales_copilot.intent_router import detect_owner_referral
+        from app.sales_copilot.action_hydrator import clean_awkward_admin_phrasing
+
+        # Merged turn (@AYMAN5600 + تواصل خاص)
+        hit = detect_owner_referral(
+            "@AYMAN5600\nتواصل خاص",
+            channel_username="abtal_gold",
+            current_stage="PITCH_SENT",
+        )
+        self.assertIsNotNone(hit)
+        self.assertEqual(hit["referred_handle"], "AYMAN5600")
+        self.assertTrue(hit["cue_matched"])
+
+        # Split consecutive bubbles (@AYMAN5600 then تواصل خاص)
+        hit_split = detect_owner_referral(
+            "تواصل خاص",
+            channel_username="abtal_gold",
+            current_stage="PITCH_SENT",
+            recent_messages=[
+                {"sender_role": "tamer_human", "content_text": "محتاج مدير اعلانات؟"},
+                {"sender_role": "lead", "content_text": "@AYMAN5600"},
+            ],
+        )
+        self.assertIsNotNone(hit_split)
+        self.assertEqual(hit_split["referred_handle"], "AYMAN5600")
+
+        # Brain masks raw @AYMAN5600 as [REFERRED_OWNER] before sending to Gemini
+        brain = GeminiSalesBrain(config_store=CopilotConfigStore())
+        dec = brain.router.route("@AYMAN5600\nتواصل خاص")
+        sys_inst, contents, _, _ = brain.build_multiturn_payload(
+            decision=dec,
+            current_stage="PITCH_SENT",
+            latest_lead_message="@AYMAN5600\nتواصل خاص",
+            recent_messages=[{"sender_role": "lead", "content_text": "@AYMAN5600\nتواصل خاص"}],
+            turn_mode="owner_referral_handoff",
+            referred_handle="AYMAN5600",
+            channel_known_from_leads=True,
+        )
+        self.assertIn("TURN_MODE=owner_referral_handoff", sys_inst)
+        self.assertNotIn("AYMAN5600", sys_inst)
+        self.assertNotIn("AYMAN5600", str(contents))
+        self.assertIn("[REFERRED_OWNER]", str(contents))
+
+        # Bonus cleanup: awkward "ابعتلي ارفعني أدمن" phrasing
+        self.assertEqual(clean_awkward_admin_phrasing("ابعتلي ارفعني أدمن"), "ارفعني أدمن")
+        hyd = ActionHydrator(CopilotConfigStore())
+        r_awk = hyd.validate_text("تمام ابعتلي ارفعني أدمن وهبدأ فوراً")
+        self.assertTrue(any("ابعتلي ارفعني" in w for w in r_awk.warnings))
+
+    def test_referral_skips_channel_bot_or_dnc_target(self):
+        class FakeChannel:
+            id = 111
+            broadcast = True
+            megagroup = False
+            bot = False
+
+        class FakeBot:
+            id = 222
+            broadcast = False
+            megagroup = False
+            bot = True
+
+        class FakeUser:
+            id = 333
+            broadcast = False
+            megagroup = False
+            bot = False
+
+        async def _run():
+            support_conv = {"id": 10, "lead_id": "lead-uuid-123", "channel_username": "abtal_gold"}
+
+            # (a) Channel -> blocked
+            client_ch = MagicMock()
+            client_ch.get_entity = AsyncMock(return_value=FakeChannel())
+            eng_ch = SalesCopilotEngine(user_client=client_ch, redis_conn=None, db_conn=None)
+            res_ch = await eng_ch.resolve_and_validate_referral("some_channel", support_conv)
+            self.assertFalse(res_ch["can_message_owner"])
+            self.assertEqual(res_ch["target_status"], "not_a_user_channel")
+
+            # (b) Bot -> blocked
+            client_bot = MagicMock()
+            client_bot.get_entity = AsyncMock(return_value=FakeBot())
+            eng_bot = SalesCopilotEngine(user_client=client_bot, redis_conn=None, db_conn=None)
+            res_bot = await eng_bot.resolve_and_validate_referral("some_support_bot", support_conv)
+            self.assertFalse(res_bot["can_message_owner"])
+            self.assertEqual(res_bot["target_status"], "not_a_user_bot")
+
+            # (c) DNC target -> blocked
+            fake_redis = MagicMock()
+            fake_redis.sismember.side_effect = lambda k, v: v in ("dnc_owner", "333")
+            client_dnc = MagicMock()
+            client_dnc.get_entity = AsyncMock(return_value=FakeUser())
+            eng_dnc = SalesCopilotEngine(user_client=client_dnc, redis_conn=fake_redis, db_conn=None)
+            res_dnc = await eng_dnc.resolve_and_validate_referral("dnc_owner", support_conv)
+            self.assertFalse(res_dnc["can_message_owner"])
+            self.assertEqual(res_dnc["target_status"], "dnc_or_rejected")
+
+            # Attempting sc:ref_both on blocked target must NEVER call outbox.enqueue
+            eng_ch.learner = MagicMock()
+            eng_ch.learner.get_card.return_value = {
+                "id": 77,
+                "conversation_id": 10,
+                "option_1": "شكراً",
+                "option_2": "أهلاً",
+                "referral_payload": res_ch,
+            }
+            eng_ch.get_conversation_by_id = MagicMock(return_value=support_conv)
+            eng_ch.outbox = MagicMock()
+            eng_ch.control_bot = MagicMock()
+            eng_ch.control_bot.send_message = AsyncMock()
+            await eng_ch._handle_bot_callback("sc:ref_both:77", {"message": {"message_id": 1, "chat": {"id": 999}}})
+            eng_ch.outbox.enqueue.assert_not_called()
+
+        asyncio.run(_run())
+
+    def test_referral_approval_links_audited_channel_to_new_owner_conversation(self):
+        async def _run():
+            support_conv = {
+                "id": 10,
+                "lead_id": "lead-uuid-123",
+                "telegram_user_id": 555111,
+                "contact_username": "abtal_support",
+                "channel_username": "abtal_gold",
+                "stage": "PITCH_SENT",
+            }
+            ref_payload = {
+                "referred_handle": "AYMAN5600",
+                "referred_user_id": 99887766,
+                "target_status": "valid_new_user",
+                "can_message_owner": True,
+                "status_badge_ar": "✅ حساب شخصي جديد",
+                "inherited_lead_id": "lead-uuid-123",
+                "channel_username": "abtal_gold",
+                "support_conv_id": 10,
+                "support_reply": "تسلم يغالي، هتواصل مع المدير دلوقتي 🤝",
+                "referred_owner_opener": "السلام عليكم يغالي، فريق الدعم في قناتك حولني لحضرتك، شوفت نشاط قناتكم وحابب نبدأ تجربة تبادل 🤝",
+            }
+            eng = SalesCopilotEngine(user_client=MagicMock(), redis_conn=None, db_conn=None)
+            eng.learner = MagicMock()
+            eng.learner.get_card.return_value = {
+                "id": 88,
+                "conversation_id": 10,
+                "decision": "pending",
+                "option_1": ref_payload["support_reply"],
+                "option_2": ref_payload["referred_owner_opener"],
+                "referral_payload": ref_payload,
+            }
+            eng.learner.claim_card_atomic.return_value = True
+            eng.get_conversation_by_id = MagicMock(return_value=support_conv)
+            eng.update_conversation = MagicMock()
+            eng.create_or_link_referred_owner_conversation = MagicMock(return_value={
+                "id": 42,
+                "telegram_user_id": 99887766,
+                "contact_username": "AYMAN5600",
+                "inherited_lead_id": "lead-uuid-123",
+                "referred_from_conv_id": 10,
+                "channel_username": "abtal_gold",
+            })
+            eng.outbox = MagicMock()
+            eng.outbox.enqueue.side_effect = [
+                {"id": 101, "queue_position": 1, "eta_seconds": 60, "duplicate": False},
+                {"id": 102, "queue_position": 2, "eta_seconds": 180, "duplicate": False},
+            ]
+            eng.control_bot = MagicMock()
+            eng.control_bot.sync_card_messages = AsyncMock()
+
+            await eng._handle_bot_callback("sc:ref_both:88", {"message": {"message_id": 5, "chat": {"id": 378431580}}})
+
+            eng.update_conversation.assert_called_once_with(10, stage="REFERRED_TO_OWNER")
+            eng.create_or_link_referred_owner_conversation.assert_called_once()
+            self.assertEqual(eng.create_or_link_referred_owner_conversation.call_args[0][0]["inherited_lead_id"], "lead-uuid-123")
+            self.assertEqual(eng.outbox.enqueue.call_count, 2)
+            sup_call = eng.outbox.enqueue.call_args_list[0].kwargs
+            own_call = eng.outbox.enqueue.call_args_list[1].kwargs
+            self.assertEqual(sup_call["conversation_id"], 10)
+            self.assertEqual(sup_call["idempotency_key"], "fb:88:sup")
+            self.assertEqual(own_call["conversation_id"], 42)
+            self.assertEqual(own_call["contact_username"], "AYMAN5600")
+            self.assertEqual(own_call["telegram_user_id"], 99887766)
+            self.assertEqual(own_call["idempotency_key"], "fb:88:own")
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

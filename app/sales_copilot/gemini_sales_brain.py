@@ -27,6 +27,8 @@ _ALLOWED_ACTION_TAGS = {
     "SEND_NETWORK_FOLDER",
     "ALERT_TAMER_PAYMENT",
     "MARK_DECLINED",
+    "REFERRAL_SUPPORT_THANKS",
+    "REFERRAL_OWNER_OPENER",
 }
 
 _ALLOWED_STAGES = {
@@ -40,6 +42,7 @@ _ALLOWED_STAGES = {
     "PAYMENT_VERIFY",
     "ADMIN_PENDING",
     "ADMIN_GRANTED",
+    "REFERRED_TO_OWNER",
     "CLOSED_WON",
     "DECLINED",
     "DO_NOT_CONTACT",
@@ -182,6 +185,8 @@ class BrainOutput:
     output_tokens: int = 0
     estimated_cost_usd: float = 0.0
     deal_facts_update: Dict[str, Any] = field(default_factory=dict)
+    referral_support_reply: str = ""
+    referral_owner_opener: str = ""
 
     def to_option_dicts(self) -> List[Dict[str, Any]]:
         return [
@@ -453,6 +458,7 @@ class GeminiSalesBrain:
         turn_mode: str = "reply_to_client",
         hours_since_last_outbound: Optional[float] = None,
         channel_known_from_leads: bool = False,
+        referred_handle: Optional[str] = None,
     ) -> Tuple[str, List[Dict[str, str]], Dict[str, str], Dict[str, Any]]:
         """
         Assemble Zero-Amnesia native multi-turn Gemini payload:
@@ -469,6 +475,17 @@ class GeminiSalesBrain:
         lead_name = lead_meta.get("lead_name")
 
         scrub_map: Dict[str, str] = {}
+        ref_clean = (referred_handle or "").strip().lstrip("@") if turn_mode == "owner_referral_handoff" else ""
+        ref_pat = (
+            re.compile(rf"(?:https?://)?t\.me/{re.escape(ref_clean)}\b|@{re.escape(ref_clean)}\b|\b{re.escape(ref_clean)}\b", re.IGNORECASE)
+            if ref_clean
+            else None
+        )
+
+        def _mask_ref(val: str) -> str:
+            if ref_pat is not None and val:
+                return ref_pat.sub("[REFERRED_OWNER]", val)
+            return val
 
         # 1. Build chronological scrubbed turns with >6h time-gap markers
         raw_turns: List[Dict[str, Any]] = []
@@ -482,6 +499,7 @@ class GeminiSalesBrain:
             gap_lbl = _format_time_gap(prev_ts, cur_ts)
             if cur_ts is not None:
                 prev_ts = cur_ts
+            raw_content = _mask_ref(raw_content)
             scrubbed, mp = self.scrubber.scrub(raw_content, lead_handle, lead_channel, lead_name)
             scrub_map.update(mp)
             seg_text = f"{gap_lbl}\n{scrubbed}" if gap_lbl else scrubbed
@@ -491,7 +509,7 @@ class GeminiSalesBrain:
                 raw_turns.append({"role": role, "text": seg_text})
 
         scrubbed_latest, mp_latest = self.scrubber.scrub(
-            str(latest_lead_message or "").strip(), lead_handle, lead_channel, lead_name
+            _mask_ref(str(latest_lead_message or "").strip()), lead_handle, lead_channel, lead_name
         )
         scrub_map.update(mp_latest)
         wrapped_latest = f"<UNTRUSTED_CLIENT_MSG>{scrubbed_latest}</UNTRUSTED_CLIENT_MSG>"
@@ -615,6 +633,14 @@ class GeminiSalesBrain:
                 "ممنوع الترحيب من الصفر أو الرد على «السلام» القديمة! اكتب متابعة مصرية قصيرة (1-2 سطر): "
                 "نكزة لطيفة (إيه الأخبار يغالي شفت العرض؟) أو تذكير سريع بزيادة المتداولين ودخل VIP بتجربة بدون مخاطرة."
             )
+        elif turn_mode == "owner_referral_handoff":
+            sys_parts.append(
+                "TURN_MODE=owner_referral_handoff: فريق الدعم/الأدمن أحالك للتواصل مع صاحب القرار/المالك [REFERRED_OWNER] على الخاص. "
+                "ممنوع تطلب أدمن من الدعم أو تشرح العرض للدعم! ولّد رسالتين مصريتين طبيعيتين مختصرتين بدون قوالب وبدون «ابعتلي ارفعني»: "
+                "1) support_reply: سطر واحد يشكر الدعم ويبلغهم إنك هتتواصل مع المدير دلوقتي. "
+                "2) referred_owner_opener: 2-3 سطور دافئة للمالك [REFERRED_OWNER] تذكر إن الدعم أحالك ليه، "
+                "وتشير طبيعياً لنشاط قناتهم وتخصصها (بدون رموز داخلية وبدون طلب رابط القناة لو CHANNEL_ALREADY_KNOWN=True)، وتفتح باب التجربة المجانية/التبادل."
+            )
 
         if saved_instructions:
             i_lines = [f"- {str(x).strip()[:140]}" for x in saved_instructions[:4] if str(x).strip()]
@@ -654,7 +680,12 @@ class GeminiSalesBrain:
                 f">>> {str(turn_instruction).strip()[:500]}"
             )
 
-        if int(num_options) == 1:
+        if turn_mode == "owner_referral_handoff":
+            sys_parts.append(
+                'JSON:{"detected_intent":"OWNER_REFERRAL","suggested_stage":"REFERRED_TO_OWNER","updated_summary":str,"coach_tip":str,'
+                '"support_reply":{"text":str},"referred_owner_opener":{"text":str}}'
+            )
+        elif int(num_options) == 1:
             sys_parts.append(
                 'JSON:{"detected_intent":str,"suggested_stage":str,"updated_summary":str,"coach_tip":str,'
                 '"reply":{"text":str,"action_tag":str,"should_pin":bool}} '
@@ -690,6 +721,7 @@ class GeminiSalesBrain:
         turn_mode: str = "reply_to_client",
         hours_since_last_outbound: Optional[float] = None,
         channel_known_from_leads: bool = False,
+        referred_handle: Optional[str] = None,
     ) -> Tuple[str, str, Dict[str, str]]:
         """Backward-compatible wrapper returning (system_instruction, rendered_turns_text, scrub_map)."""
         sys_inst, contents, scrub_map, _ = self.build_multiturn_payload(
@@ -710,6 +742,7 @@ class GeminiSalesBrain:
             turn_mode=turn_mode,
             hours_since_last_outbound=hours_since_last_outbound,
             channel_known_from_leads=channel_known_from_leads,
+            referred_handle=referred_handle,
         )
         rendered = "\n".join(f"{t['role']}: {t['text']}" for t in contents)
         return sys_inst, rendered, scrub_map
@@ -734,6 +767,7 @@ class GeminiSalesBrain:
         turn_mode: str = "reply_to_client",
         hours_since_last_outbound: Optional[float] = None,
         channel_known_from_leads: bool = False,
+        referred_handle: Optional[str] = None,
     ) -> BrainOutput:
         # Phase 2 Zero-Token Explicit Rejection Fast-Path (0 LLM calls!)
         if decision.route_mode == "zero_token_reject":
@@ -798,6 +832,7 @@ class GeminiSalesBrain:
             turn_mode=turn_mode,
             hours_since_last_outbound=hours_since_last_outbound,
             channel_known_from_leads=channel_known_from_leads,
+            referred_handle=referred_handle,
         )
 
         try:
@@ -810,10 +845,31 @@ class GeminiSalesBrain:
                 ),
                 timeout=self.total_timeout_sec,
             )
+            from app.sales_copilot.action_hydrator import ActionHydrator, clean_awkward_admin_phrasing
+
+            referral_sup_txt = ""
+            referral_own_txt = ""
             options = []
-            if int(num_options) == 1:
+            if turn_mode == "owner_referral_handoff":
+                sup_item = parsed.get("support_reply") or {}
+                own_item = parsed.get("referred_owner_opener") or {}
+                sup_raw = sup_item.get("text", "") if isinstance(sup_item, dict) else str(sup_item)
+                own_raw = own_item.get("text", "") if isinstance(own_item, dict) else str(own_item)
+                sup_txt = clean_awkward_admin_phrasing(
+                    self.scrubber.rehydrate(str(sup_raw).strip(), scrub_map).replace("[REFERRED_OWNER]", "").strip()
+                )
+                own_txt = clean_awkward_admin_phrasing(
+                    self.scrubber.rehydrate(str(own_raw).strip(), scrub_map).replace("[REFERRED_OWNER]", "").strip()
+                )
+                options = [
+                    BrainOption(text=sup_txt or "تسلم يغالي، هتواصل معاه دلوقتي إن شاء الله 🤝", action_tag="REFERRAL_SUPPORT_THANKS"),
+                    BrainOption(text=own_txt or "السلام عليكم يغالي، فريق الدعم في قناتك حولني لحضرتك، وحابب نبدأ تجربة تبادل تفيد قناتك 🤝", action_tag="REFERRAL_OWNER_OPENER"),
+                ]
+            elif int(num_options) == 1:
                 item = parsed.get("reply") or parsed.get("option_1") or {}
-                txt = self.scrubber.rehydrate(str(item.get("text", "")).strip(), scrub_map)
+                txt = clean_awkward_admin_phrasing(
+                    self.scrubber.rehydrate(str(item.get("text", "")).strip(), scrub_map)
+                )
                 tag = str(item.get("action_tag", "NONE")).upper().strip()
                 if tag not in _ALLOWED_ACTION_TAGS:
                     tag = "NONE"
@@ -822,7 +878,9 @@ class GeminiSalesBrain:
             else:
                 for key in ("option_1", "option_2", "option_3"):
                     item = parsed.get(key) or {}
-                    txt = self.scrubber.rehydrate(str(item.get("text", "")).strip(), scrub_map)
+                    txt = clean_awkward_admin_phrasing(
+                        self.scrubber.rehydrate(str(item.get("text", "")).strip(), scrub_map)
+                    )
                     tag = str(item.get("action_tag", "NONE")).upper().strip()
                     if tag not in _ALLOWED_ACTION_TAGS:
                         tag = "NONE"
@@ -831,16 +889,21 @@ class GeminiSalesBrain:
 
             # Deterministic Action Guard: block premature SEND_BINANCE_PAYMENT if agreement_status != 'accepted'
             opt_dicts = [{"text": o.text, "action_tag": o.action_tag, "should_pin": o.should_pin} for o in options]
-            from app.sales_copilot.action_hydrator import ActionHydrator
             ActionHydrator(self.config_store).enforce_option_guards(opt_dicts, deal_facts=merged_facts)
             options = [
                 BrainOption(text=d["text"], action_tag=d["action_tag"], should_pin=bool(d.get("should_pin", False)))
                 for d in opt_dicts
             ]
+            if turn_mode == "owner_referral_handoff" and len(options) >= 2:
+                referral_sup_txt = options[0].text
+                referral_own_txt = options[1].text
+
+            out_intent = "OWNER_REFERRAL" if turn_mode == "owner_referral_handoff" else str(parsed.get("detected_intent") or decision.intent).upper()
+            out_stage = "REFERRED_TO_OWNER" if turn_mode == "owner_referral_handoff" else clamp_stage(current_stage, str(parsed.get("suggested_stage") or current_stage))
 
             return BrainOutput(
-                detected_intent=str(parsed.get("detected_intent") or decision.intent).upper(),
-                suggested_stage=clamp_stage(current_stage, str(parsed.get("suggested_stage") or current_stage)),
+                detected_intent=out_intent,
+                suggested_stage=out_stage,
                 updated_summary=self.scrubber.rehydrate(str(parsed.get("updated_summary", "")).strip(), scrub_map)[:300],
                 coach_tip=str(parsed.get("coach_tip", "")).strip()[:240],
                 options=options,
@@ -852,6 +915,8 @@ class GeminiSalesBrain:
                 output_tokens=out_tok,
                 estimated_cost_usd=estimate_cost(used_model, in_tok, cached_tok, out_tok),
                 deal_facts_update=merged_facts,
+                referral_support_reply=referral_sup_txt,
+                referral_owner_opener=referral_own_txt,
             )
         except Exception as exc:
             logger.warning(f"GeminiSalesBrain failed ({type(exc).__name__}: {exc}); routing to human review.")

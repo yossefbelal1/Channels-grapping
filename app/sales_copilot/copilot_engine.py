@@ -21,6 +21,7 @@ from app.sales_copilot.action_hydrator import ActionHydrator
 from app.sales_copilot.bot_ui import (
     build_home_keyboard,
     build_main_reply_keyboard,
+    build_referral_handoff_keyboard,
     build_suggestion_keyboard,
     esc,
     format_eta,
@@ -31,6 +32,7 @@ from app.sales_copilot.bot_ui import (
     render_inbox_screen,
     render_learning_center_screen,
     render_queue_screen,
+    render_referral_handoff_card,
     render_settings_screen,
     render_simulator_result,
     render_stats_screen,
@@ -49,7 +51,7 @@ from app.sales_copilot.dispatch_queue import (
 )
 from app.sales_copilot.feedback_learner import FeedbackLearner
 from app.sales_copilot.gemini_sales_brain import GeminiSalesBrain
-from app.sales_copilot.intent_router import IntentRouter
+from app.sales_copilot.intent_router import IntentRouter, detect_owner_referral
 from app.sales_copilot.scheduled_outbox import (
     ScheduledOutboxManager,
     get_grace_window_sec,
@@ -315,8 +317,8 @@ class SalesCopilotEngine:
                     """
                     SELECT lc.id, lc.contact_username, lc.telegram_user_id, lc.stage, l.channel_username
                     FROM lead_conversations lc
-                    JOIN leads l ON l.id = lc.lead_id
-                    WHERE UPPER(COALESCE(lc.stage, '')) NOT IN ('CLOSED_WON', 'DECLINED', 'ADMIN_GRANTED')
+                    JOIN leads l ON l.id = COALESCE(lc.lead_id, lc.inherited_lead_id)
+                    WHERE UPPER(COALESCE(lc.stage, '')) NOT IN ('CLOSED_WON', 'DECLINED', 'ADMIN_GRANTED', 'REFERRED_TO_OWNER')
                       AND LOWER(REPLACE(COALESCE(l.channel_username, ''), '@', '')) = ANY(%s);
                     """,
                     (list(clean_names),),
@@ -404,7 +406,7 @@ class SalesCopilotEngine:
                     """
                     SELECT lc.*, l.channel_username
                     FROM lead_conversations lc
-                    LEFT JOIN leads l ON l.id = lc.lead_id
+                    LEFT JOIN leads l ON l.id = COALESCE(lc.lead_id, lc.inherited_lead_id)
                     WHERE UPPER(COALESCE(lc.stage, '')) IN ('AGREED_TO_TRIAL', 'AWAITING_ADMIN', 'ADMIN_PENDING', 'TRIAL_SETUP')
                       AND lc.mode = 'copilot'
                       AND COALESCE(lc.last_lead_msg_at, lc.last_ai_msg_at, lc.updated_at)
@@ -539,7 +541,7 @@ class SalesCopilotEngine:
                 """
                 SELECT lc.*, l.channel_username
                 FROM lead_conversations lc
-                LEFT JOIN leads l ON l.id = lc.lead_id
+                LEFT JOIN leads l ON l.id = COALESCE(lc.lead_id, lc.inherited_lead_id)
                 WHERE (lc.telegram_user_id IS NOT NULL AND lc.telegram_user_id = %s)
                    OR (%s != '' AND LOWER(lc.contact_username) = LOWER(%s))
                 LIMIT 1;
@@ -781,7 +783,7 @@ class SalesCopilotEngine:
                 """
                 SELECT lc.*, l.channel_username
                 FROM lead_conversations lc
-                LEFT JOIN leads l ON l.id = lc.lead_id
+                LEFT JOIN leads l ON l.id = COALESCE(lc.lead_id, lc.inherited_lead_id)
                 WHERE lc.id = %s;
                 """,
                 (conversation_id,),
@@ -1156,6 +1158,336 @@ class SalesCopilotEngine:
         finally:
             buf.close()
 
+    async def resolve_and_validate_referral(
+        self,
+        referred_handle: str,
+        conv: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """
+        Safety Entity Resolution (Telethon Read-Only, FloodWait-guarded) + Postgres/Redis Dedup.
+        Confirms the referred target is a real NEW human User (NOT a Channel/Chat/Bot/DNC/Active).
+        """
+        handle = str(referred_handle or "").strip().lstrip("@")
+        low = handle.lower()
+        inherited_lead_id = conv.get("lead_id") or conv.get("inherited_lead_id")
+        channel_username = conv.get("channel_username")
+
+        result: Dict[str, Any] = {
+            "referred_handle": handle,
+            "referred_user_id": None,
+            "target_status": "unresolved",
+            "can_message_owner": False,
+            "status_badge_ar": "⚠️ تعذر التحقق من الحساب",
+            "inherited_lead_id": str(inherited_lead_id) if inherited_lead_id else None,
+            "channel_username": channel_username,
+            "support_conv_id": int(conv["id"]) if conv.get("id") is not None else None,
+        }
+        if not handle:
+            return result
+
+        # 1. Redis DNC check
+        if self.redis_conn is not None:
+            try:
+                if self.redis_conn.sismember("outreach:dnc_contacts", low):
+                    result["target_status"] = "dnc_or_rejected"
+                    result["status_badge_ar"] = "⛔ محظور (DNC/مرفوض مسبقاً)"
+                    return result
+            except Exception:
+                pass
+
+        # 2. Postgres DNC / blacklist / active chat dedup
+        conn = self._conn()
+        if conn is not None:
+            try:
+                with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                    cur.execute(
+                        """
+                        SELECT id, stage, telegram_user_id
+                        FROM lead_conversations
+                        WHERE LOWER(REPLACE(COALESCE(contact_username, ''), '@', '')) = %s
+                        LIMIT 1;
+                        """,
+                        (low,),
+                    )
+                    ex_conv = cur.fetchone()
+                    if ex_conv:
+                        ex_stage = str(ex_conv.get("stage") or "").upper()
+                        result["referred_user_id"] = ex_conv.get("telegram_user_id")
+                        if ex_stage in ("DECLINED", "DO_NOT_CONTACT"):
+                            result["target_status"] = "dnc_or_rejected"
+                            result["status_badge_ar"] = "⛔ محظور (DNC/مرفوض مسبقاً)"
+                            return result
+                        if ex_conv.get("id") != conv.get("id"):
+                            result["target_status"] = "already_active_chat"
+                            result["existing_conv_id"] = int(ex_conv["id"])
+                            result["status_badge_ar"] = "ℹ️ محادثة نشطة مسبقاً"
+                            return result
+            except Exception as exc:
+                logger.debug(f"resolve_and_validate_referral lead_conversations check note: {exc}")
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+
+            try:
+                with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                    cur.execute(
+                        """
+                        SELECT 1 FROM blacklist
+                        WHERE LOWER(REPLACE(REPLACE(COALESCE(entity_username_or_link, ''), 'https://t.me/', ''), '@', '')) = %s
+                        LIMIT 1;
+                        """,
+                        (low,),
+                    )
+                    if cur.fetchone():
+                        result["target_status"] = "dnc_or_rejected"
+                        result["status_badge_ar"] = "⛔ في القائمة السوداء (Blacklist)"
+                        return result
+            except Exception:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+
+        # 3. Telethon Read-Only Entity Resolution (FloodWait-guarded)
+        if self.user_client is None:
+            return result
+
+        try:
+            entity = await self.user_client.get_entity(handle)
+        except Exception as exc:
+            cls_name = exc.__class__.__name__
+            if cls_name == "FloodWaitError" or hasattr(exc, "seconds"):
+                secs = int(getattr(exc, "seconds", 300) or 300)
+                try:
+                    from app.sales_copilot.dispatch_queue import record_account_floodwait
+                    record_account_floodwait(self.redis_conn, secs)
+                except Exception:
+                    pass
+                result["target_status"] = "floodwait"
+                result["status_badge_ar"] = f"⏳ FloodWait ({secs}ث)"
+                return result
+            result["target_status"] = "unresolved"
+            result["status_badge_ar"] = "⚠️ تعذر العثور على الحساب"
+            return result
+
+        is_bot = bool(getattr(entity, "bot", False))
+        is_broadcast = bool(getattr(entity, "broadcast", False))
+        is_megagroup = bool(getattr(entity, "megagroup", False))
+        entity_type = entity.__class__.__name__.lower()
+
+        if is_bot:
+            result["target_status"] = "not_a_user_bot"
+            result["status_badge_ar"] = "⚠️ بوت وليس حساب شخصي"
+            return result
+
+        if is_broadcast or is_megagroup or "channel" in entity_type or "chat" in entity_type:
+            result["target_status"] = "not_a_user_channel"
+            result["status_badge_ar"] = "⚠️ قناة/مجموعة وليس حساب شخصي"
+            return result
+
+        tg_id = int(getattr(entity, "id", 0) or 0)
+        if tg_id:
+            result["referred_user_id"] = tg_id
+            if self.redis_conn is not None:
+                try:
+                    if self.redis_conn.sismember("outreach:dnc_contacts", str(tg_id)):
+                        result["target_status"] = "dnc_or_rejected"
+                        result["status_badge_ar"] = "⛔ محظور (DNC/مرفوض مسبقاً)"
+                        return result
+                except Exception:
+                    pass
+            if conn is not None:
+                try:
+                    with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                        cur.execute(
+                            "SELECT id, stage FROM lead_conversations WHERE telegram_user_id = %s LIMIT 1;",
+                            (tg_id,),
+                        )
+                        ex_by_id = cur.fetchone()
+                        if ex_by_id:
+                            ex_stage = str(ex_by_id.get("stage") or "").upper()
+                            if ex_stage in ("DECLINED", "DO_NOT_CONTACT"):
+                                result["target_status"] = "dnc_or_rejected"
+                                result["status_badge_ar"] = "⛔ محظور (DNC/مرفوض مسبقاً)"
+                                return result
+                            if ex_by_id.get("id") != conv.get("id"):
+                                result["target_status"] = "already_active_chat"
+                                result["existing_conv_id"] = int(ex_by_id["id"])
+                                result["status_badge_ar"] = "ℹ️ محادثة نشطة مسبقاً"
+                                return result
+                except Exception:
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
+
+        result["target_status"] = "valid_new_user"
+        result["can_message_owner"] = True
+        result["status_badge_ar"] = "✅ حساب شخصي جديد"
+        return result
+
+    def create_or_link_referred_owner_conversation(self, referral_info: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """Create or update lead_conversations row for referred decision-maker, inheriting audited lead_id."""
+        conn = self._conn()
+        if conn is None:
+            return None
+        handle = str(referral_info.get("referred_handle") or "").strip().lstrip("@")
+        tg_id = referral_info.get("referred_user_id")
+        inherited_lead_id = referral_info.get("inherited_lead_id")
+        support_conv_id = referral_info.get("support_conv_id")
+
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(
+                """
+                SELECT lc.*, l.channel_username
+                FROM lead_conversations lc
+                LEFT JOIN leads l ON l.id = COALESCE(lc.lead_id, lc.inherited_lead_id)
+                WHERE (%s IS NOT NULL AND lc.telegram_user_id = %s)
+                   OR (%s != '' AND LOWER(REPLACE(COALESCE(lc.contact_username, ''), '@', '')) = LOWER(%s))
+                LIMIT 1;
+                """,
+                (tg_id, tg_id, handle, handle),
+            )
+            existing = cur.fetchone()
+            if existing:
+                cur.execute(
+                    """
+                    UPDATE lead_conversations
+                    SET inherited_lead_id = COALESCE(inherited_lead_id, %s),
+                        referred_from_conv_id = COALESCE(referred_from_conv_id, %s),
+                        telegram_user_id = COALESCE(telegram_user_id, %s),
+                        updated_at = NOW()
+                    WHERE id = %s
+                    RETURNING *;
+                    """,
+                    (inherited_lead_id, support_conv_id, tg_id, int(existing["id"])),
+                )
+                row = dict(cur.fetchone())
+                row["channel_username"] = existing.get("channel_username") or referral_info.get("channel_username")
+                conn.commit()
+                return row
+
+            cur.execute(
+                """
+                INSERT INTO lead_conversations (
+                    telegram_user_id, contact_username, inherited_lead_id, referred_from_conv_id, stage, mode
+                )
+                VALUES (%s, %s, %s, %s, 'INQUIRY', 'copilot')
+                RETURNING *;
+                """,
+                (tg_id, handle, inherited_lead_id, support_conv_id),
+            )
+            row = dict(cur.fetchone())
+            row["channel_username"] = referral_info.get("channel_username")
+            conn.commit()
+            return row
+
+    async def _run_referral_handoff_flow(
+        self,
+        conv: Dict[str, Any],
+        ref_match: Dict[str, Any],
+        combined_text: str,
+        recent_msgs: List[Dict[str, Any]],
+        saved_instructions: Optional[List[str]] = None,
+        recent_corrections: Optional[List[Dict[str, Any]]] = None,
+        lead_intel_badge: Optional[str] = None,
+        channel_username_override: Optional[str] = None,
+        progress_label: Optional[str] = None,
+        unread_idx: Optional[int] = None,
+        unread_next_idx: Optional[int] = None,
+    ) -> None:
+        conv_id = int(conv["id"])
+        ch_username = channel_username_override or conv.get("channel_username")
+        ref_info = await self.resolve_and_validate_referral(ref_match["referred_handle"], conv)
+        ch_audit = await self.channel_auditor.audit_from_message(
+            self.user_client,
+            combined_text,
+            redis_conn=self.redis_conn,
+            db_conn=self._conn(),
+            fallback_channel=ch_username,
+        )
+        decision = self.router.route(combined_text)
+        brain_out = await self.brain.generate(
+            decision=decision,
+            current_stage=conv.get("stage", "INQUIRY"),
+            latest_lead_message=combined_text,
+            recent_messages=recent_msgs,
+            pinned_message_text=conv.get("pinned_message_text"),
+            summary_notes=conv.get("summary_notes"),
+            recent_corrections=recent_corrections,
+            lead_meta={"contact_username": conv.get("contact_username"), "channel_username": ch_username},
+            force_ai=True,
+            saved_instructions=saved_instructions,
+            channel_audit_card=(ch_audit.get("audit_card") if ch_audit else None),
+            deal_facts=conv.get("deal_facts"),
+            turn_mode="owner_referral_handoff",
+            channel_known_from_leads=bool(ch_audit),
+            referred_handle=ref_info["referred_handle"],
+        )
+        opt_dicts = brain_out.to_option_dicts()
+        validation = self.hydrator.enforce_option_guards(
+            opt_dicts,
+            deal_facts=brain_out.deal_facts_update,
+            channel_tier=(ch_audit.get("channel_tier") if ch_audit else None),
+        )
+        sup_reply = brain_out.referral_support_reply or (opt_dicts[0]["text"] if len(opt_dicts) > 0 else "")
+        own_opener = brain_out.referral_owner_opener or (opt_dicts[1]["text"] if len(opt_dicts) > 1 else "")
+        referral_payload = dict(ref_info)
+        referral_payload["support_reply"] = sup_reply
+        referral_payload["referred_owner_opener"] = own_opener
+
+        feedback_id = self.learner.create_pending_card(
+            conversation_id=conv_id,
+            trigger_message_text=combined_text,
+            detected_intent="OWNER_REFERRAL",
+            stage="REFERRED_TO_OWNER",
+            route_mode=brain_out.route_mode,
+            coach_tip=brain_out.coach_tip,
+            options=opt_dicts,
+            guardrail_warning=validation.warning_badge,
+            model_used=brain_out.model_used,
+            thinking_level=brain_out.thinking_level,
+            input_tokens=brain_out.input_tokens,
+            cached_tokens=brain_out.cached_tokens,
+            output_tokens=brain_out.output_tokens,
+            estimated_cost_usd=brain_out.estimated_cost_usd,
+            referral_payload=referral_payload,
+        )
+        if unread_idx is not None:
+            self._unread_fb_idx[feedback_id] = unread_idx
+
+        lead_label = f"@{conv.get('contact_username')}" if conv.get("contact_username") else str(conv.get("telegram_user_id"))
+        dry_run = is_copilot_dry_run(self.redis_conn)
+        card_text = render_referral_handoff_card(
+            lead_label=lead_label,
+            referred_handle=ref_info["referred_handle"],
+            status_badge_ar=ref_info["status_badge_ar"],
+            can_message_owner=bool(ref_info["can_message_owner"]),
+            incoming_text=combined_text,
+            support_reply=sup_reply,
+            referred_owner_opener=own_opener,
+            coach_tip=brain_out.coach_tip,
+            guardrail_warning=validation.warning_badge,
+            channel_username=ch_username,
+            channel_audit_badge=format_audit_badge_ar(ch_audit),
+            lead_intel_badge=lead_intel_badge,
+            progress_label=progress_label,
+            model_used=brain_out.model_used,
+            dry_run=dry_run,
+        )
+        kb = build_referral_handoff_keyboard(
+            feedback_id,
+            can_message_owner=bool(ref_info["can_message_owner"]),
+            dry_run=dry_run,
+            unread_next_idx=unread_next_idx,
+        )
+        sent_map = await self.control_bot.broadcast_message(card_text, reply_markup=kb)
+        if sent_map:
+            self._save_card_msgs(feedback_id, sent_map)
+            first_msg_id = next(iter(sent_map.values()))
+            self.learner.set_control_bot_msg_id(feedback_id, first_msg_id)
+
     def mark_do_not_contact(self, conv: Dict[str, Any], reason: str = "explicit_rejection") -> None:
         """Deterministically block all future outreach/follow-ups for a firmly rejecting lead."""
         conv_id = int(conv["id"])
@@ -1214,6 +1546,24 @@ class SalesCopilotEngine:
         recent_msgs = self.get_conversation_history(conversation_id, max_messages=200)
         recent_corrections = self.learner.get_recent_corrections(decision.intent, limit=3)
         saved_instructions = self.learner.get_active_instructions(limit=8)
+
+        # Pre-Scrub Owner-Referral Handoff Detector (runs BEFORE PIIScrubber!)
+        ref_match = detect_owner_referral(
+            combined_text,
+            channel_username=conv.get("channel_username"),
+            current_stage=conv.get("stage", ""),
+            recent_messages=recent_msgs,
+        )
+        if ref_match:
+            await self._run_referral_handoff_flow(
+                conv=conv,
+                ref_match=ref_match,
+                combined_text=combined_text,
+                recent_msgs=recent_msgs,
+                saved_instructions=saved_instructions,
+                recent_corrections=recent_corrections,
+            )
+            return
 
         # V2 Zero-Token Channel Auto-Auditor (hooked BEFORE PIIScrubber!)
         ch_audit = await self.channel_auditor.audit_from_message(
@@ -1496,6 +1846,33 @@ class SalesCopilotEngine:
 
         display_last_text = str((last_msg or {}).get("content_text") or latest_text)
         last_sender_flag = "outbound" if turn_mode in ("outbound_followup_nudge", "followup_capped") else "inbound"
+
+        # Pre-Scrub Owner-Referral Handoff Detector (runs BEFORE PIIScrubber!)
+        if last_sender_flag == "inbound":
+            ref_match = detect_owner_referral(
+                latest_text,
+                channel_username=item.get("channel_username") or conv.get("channel_username"),
+                current_stage=conv.get("stage", ""),
+                recent_messages=full_history,
+            )
+            if ref_match:
+                decision_ref = self.router.route(latest_text)
+                recent_corr_ref = self.learner.get_recent_corrections(decision_ref.intent, limit=3)
+                saved_inst_ref = self.learner.get_active_instructions(limit=8)
+                await self._run_referral_handoff_flow(
+                    conv=conv,
+                    ref_match=ref_match,
+                    combined_text=ref_match.get("combined_text") or latest_text,
+                    recent_msgs=full_history,
+                    saved_instructions=saved_inst_ref,
+                    recent_corrections=recent_corr_ref,
+                    lead_intel_badge=item.get("lead_badge"),
+                    channel_username_override=item.get("channel_username") or conv.get("channel_username"),
+                    progress_label=f"{idx + 1}/{len(queue)}",
+                    unread_idx=idx,
+                    unread_next_idx=(idx + 1 if idx + 1 < len(queue) else None),
+                )
+                return
 
         # Real AI analysis + Zero-Token Channel Auto-Audit (BEFORE PIIScrubber!)
         decision = self.router.route(latest_text if last_sender_flag == "inbound" else display_last_text)
@@ -1814,6 +2191,28 @@ class SalesCopilotEngine:
             return
         conv = self.get_conversation_by_id(card["conversation_id"]) if card.get("conversation_id") else None
         if not conv:
+            return
+        ref_pl = card.get("referral_payload")
+        if isinstance(ref_pl, str) and ref_pl.strip():
+            try:
+                ref_pl = json.loads(ref_pl)
+            except Exception:
+                ref_pl = None
+        if isinstance(ref_pl, dict) and ref_pl.get("referred_handle"):
+            recent_msgs = self.get_conversation_history(int(conv["id"]), max_messages=200)
+            old_msgs = self._get_card_msgs(feedback_id, chat_id, card.get("control_bot_msg_id"))
+            self.learner.resolve_card(feedback_id, decision="superseded")
+            if old_msgs:
+                await self.control_bot.sync_card_messages(old_msgs, "🔄 <i>تم توليد صياغة إحالة بديلة جديدة.</i>")
+            unread_idx = self._unread_fb_idx.get(feedback_id)
+            await self._run_referral_handoff_flow(
+                conv=conv,
+                ref_match={"referred_handle": ref_pl["referred_handle"]},
+                combined_text=str(card.get("trigger_message_text") or ""),
+                recent_msgs=recent_msgs,
+                saved_instructions=self.learner.get_active_instructions(limit=8),
+                unread_idx=unread_idx,
+            )
             return
         conv_id = int(conv["id"])
         trigger_msg = str(card.get("trigger_message_text") or "")
@@ -2234,6 +2633,39 @@ class SalesCopilotEngine:
         card_msgs = self._get_card_msgs(feedback_id, chat_id, bot_msg_id)
 
         if action == "open":
+            ref_pl = card.get("referral_payload")
+            if isinstance(ref_pl, str) and ref_pl.strip():
+                try:
+                    ref_pl = json.loads(ref_pl)
+                except Exception:
+                    ref_pl = None
+            if isinstance(ref_pl, dict) and ref_pl.get("referred_handle"):
+                lead_label = f"@{conv.get('contact_username')}" if conv.get("contact_username") else str(conv.get("telegram_user_id"))
+                dry_run = is_copilot_dry_run(self.redis_conn)
+                txt = render_referral_handoff_card(
+                    lead_label=lead_label,
+                    referred_handle=str(ref_pl.get("referred_handle", "")),
+                    status_badge_ar=str(ref_pl.get("status_badge_ar", "")),
+                    can_message_owner=bool(ref_pl.get("can_message_owner", False)),
+                    incoming_text=card.get("trigger_message_text", ""),
+                    support_reply=str(ref_pl.get("support_reply") or card.get("option_1") or ""),
+                    referred_owner_opener=str(ref_pl.get("referred_owner_opener") or card.get("option_2") or ""),
+                    coach_tip=card.get("coach_tip", ""),
+                    guardrail_warning=card.get("guardrail_warning") or "",
+                    channel_username=ref_pl.get("channel_username") or conv.get("channel_username"),
+                    model_used=card.get("model_used"),
+                    dry_run=dry_run,
+                )
+                kb = build_referral_handoff_keyboard(
+                    feedback_id,
+                    can_message_owner=bool(ref_pl.get("can_message_owner", False)),
+                    dry_run=dry_run,
+                )
+                mid = await self.control_bot.send_message(txt, reply_markup=kb, chat_id=chat_id)
+                if mid:
+                    card_msgs[chat_id] = mid
+                    self._save_card_msgs(feedback_id, card_msgs)
+                return
             opts = [
                 {"text": card.get("option_1", ""), "action_tag": card.get("option_1_action", "NONE"), "should_pin": card.get("option_1_pin", False)},
                 {"text": card.get("option_2", ""), "action_tag": card.get("option_2_action", "NONE"), "should_pin": card.get("option_2_pin", False)},
@@ -2284,6 +2716,92 @@ class SalesCopilotEngine:
 
         if action == "alt":
             await self._generate_alternative_reply(chat_id, feedback_id)
+            return
+
+        if action in ("ref_both", "ref_owner", "ref_sup_only"):
+            ref_pl = card.get("referral_payload")
+            if isinstance(ref_pl, str) and ref_pl.strip():
+                try:
+                    ref_pl = json.loads(ref_pl)
+                except Exception:
+                    ref_pl = None
+            if not isinstance(ref_pl, dict) or not ref_pl.get("referred_handle"):
+                await self.control_bot.send_message("⚠️ بيانات الإحالة غير متوفرة لهذه البطاقة.", chat_id=chat_id)
+                return
+            can_msg_owner = bool(ref_pl.get("can_message_owner", False)) and ref_pl.get("target_status") == "valid_new_user"
+            if action in ("ref_both", "ref_owner") and not can_msg_owner:
+                await self.control_bot.send_message(
+                    f"⛔ تم منع مراسلة <code>@{esc(ref_pl.get('referred_handle'))}</code> تلقائياً: {esc(ref_pl.get('status_badge_ar', 'غير مؤهل'))}",
+                    chat_id=chat_id,
+                )
+                return
+
+            sup_text = str(ref_pl.get("support_reply") or card.get("option_1") or "").strip()
+            own_text = str(ref_pl.get("referred_owner_opener") or card.get("option_2") or "").strip()
+            claimed = self.learner.claim_card_atomic(
+                feedback_id,
+                decision=f"sent_{action}",
+                final_sent_text=(own_text if action == "ref_owner" else sup_text),
+                was_edited=False,
+                did_pin=False,
+            )
+            if not claimed:
+                await self.control_bot.edit_message_text(
+                    bot_msg_id, f"✅ <i>تم التعامل مع هذه البطاقة بالفعل ({esc(card.get('decision'))}).</i>", chat_id=chat_id
+                )
+                return
+
+            self.update_conversation(conv["id"], stage="REFERRED_TO_OWNER")
+            summary_lines: List[str] = []
+            cancel_kb_rows: List[List[Dict[str, str]]] = []
+            dry_run = is_copilot_dry_run(self.redis_conn)
+            suffix = " · 🟡 DRY_RUN (تجريبي)" if dry_run else " · 🟢 LIVE"
+
+            if action in ("ref_both", "ref_sup_only") and sup_text:
+                q_sup = self.outbox.enqueue(
+                    conversation_id=conv["id"],
+                    feedback_id=feedback_id,
+                    telegram_user_id=conv.get("telegram_user_id"),
+                    contact_username=conv.get("contact_username"),
+                    message_text=sup_text,
+                    secondary_bubble=None,
+                    should_pin=False,
+                    opt_action="REFERRAL_SUPPORT_THANKS",
+                    was_edited=False,
+                    idempotency_key=f"fb:{feedback_id}:sup",
+                )
+                summary_lines.append(
+                    f"1️⃣ شكر الدعم مجدول (#{q_sup['queue_position']} — {format_eta(q_sup['eta_seconds'])})\n<blockquote>{esc(sup_text, 200)}</blockquote>"
+                )
+                cancel_kb_rows.append([{"text": "❌ إلغاء شكر الدعم", "callback_data": f"sc:q:cancel:{q_sup['id']}"}])
+
+            if action in ("ref_both", "ref_owner") and own_text:
+                owner_conv = self.create_or_link_referred_owner_conversation(ref_pl)
+                owner_conv_id = int(owner_conv["id"]) if owner_conv else int(conv["id"])
+                q_own = self.outbox.enqueue(
+                    conversation_id=owner_conv_id,
+                    feedback_id=feedback_id,
+                    telegram_user_id=(ref_pl.get("referred_user_id") or (owner_conv.get("telegram_user_id") if owner_conv else None)),
+                    contact_username=ref_pl.get("referred_handle"),
+                    message_text=own_text,
+                    secondary_bubble=None,
+                    should_pin=False,
+                    opt_action="REFERRAL_OWNER_OPENER",
+                    was_edited=False,
+                    idempotency_key=f"fb:{feedback_id}:own",
+                )
+                summary_lines.append(
+                    f"2️⃣ رسالة المالك <code>@{esc(ref_pl.get('referred_handle'))}</code> مجدولة (#{q_own['queue_position']} — {format_eta(q_own['eta_seconds'])})\n<blockquote>{esc(own_text, 260)}</blockquote>"
+                )
+                cancel_kb_rows.append([{"text": "❌ إلغاء رسالة المالك", "callback_data": f"sc:q:cancel:{q_own['id']}"}])
+
+            next_btn = self._unread_next_button(feedback_id, chat_id) or {"text": "⏭️ العميل التالي", "callback_data": "sc:inbox:next"}
+            cancel_kb_rows.append([next_btn, {"text": "🗓️ الطابور", "callback_data": "sc:nav:queue"}])
+            await self.control_bot.sync_card_messages(
+                card_msgs,
+                f"🤝 <b>تم اعتماد تحويل الإحالة بنجاح</b>{suffix}\n" + "\n".join(summary_lines),
+                reply_markup={"inline_keyboard": cancel_kb_rows},
+            )
             return
 
         if action == "send" and len(parts) >= 4:
