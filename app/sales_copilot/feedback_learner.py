@@ -11,6 +11,21 @@ from psycopg2.extras import RealDictCursor
 logger = logging.getLogger(__name__)
 
 
+def _col(row: Any, key: str, default: Any = None) -> Any:
+    """Safely read a column from either RealDictRow/dict OR tuple/list."""
+    if row is None:
+        return default
+    if isinstance(row, dict):
+        return row.get(key, default)
+    try:
+        return row[key]
+    except (TypeError, KeyError, IndexError):
+        try:
+            return row[0]
+        except Exception:
+            return default
+
+
 class FeedbackLearner:
     def __init__(self, db_helper=None, db_conn=None):
         self.db_helper = db_helper
@@ -27,7 +42,7 @@ class FeedbackLearner:
         conn = self._get_conn()
         if conn is None:
             return []
-        with conn.cursor() as cur:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
             cur.execute(
                 """
                 UPDATE ai_reply_feedback
@@ -39,7 +54,12 @@ class FeedbackLearner:
             )
             rows = cur.fetchall()
             conn.commit()
-        return [int(r[0]) for r in rows if r and r[0] is not None]
+        out: List[int] = []
+        for r in rows:
+            val = _col(r, "control_bot_msg_id")
+            if val is not None:
+                out.append(int(val))
+        return out
 
     def create_pending_card(
         self,
@@ -62,7 +82,7 @@ class FeedbackLearner:
         opt = lambda i: options[i] if i < len(options) else {"text": "", "action_tag": "NONE", "should_pin": False}
         o1, o2, o3 = opt(0), opt(1), opt(2)
 
-        with conn.cursor() as cur:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
             cur.execute(
                 """
                 INSERT INTO ai_reply_feedback (
@@ -96,7 +116,7 @@ class FeedbackLearner:
                     int(input_tokens), int(cached_tokens), int(output_tokens), float(estimated_cost_usd),
                 ),
             )
-            fid = int(cur.fetchone()[0])
+            fid = int(_col(cur.fetchone(), "id"))
             conn.commit()
         return fid
 
@@ -177,7 +197,8 @@ class FeedbackLearner:
                 SELECT
                     COUNT(*) AS total_cards,
                     COUNT(*) FILTER (WHERE decision IN ('sent_opt_1','sent_opt_2','sent_opt_3')) AS unedited_sent,
-                    COUNT(*) FILTER (WHERE decision = 'edited' OR was_edited = TRUE) AS edited_sent,
+                    COUNT(*) FILTER (WHERE decision = 'edited') AS edited_sent,
+                    COUNT(*) FILTER (WHERE decision = 'taught_manual') AS taught_manual_count,
                     COUNT(*) FILTER (WHERE decision = 'rejected') AS rejected,
                     COUNT(*) FILTER (WHERE decision = 'pending') AS pending,
                     COUNT(*) FILTER (WHERE route_mode = 'zero_token') AS zero_token_cards,
@@ -198,11 +219,15 @@ class FeedbackLearner:
             )
             conv_rows = [dict(r) for r in cur.fetchall()]
 
-        resolved = int(row.get("unedited_sent", 0)) + int(row.get("edited_sent", 0)) + int(row.get("rejected", 0))
-        unedited = int(row.get("unedited_sent", 0))
+        unedited = int(row.get("unedited_sent", 0) or 0)
+        edited = int(row.get("edited_sent", 0) or 0)
+        taught = int(row.get("taught_manual_count", 0) or 0)
+        rejected = int(row.get("rejected", 0) or 0)
+        resolved = unedited + edited + rejected
         acceptance_rate = round((unedited / resolved) * 100, 1) if resolved > 0 else 0.0
         row["resolved_cards"] = resolved
         row["acceptance_rate_pct"] = acceptance_rate
+        row["total_learned"] = edited + taught
         row["total_cost_usd"] = float(row.get("total_cost_usd") or 0.0)
         row["conversations_breakdown"] = conv_rows
         return row
@@ -281,7 +306,7 @@ class FeedbackLearner:
         conn = self._get_conn()
         if conn is None:
             return 0
-        with conn.cursor() as cur:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
             cur.execute(
                 """
                 INSERT INTO ai_reply_feedback (
@@ -293,7 +318,7 @@ class FeedbackLearner:
                 """,
                 (trigger_text.strip(), (intent or "GENERAL_NEGOTIATION").upper(), ideal_reply.strip()),
             )
-            fid = int(cur.fetchone()[0])
+            fid = int(_col(cur.fetchone(), "id"))
             conn.commit()
         return fid
 
@@ -301,7 +326,7 @@ class FeedbackLearner:
         conn = self._get_conn()
         if conn is None:
             return False
-        with conn.cursor() as cur:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
             cur.execute(
                 "SELECT decision FROM ai_reply_feedback WHERE id = %s;",
                 (int(feedback_id),),
@@ -309,7 +334,7 @@ class FeedbackLearner:
             row = cur.fetchone()
             if not row:
                 return False
-            if row[0] == "taught_manual":
+            if _col(row, "decision") == "taught_manual":
                 cur.execute("DELETE FROM ai_reply_feedback WHERE id = %s;", (int(feedback_id),))
             else:
                 cur.execute(

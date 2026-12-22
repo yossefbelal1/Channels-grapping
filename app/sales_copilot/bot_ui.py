@@ -127,7 +127,7 @@ def render_home_screen(
     acc = float(stats.get("acceptance_rate_pct", 0.0) or 0.0)
     zero_tok = int(stats.get("zero_token_cards", 0) or 0)
     total_cards = int(stats.get("total_cards", 0) or 0)
-    edits = int(stats.get("edited_sent", 0) or 0)
+    edits = int(stats.get("total_learned", stats.get("edited_sent", 0)) or 0)
 
     return (
         "<b>🤖 Tamer Sales Copilot</b>\n"
@@ -312,8 +312,7 @@ def render_chat_detail_screen(conv: Dict[str, Any], last_5_msgs: List[Dict[str, 
 
 def render_learning_center_screen(stats: Dict[str, Any], recent_edits: List[Dict[str, Any]]) -> tuple:
     acc = float(stats.get("acceptance_rate_pct", 0.0) or 0.0)
-    edits_cnt = len(recent_edits)
-    total_edits_db = int(stats.get("edited_sent", 0) or 0)
+    total_edits_db = int(stats.get("total_learned", stats.get("edited_sent", 0)) or 0)
     zero_tok = int(stats.get("zero_token_cards", 0) or 0)
     total_cards = int(stats.get("total_cards", 0) or 0)
     ready = "✅ جاهز للـ Autopilot" if acc >= 90.0 and total_cards >= 20 else "⏳ قيد التدريب (الهدف 90%+)"

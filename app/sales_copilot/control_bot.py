@@ -148,6 +148,19 @@ class CopilotControlBot:
     def get_owner_ids(self) -> List[int]:
         return list(self.owner_ids)
 
+    def _extract_authorized_chat_id(self, update: Dict[str, Any]) -> Optional[int]:
+        if "callback_query" in update:
+            cq = update["callback_query"]
+            from_id = (cq.get("from") or {}).get("id")
+            if self.is_authorized(from_id):
+                return int(((cq.get("message") or {}).get("chat") or {}).get("id") or from_id)
+        msg = update.get("message")
+        if msg:
+            from_id = (msg.get("from") or {}).get("id")
+            if self.is_authorized(from_id):
+                return int((msg.get("chat") or {}).get("id") or from_id)
+        return None
+
     def is_authorized(self, from_user_id: Optional[int]) -> bool:
         if not from_user_id or not self.owner_ids:
             return False
@@ -296,6 +309,14 @@ class CopilotControlBot:
                                 await self.handle_update(upd)
                             except Exception as u_err:
                                 logger.error(f"CopilotControlBot update error: {u_err}", exc_info=True)
+                                err_chat_id = self._extract_authorized_chat_id(upd)
+                                if err_chat_id:
+                                    self.set_chat_state(err_chat_id, None)
+                                    await self.send_message(
+                                        f"⚠️ حدث خطأ تقني (<code>{type(u_err).__name__}</code>) — تم إلغاء الخطوة الحالية.\n"
+                                        "تقدر تكمل عادي أو تضغط /start.",
+                                        chat_id=err_chat_id,
+                                    )
                 except asyncio.CancelledError:
                     break
                 except Exception as exc:

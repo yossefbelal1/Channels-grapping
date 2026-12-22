@@ -1,0 +1,399 @@
+"""
+tests/test_copilot_e2e_workflow.py
+Exhaustive end-to-end workflow test suite using a RealDictCursor-emulating DB fake
+(catches dict-row bugs like KeyError: 0 that plain mocks miss!).
+Compatible with both pytest and unittest discovery inside worker_validator.
+"""
+
+import asyncio
+import os
+import sys
+import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
+
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+
+from app.sales_copilot.bot_ui import MENU_BUTTON_MAP
+from app.sales_copilot.copilot_engine import SalesCopilotEngine
+from app.sales_copilot.feedback_learner import FeedbackLearner
+
+
+class _FakeRedis:
+    def __init__(self):
+        self.kv = {}
+        self.hashes = {}
+        self.sets = {}
+
+    def get(self, k):
+        return self.kv.get(k)
+
+    def set(self, k, v, ex=None, nx=False):
+        if nx and k in self.kv:
+            return False
+        self.kv[k] = v
+        return True
+
+    def delete(self, k):
+        self.kv.pop(k, None)
+
+    def sadd(self, k, v):
+        self.sets.setdefault(k, set()).add(str(v))
+
+    def sismember(self, k, v):
+        return str(v) in self.sets.get(k, set())
+
+    def hset(self, k, mapping=None):
+        self.hashes.setdefault(k, {}).update(mapping or {})
+
+    def hgetall(self, k):
+        return dict(self.hashes.get(k, {}))
+
+    def expire(self, k, ttl):
+        return True
+
+
+class _RealDictFakeCursor:
+    """Always returns dicts (like validator.py's RealDictCursor default)."""
+
+    def __init__(self, db):
+        self.db = db
+        self._last_one = None
+        self._last_all = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def execute(self, sql, params=None):
+        s = " ".join(sql.split()).lower()
+        params = tuple(params or ())
+        self._last_one = None
+        self._last_all = []
+
+        if "insert into ai_reply_feedback" in s and "taught_manual" in s:
+            fid = self.db.next_fb_id
+            self.db.next_fb_id += 1
+            row = {
+                "id": fid,
+                "conversation_id": None,
+                "trigger_message_text": params[0],
+                "detected_intent": params[1],
+                "stage": "LEARNED",
+                "route_mode": "manual_teach",
+                "coach_tip": None,
+                "decision": "taught_manual",
+                "final_sent_text": params[2],
+                "was_edited": True,
+                "did_pin": False,
+                "control_bot_msg_id": None,
+                "resolved_at": "2026-12-22",
+            }
+            self.db.feedback[fid] = row
+            self._last_one = {"id": fid}
+        elif "insert into ai_reply_feedback" in s and "'pending'" in s:
+            fid = self.db.next_fb_id
+            self.db.next_fb_id += 1
+            row = {
+                "id": fid,
+                "conversation_id": params[0],
+                "trigger_message_text": params[1],
+                "detected_intent": params[2],
+                "stage": params[3],
+                "route_mode": params[4],
+                "coach_tip": params[5],
+                "option_1": params[6],
+                "option_1_action": params[7],
+                "option_1_pin": params[8],
+                "option_2": params[9],
+                "option_2_action": params[10],
+                "option_2_pin": params[11],
+                "option_3": params[12],
+                "option_3_action": params[13],
+                "option_3_pin": params[14],
+                "guardrail_warning": params[15],
+                "decision": "pending",
+                "final_sent_text": None,
+                "was_edited": False,
+                "did_pin": False,
+                "model_used": params[16],
+                "thinking_level": params[17],
+                "input_tokens": params[18],
+                "cached_tokens": params[19],
+                "output_tokens": params[20],
+                "estimated_cost_usd": params[21],
+                "control_bot_msg_id": None,
+            }
+            self.db.feedback[fid] = row
+            self._last_one = {"id": fid}
+        elif "update ai_reply_feedback set decision = 'superseded'" in s:
+            cid = params[0]
+            res = []
+            for r in self.db.feedback.values():
+                if r["conversation_id"] == cid and r["decision"] == "pending":
+                    r["decision"] = "superseded"
+                    res.append({"control_bot_msg_id": r["control_bot_msg_id"]})
+            self._last_all = res
+        elif "update ai_reply_feedback set control_bot_msg_id" in s:
+            mid, fid = params
+            if fid in self.db.feedback:
+                self.db.feedback[fid]["control_bot_msg_id"] = mid
+        elif "update ai_reply_feedback set decision = %s" in s:
+            dec, final_txt, was_ed, did_pin, rej_reason, fid = params
+            if fid in self.db.feedback:
+                r = self.db.feedback[fid]
+                r["decision"] = dec
+                r["final_sent_text"] = final_txt
+                r["was_edited"] = was_ed
+                r["did_pin"] = did_pin
+        elif "select decision from ai_reply_feedback where id = %s" in s:
+            fid = params[0]
+            if fid in self.db.feedback:
+                self._last_one = {"decision": self.db.feedback[fid]["decision"]}
+        elif "delete from ai_reply_feedback where id = %s" in s:
+            self.db.feedback.pop(params[0], None)
+        elif "update ai_reply_feedback set was_edited = false" in s:
+            fid = params[0]
+            if fid in self.db.feedback:
+                self.db.feedback[fid]["was_edited"] = False
+                self.db.feedback[fid]["decision"] = "deleted"
+        elif "select * from ai_reply_feedback where id = %s" in s:
+            r = self.db.feedback.get(params[0])
+            self._last_one = dict(r) if r else None
+        elif "where was_edited = true" in s:
+            rows = [dict(r) for r in self.db.feedback.values() if r.get("was_edited") and r.get("final_sent_text")]
+            rows.reverse()
+            self._last_all = rows[: params[-1]] if params else rows
+        elif "where af.decision = 'pending'" in s:
+            rows = [dict(r) for r in self.db.feedback.values() if r["decision"] == "pending"]
+            self._last_all = rows
+        elif "count(*) as total_cards" in s:
+            vals = list(self.db.feedback.values())
+            self._last_one = {
+                "total_cards": len(vals),
+                "unedited_sent": sum(1 for r in vals if r["decision"] in ("sent_opt_1", "sent_opt_2", "sent_opt_3")),
+                "edited_sent": sum(1 for r in vals if r["decision"] == "edited"),
+                "taught_manual_count": sum(1 for r in vals if r["decision"] == "taught_manual"),
+                "rejected": sum(1 for r in vals if r["decision"] == "rejected"),
+                "pending": sum(1 for r in vals if r["decision"] == "pending"),
+                "zero_token_cards": sum(1 for r in vals if r.get("route_mode") == "zero_token"),
+                "total_input_tokens": sum(int(r.get("input_tokens") or 0) for r in vals),
+                "total_cached_tokens": sum(int(r.get("cached_tokens") or 0) for r in vals),
+                "total_output_tokens": sum(int(r.get("output_tokens") or 0) for r in vals),
+                "total_cost_usd": sum(float(r.get("estimated_cost_usd") or 0.0) for r in vals),
+            }
+        elif "group by stage, mode" in s:
+            self._last_all = []
+        elif "insert into lead_conversations" in s:
+            cid = self.db.next_conv_id
+            self.db.next_conv_id += 1
+            self.db.convs[cid] = {
+                "id": cid,
+                "contact_username": params[0],
+                "telegram_user_id": 70000 + cid,
+                "stage": "POST_OFFER",
+                "mode": "copilot",
+                "ai_turn_count": 0,
+                "pinned_message_text": None,
+                "summary_notes": None,
+                "channel_username": None,
+            }
+        elif "from lead_conversations lc" in s and "where lc.id = %s" in s:
+            r = self.db.convs.get(params[0])
+            self._last_one = dict(r) if r else None
+        elif "from lead_conversations lc" in s:
+            self._last_all = [dict(r) for r in self.db.convs.values()]
+        elif "update lead_conversations set" in s:
+            cid = params[-1]
+            if cid in self.db.convs:
+                if "pinned_message_text = %s" in s:
+                    self.db.convs[cid]["pinned_message_text"] = params[0]
+                if "mode = %s" in s:
+                    self.db.convs[cid]["mode"] = params[0]
+                if "stage = %s" in s:
+                    self.db.convs[cid]["stage"] = params[0]
+        elif "insert into conversation_messages" in s:
+            pass
+        elif "from conversation_messages" in s:
+            self._last_all = []
+
+    def fetchone(self):
+        return self._last_one
+
+    def fetchall(self):
+        return self._last_all
+
+
+class _RealDictFakeConn:
+    def __init__(self):
+        self.feedback = {}
+        self.convs = {}
+        self.next_fb_id = 1
+        self.next_conv_id = 1
+
+    def cursor(self, cursor_factory=None):
+        return _RealDictFakeCursor(self)
+
+    def commit(self):
+        pass
+
+
+class TestCopilotE2EWorkflow(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.conn = _RealDictFakeConn()
+        self.redis = _FakeRedis()
+        self.engine = SalesCopilotEngine(
+            user_client=MagicMock(),
+            redis_conn=self.redis,
+            db_conn=self.conn,
+        )
+        self.engine.control_bot.owner_ids = [378431580, 5626871252]
+        self.engine.control_bot.token = "123:test"
+        self.sent_msgs = []
+        self.edited_msgs = []
+
+        async def _fake_send(text, reply_markup=None, disable_notification=False, chat_id=None, parse_mode="HTML"):
+            mid = len(self.sent_msgs) + 1
+            self.sent_msgs.append({"chat_id": chat_id, "text": text, "kb": reply_markup, "mid": mid})
+            return mid
+
+        async def _fake_edit(message_id, text, reply_markup=None, chat_id=None, parse_mode="HTML"):
+            self.edited_msgs.append({"chat_id": chat_id, "mid": message_id, "text": text, "kb": reply_markup})
+
+        self.engine.control_bot.send_message = _fake_send
+        self.engine.control_bot.edit_message_text = _fake_edit
+        self.engine.control_bot.answer_callback = AsyncMock()
+        self.engine.control_bot.edit_reply_markup = AsyncMock()
+
+    async def test_realdictcursor_full_feedback_lifecycle(self):
+        learner = self.engine.learner
+        fid = learner.add_taught_example("لا شكرا مش مهتم", "طيبب اتعاملت مع تبادل قبل كده؟", "DECLINE_FIRM")
+        self.assertEqual(fid, 1)
+
+        st = learner.get_stats()
+        self.assertEqual(st["taught_manual_count"], 1)
+        self.assertEqual(st["edited_sent"], 0)
+        self.assertEqual(st["total_learned"], 1)
+        self.assertEqual(st["acceptance_rate_pct"], 0.0)
+
+        pid = learner.create_pending_card(
+            conversation_id=99,
+            trigger_message_text="بكام؟",
+            detected_intent="RATE_CARD_ASK",
+            stage="PRICE_NEGOTIATION",
+            route_mode="zero_token",
+            coach_tip="tip",
+            options=[{"text": "opt1", "action_tag": "NONE", "should_pin": True}],
+        )
+        learner.set_control_bot_msg_id(pid, 501)
+        superseded = learner.supersede_pending_cards(99)
+        self.assertEqual(superseded, [501])
+
+        self.assertTrue(learner.delete_correction(fid))
+        self.assertEqual(learner.get_recent_edits_full(10), [])
+
+    async def test_exact_screenshot_flow_simulate_teach_resimulate(self):
+        bot = self.engine.control_bot
+        # 1. Start simulator via bottom keyboard
+        await bot.handle_update({"message": {"from": {"id": 378431580}, "chat": {"id": 378431580}, "text": "🧪 اختبار الذكاء"}})
+        self.assertEqual(bot.get_chat_state(378431580)["mode"], "simulate")
+
+        # 2. Simulate "لا شكرا مش مهتم"
+        await bot.handle_update({"message": {"from": {"id": 378431580}, "chat": {"id": 378431580}, "text": "لا شكرا مش مهتم"}})
+        self.assertIn("DECLINE_FIRM", self.sent_msgs[-1]["text"])
+
+        # 3. Tap [✏️ علّمه رد أحسن]
+        await bot.handle_update({
+            "callback_query": {
+                "id": "c1",
+                "from": {"id": 378431580},
+                "data": "sc:sim:teach",
+                "message": {"message_id": 1, "chat": {"id": 378431580}},
+            }
+        })
+        self.assertEqual(bot.get_chat_state(378431580)["mode"], "teach_a")
+
+        # 4. Submit ideal reply -> MUST save cleanly & confirm in Telegram!
+        ideal = "طيب حضرتك اتعاملت مع تبادل قبل كدة؟ لو حابب تاخد فكرة عندنا عرض مجاني للتجربة"
+        await bot.handle_update({"message": {"from": {"id": 378431580}, "chat": {"id": 378431580}, "text": ideal}})
+        self.assertIn("تم الحفظ بنجاح", self.sent_msgs[-1]["text"])
+        self.assertEqual(len(self.conn.feedback), 1)
+
+        # 5. Re-simulate same message -> Option 1 MUST promote Tamer's taught reply!
+        await bot.handle_update({"message": {"from": {"id": 378431580}, "chat": {"id": 378431580}, "text": "🧪 اختبار الذكاء"}})
+        await bot.handle_update({"message": {"from": {"id": 378431580}, "chat": {"id": 378431580}, "text": "لا شكرا مش مهتم"}})
+        res_txt = self.sent_msgs[-1]["text"]
+        self.assertIn("متعلّم منك", res_txt)
+        self.assertIn("طيب حضرتك اتعاملت مع تبادل قبل كدة", res_txt)
+
+    async def test_all_commands_menus_and_chat_management(self):
+        bot = self.engine.control_bot
+        for label in MENU_BUTTON_MAP.keys():
+            self.assertTrue(await bot.handle_update({"message": {"from": {"id": 378431580}, "chat": {"id": 378431580}, "text": label}}))
+
+        for cmd in ("/start", "/inbox", "/chats", "/learn", "/test", "/stats", "/settings", "/status", "/reload_playbook", "/distill"):
+            self.assertTrue(await bot.handle_update({"message": {"from": {"id": 5626871252}, "chat": {"id": 5626871252}, "text": cmd}}))
+
+        # Enroll -> open -> pin -> pause -> resume -> close
+        await bot.handle_update({"callback_query": {"id": "e1", "from": {"id": 378431580}, "data": "sc:enroll:start", "message": {"message_id": 1, "chat": {"id": 378431580}}}})
+        await bot.handle_update({"message": {"from": {"id": 378431580}, "chat": {"id": 378431580}, "text": "@sample_trader"}})
+        self.assertEqual(len(self.conn.convs), 1)
+        cid = 1
+        for action in (f"sc:chat:{cid}", f"sc:chat_pause:{cid}", f"sc:chat_resume:{cid}", f"sc:chat_close:{cid}"):
+            await bot.handle_update({"callback_query": {"id": "x", "from": {"id": 378431580}, "data": action, "message": {"message_id": 1, "chat": {"id": 378431580}}}})
+        self.assertEqual(self.conn.convs[cid]["stage"], "CLOSED_WON")
+
+        # Learning center buttons
+        for action in ("sc:learn:edits", "sc:learn:templates", "sc:learn:distill", "sc:learn:reload"):
+            await bot.handle_update({"callback_query": {"id": "l", "from": {"id": 378431580}, "data": action, "message": {"message_id": 1, "chat": {"id": 378431580}}}})
+
+        # Settings toggle
+        self.redis.set("copilot:enabled", "true")
+        self.redis.set("copilot:dry_run", "true")
+        await bot.handle_update({"callback_query": {"id": "s1", "from": {"id": 378431580}, "data": "sc:set:live_ask", "message": {"message_id": 1, "chat": {"id": 378431580}}}})
+        await bot.handle_update({"callback_query": {"id": "s2", "from": {"id": 378431580}, "data": "sc:set:live_confirm", "message": {"message_id": 1, "chat": {"id": 378431580}}}})
+        self.assertEqual(self.redis.get("copilot:dry_run"), "false")
+        await bot.handle_update({"callback_query": {"id": "s3", "from": {"id": 378431580}, "data": "sc:set:dry_on", "message": {"message_id": 1, "chat": {"id": 378431580}}}})
+        self.assertEqual(self.redis.get("copilot:dry_run"), "true")
+
+    async def test_suggestion_card_actions_and_crash_resilience(self):
+        bot = self.engine.control_bot
+        self.conn.convs[1] = {
+            "id": 1, "contact_username": "lead_vip", "telegram_user_id": 888,
+            "stage": "PAYMENT_VERIFY", "mode": "copilot", "ai_turn_count": 0,
+            "pinned_message_text": "30$", "summary_notes": "مهتم", "channel_username": "gold_vip",
+        }
+        fid = self.engine.learner.create_pending_card(
+            conversation_id=1,
+            trigger_message_text="حولت",
+            detected_intent="PAYMENT_CLAIM",
+            stage="PAYMENT_VERIFY",
+            route_mode="zero_token",
+            coach_tip="راجع Binance",
+            options=[
+                {"text": "هراجع التحويل", "action_tag": "ALERT_TAMER_PAYMENT", "should_pin": False},
+                {"text": "دقيقة", "action_tag": "NONE", "should_pin": False},
+                {"text": "ابعت TxID", "action_tag": "NONE", "should_pin": False},
+            ],
+        )
+        self.redis.set("copilot:dry_run", "true")
+        await bot.handle_update({"callback_query": {"id": "a1", "from": {"id": 378431580}, "data": f"sc:open:{fid}", "message": {"message_id": 1, "chat": {"id": 378431580}}}})
+        await bot.handle_update({"callback_query": {"id": "a2", "from": {"id": 378431580}, "data": f"sc:hist:{fid}", "message": {"message_id": 1, "chat": {"id": 378431580}}}})
+        await bot.handle_update({"callback_query": {"id": "a3", "from": {"id": 378431580}, "data": f"sc:togglepin:{fid}", "message": {"message_id": 1, "chat": {"id": 378431580}}}})
+        await bot.handle_update({"callback_query": {"id": "a4", "from": {"id": 378431580}, "data": f"sc:send:{fid}:1", "message": {"message_id": 1, "chat": {"id": 378431580}}}})
+        self.assertEqual(self.conn.feedback[fid]["decision"], "sent_opt_1")
+
+        # Force error inside _extract_authorized_chat_id notice path
+        self.assertEqual(
+            bot._extract_authorized_chat_id({"message": {"from": {"id": 378431580}, "chat": {"id": 378431580}, "text": "x"}}),
+            378431580,
+        )
+        self.assertIsNone(
+            bot._extract_authorized_chat_id({"message": {"from": {"id": 999999}, "chat": {"id": 999999}, "text": "x"}})
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -284,9 +284,23 @@ class GeminiSalesBrain:
         recent_corrections: Optional[List[Dict[str, Any]]] = None,
         lead_meta: Optional[Dict[str, Any]] = None,
     ) -> BrainOutput:
-        # Zero-Token Layer 0 short-circuit
+        # Zero-Token Layer 0 short-circuit (promotes matching Tamer taught/edited replies to Option 1!)
         if decision.route_mode == "zero_token":
             raw = self.router.build_zero_token_output(decision)
+            learned_reply = self._pick_matching_learned_reply(
+                intent=decision.intent,
+                latest_lead_message=latest_lead_message,
+                recent_corrections=recent_corrections,
+            )
+            if learned_reply:
+                opts = [{"text": learned_reply, "action_tag": "NONE", "should_pin": False}]
+                for existing in raw.get("options", []):
+                    if existing.get("text", "").strip() != learned_reply.strip():
+                        opts.append(existing)
+                    if len(opts) >= 3:
+                        break
+                raw["options"] = opts[:3]
+                raw["coach_tip"] = f"🎓 (متعلّم منك) {raw.get('coach_tip', '')}".strip()
             return self._dict_to_output(raw, current_stage)
 
         api_key = os.getenv("GEMINI_API_KEY", "").strip()
@@ -384,6 +398,32 @@ class GeminiSalesBrain:
         cached_tok = int(getattr(usage, "cached_content_token_count", 0) or 0)
         out_tok = int(getattr(usage, "candidates_token_count", 0) or 0)
         return parsed, in_tok, cached_tok, out_tok
+
+    @staticmethod
+    def _pick_matching_learned_reply(
+        intent: str,
+        latest_lead_message: str,
+        recent_corrections: Optional[List[Dict[str, Any]]],
+    ) -> Optional[str]:
+        if not recent_corrections:
+            return None
+        target_intent = (intent or "").upper()
+        norm_msg = (latest_lead_message or "").strip().lower()
+
+        exact_hit = None
+        intent_hit = None
+        for c in recent_corrections:
+            c_reply = str(c.get("final_sent_text") or "").strip()
+            if not c_reply:
+                continue
+            c_intent = str(c.get("detected_intent") or "").upper()
+            c_trig = str(c.get("trigger_message_text") or "").strip().lower()
+            if c_trig and norm_msg and (c_trig == norm_msg or c_trig in norm_msg or norm_msg in c_trig):
+                exact_hit = c_reply
+                break
+            if c_intent == target_intent and intent_hit is None:
+                intent_hit = c_reply
+        return exact_hit or intent_hit
 
     @staticmethod
     def _dict_to_output(raw: Dict[str, Any], current_stage: str) -> BrainOutput:
