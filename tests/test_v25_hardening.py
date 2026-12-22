@@ -425,6 +425,17 @@ class TestV25Hardening(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(out.deal_facts_update["channel_shared"])
         self.assertNotIn("ابعتلي رابط قناتك", out.options[0].text)
 
+    def test_external_promo_requires_zero_perm_admin_rule(self):
+        store = CopilotConfigStore()
+        self.assertIn("الأدمن إلزامي", store.skill_md)
+        self.assertIn("تقفل عني كل الصلاحيات", store.skill_md)
+        self.assertIn("REQUEST_ADMIN_EXTERNAL", store.skill_md)
+        self.assertIn("الأدمن إلزامي حتى في الخارجي", store.decision_matrix_md)
+        self.assertIn("اقفل عني كل الصلاحيات حتى النشر", store.decision_matrix_md)
+        # AutoTele remains strictly blocked from client-facing replies
+        hydrator = ActionHydrator(store)
+        self.assertFalse(hydrator.validate_text("محتاج أدمن عشان برنامج AutoTele").is_safe_for_autopilot)
+
 
 if __name__ == "__main__":
     unittest.main()
