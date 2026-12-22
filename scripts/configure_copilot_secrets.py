@@ -328,8 +328,8 @@ def main() -> int:
     dry_in = input("COPILOT_DRY_RUN [true/false] (الافتراضي true للتجربة الآمنة بدون إرسال فعلي): ").strip().lower()
     updates["COPILOT_DRY_RUN"] = dry_in if dry_in in ("true", "false") else "true"
 
-    model_in = input("COPILOT_MODEL (الافتراضي gemini-helium): ").strip()
-    updates["COPILOT_MODEL"] = model_in or "gemini-helium"
+    model_in = input("COPILOT_MODEL (الافتراضي gemini-3.5-flash-lite): ").strip()
+    updates["COPILOT_MODEL"] = model_in or "gemini-3.5-flash-lite"
 
     print("\nجارٍ تحديث ملف .env على السيرفر بشكل ذرّي (مع نسخة احتياطية .env.bak)...")
     push_env_over_ssh(args.host, args.key, args.remote_env, updates)

@@ -543,7 +543,7 @@ class TestCopilotE2EWorkflow(unittest.IsolatedAsyncioTestCase):
                 80,
             )
 
-        with patch.dict(os.environ, {"GEMINI_API_KEY": "AQ.fake"}), patch.object(
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "AQ.fake", "COPILOT_MODEL": "", "COPILOT_FALLBACK_MODEL": ""}), patch.object(
             brain, "_call_gemini", side_effect=_fake_call
         ):
             out = await brain.generate(
@@ -553,8 +553,8 @@ class TestCopilotE2EWorkflow(unittest.IsolatedAsyncioTestCase):
                 recent_messages=[{"sender_role": "lead", "content_text": "تمام"}],
                 force_ai=True,
             )
-        self.assertEqual(calls, ["gemini-helium", "gemini-3.5-flash-lite"])
-        self.assertEqual(out.model_used, "gemini-3.5-flash-lite")
+        self.assertEqual(calls, ["gemini-3.5-flash-lite", "gemini-3.5-flash"])
+        self.assertEqual(out.model_used, "gemini-3.5-flash")
         self.assertEqual(out.route_mode, "llm_ai")
         self.assertEqual(out.updated_summary, "العميل موافق ومستني نبدأ.")
 
@@ -701,6 +701,68 @@ class TestCopilotE2EWorkflow(unittest.IsolatedAsyncioTestCase):
         self.assertIn("موقف شغل", self.sent_msgs[-1]["text"])
         self.assertIn("شهر مجاناً", self.sent_msgs[-1]["text"])
         self.assertEqual(self.engine.brain.max_output_tokens, 2048)
+
+    async def test_cheap_flash_default_timeout_failover_and_settings_model_switch(self):
+        from app.sales_copilot.gemini_sales_brain import GeminiSalesBrain, estimate_cost
+
+        with patch.dict(os.environ, {"COPILOT_MODEL": "", "COPILOT_FALLBACK_MODEL": ""}):
+            fresh_brain = GeminiSalesBrain(config_store=self.engine.config_store, router=self.engine.router)
+        self.assertEqual(fresh_brain.get_active_model(), "gemini-3.5-flash-lite")
+        cascade = [fresh_brain.model, fresh_brain.fallback_model] + list(fresh_brain.extra_fallbacks)
+        self.assertNotIn("gemini-helium", cascade)
+
+        flash_lite_cost = estimate_cost("gemini-3.5-flash-lite", 1125, 0, 310)
+        helium_cost = estimate_cost("gemini-helium", 1478, 0, 396)
+        self.assertLess(flash_lite_cost, 0.0015)
+        self.assertGreater(helium_cost / flash_lite_cost, 4.0)
+
+        # Timeout failover: flash-lite hangs -> cleanly fails over to 3.5-flash
+        fresh_brain.per_model_timeout_sec = 0.05
+
+        async def _slow_then_ok(api_key, system_instruction, user_prompt, thinking_level, model_name=None):
+            if model_name == "gemini-3.5-flash-lite":
+                await asyncio.sleep(0.2)
+            return (
+                {
+                    "detected_intent": "PRICE_OBJECTION",
+                    "suggested_stage": "PRICE_NEGOTIATION",
+                    "updated_summary": "العميل عايز أسبوعي",
+                    "coach_tip": "اقترح 520 جنيه",
+                    "option_1": {"text": "الأسبوع بـ 520 جنيه", "action_tag": "NONE", "should_pin": False},
+                    "option_2": {"text": "ابعتلي قناتك الأول", "action_tag": "NONE", "should_pin": False},
+                    "option_3": {"text": "نجرب أسبوع؟", "action_tag": "NONE", "should_pin": False},
+                },
+                1000,
+                0,
+                250,
+            )
+
+        dec = fresh_brain.router.route("السعر غالي")
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "AQ.fake"}), patch.object(
+            fresh_brain, "_call_gemini", side_effect=_slow_then_ok
+        ):
+            out = await fresh_brain.generate(
+                decision=dec,
+                current_stage="PRICE_NEGOTIATION",
+                latest_lead_message="السعر غالي",
+                recent_messages=[{"sender_role": "lead", "content_text": "السعر غالي"}],
+                force_ai=True,
+            )
+        self.assertEqual(out.model_used, "gemini-3.5-flash")
+
+        # Live settings model switcher updates Redis and active model
+        bot = self.engine.control_bot
+        await bot.handle_update(
+            {"callback_query": {"id": "m1", "from": {"id": 378431580}, "data": "sc:set:model:gemini-3.5-flash", "message": {"message_id": 1, "chat": {"id": 378431580}}}}
+        )
+        self.assertEqual(self.redis.get("copilot:model"), "gemini-3.5-flash")
+        self.assertEqual(self.engine.brain.get_active_model(), "gemini-3.5-flash")
+
+        await bot.handle_update(
+            {"callback_query": {"id": "m2", "from": {"id": 378431580}, "data": "sc:set:model:gemini-3.5-flash-lite", "message": {"message_id": 1, "chat": {"id": 378431580}}}}
+        )
+        self.assertEqual(self.redis.get("copilot:model"), "gemini-3.5-flash-lite")
+        self.assertEqual(self.engine.brain.get_active_model(), "gemini-3.5-flash-lite")
 
 
 if __name__ == "__main__":

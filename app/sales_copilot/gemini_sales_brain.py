@@ -41,12 +41,20 @@ _ALLOWED_STAGES = {
     "HUMAN_HANDOFF",
 }
 
+DEFAULT_PRIMARY_MODEL = "gemini-3.5-flash-lite"
+DEFAULT_FALLBACK_MODEL = "gemini-3.5-flash"
+COPILOT_MODEL_REDIS_KEY = "copilot:model"
+SELECTABLE_MODELS = ("gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-3.8-flash")
+
 # Approximate Gemini pricing per 1M tokens (used for telemetry only)
 _PRICING_PER_M = {
-    "gemini-helium": (1.50, 0.075, 7.50),
     "gemini-3.5-flash-lite": (0.30, 0.03, 2.50),
+    "gemini-3.1-flash-lite": (0.25, 0.025, 1.50),
     "gemini-3.5-flash": (0.50, 0.05, 3.00),
+    "gemini-3.6-flash": (0.50, 0.05, 3.00),
+    "gemini-3.7-flash": (0.50, 0.05, 3.00),
     "gemini-3.8-flash": (0.50, 0.05, 3.00),
+    "gemini-helium": (1.50, 0.075, 7.50),
 }
 
 _HANDLE_RE = re.compile(r"@[A-Za-z0-9_]{3,}")
@@ -137,7 +145,7 @@ class BrainOutput:
     coach_tip: str
     options: List[BrainOption] = field(default_factory=list)
     route_mode: str = "llm"
-    model_used: str = "gemini-helium"
+    model_used: str = DEFAULT_PRIMARY_MODEL
     thinking_level: str = "low"
     input_tokens: int = 0
     cached_tokens: int = 0
@@ -174,16 +182,43 @@ def clamp_stage(current_stage: str, suggested_stage: str) -> str:
 
 
 class GeminiSalesBrain:
-    def __init__(self, config_store=None, router: Optional[IntentRouter] = None):
+    def __init__(self, config_store=None, router: Optional[IntentRouter] = None, redis_conn=None):
         self.config_store = config_store
         self.router = router or IntentRouter(config_store=config_store)
+        self.redis_conn = redis_conn
         self.scrubber = PIIScrubber()
-        self.model = os.getenv("COPILOT_MODEL", "gemini-helium").strip() or "gemini-helium"
-        self.fallback_model = os.getenv("COPILOT_FALLBACK_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
-        self.extra_fallbacks = ["gemini-3.5-flash", "gemini-3.8-flash"]
+        self.model = os.getenv("COPILOT_MODEL", DEFAULT_PRIMARY_MODEL).strip() or DEFAULT_PRIMARY_MODEL
+        self.fallback_model = os.getenv("COPILOT_FALLBACK_MODEL", DEFAULT_FALLBACK_MODEL).strip() or DEFAULT_FALLBACK_MODEL
+        self.extra_fallbacks = ["gemini-3.8-flash", "gemini-3.6-flash"]
+        self.per_model_timeout_sec = float(os.getenv("COPILOT_MODEL_TIMEOUT_SEC", "22"))
         # IMPORTANT: Thinking tokens count toward max_output_tokens in Gemini!
-        # 2048 prevents thinking truncation while actual billed output stays ~200 tokens.
+        # 2048 prevents thinking truncation while actual billed output stays ~200-350 tokens.
         self.max_output_tokens = int(os.getenv("COPILOT_MAX_OUTPUT_TOKENS", "2048"))
+
+    def get_active_model(self) -> str:
+        if self.redis_conn is not None:
+            try:
+                raw = self.redis_conn.get(COPILOT_MODEL_REDIS_KEY)
+                if raw:
+                    val = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
+                    val = val.strip()
+                    if val:
+                        return val
+            except Exception:
+                pass
+        return self.model
+
+    def set_active_model(self, model_name: str) -> str:
+        clean = str(model_name or "").strip()
+        if clean not in SELECTABLE_MODELS:
+            raise ValueError(f"Unsupported model: {clean}")
+        self.model = clean
+        if self.redis_conn is not None:
+            try:
+                self.redis_conn.set(COPILOT_MODEL_REDIS_KEY, clean)
+            except Exception:
+                pass
+        return clean
 
     def build_prompt(
         self,
@@ -395,21 +430,24 @@ class GeminiSalesBrain:
         user_prompt: str,
         thinking_level: str,
     ) -> Tuple[Dict[str, Any], int, int, int, str]:
-        """4-model resilient cascade: primary -> fallback -> extra flash models."""
+        """Cheap Flash-only resilient cascade with per-model timeout guard."""
         candidates: List[str] = []
-        for m in [self.model, self.fallback_model] + list(self.extra_fallbacks):
+        for m in [self.get_active_model(), DEFAULT_PRIMARY_MODEL, self.fallback_model] + list(self.extra_fallbacks):
             if m and m not in candidates:
                 candidates.append(m)
 
         last_exc: Optional[Exception] = None
         for idx, model_name in enumerate(candidates):
             try:
-                parsed, in_t, c_t, out_t = await self._call_gemini(
-                    api_key=api_key,
-                    system_instruction=system_instruction,
-                    user_prompt=user_prompt,
-                    thinking_level=thinking_level,
-                    model_name=model_name,
+                parsed, in_t, c_t, out_t = await asyncio.wait_for(
+                    self._call_gemini(
+                        api_key=api_key,
+                        system_instruction=system_instruction,
+                        user_prompt=user_prompt,
+                        thinking_level=thinking_level,
+                        model_name=model_name,
+                    ),
+                    timeout=self.per_model_timeout_sec,
                 )
                 return parsed, in_t, c_t, out_t, model_name
             except Exception as exc:

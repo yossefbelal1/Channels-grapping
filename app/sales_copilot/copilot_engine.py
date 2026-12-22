@@ -85,7 +85,7 @@ class SalesCopilotEngine:
         self.config_store = config_store or CopilotConfigStore()
         self.router = IntentRouter(config_store=self.config_store)
         self.hydrator = ActionHydrator(config_store=self.config_store)
-        self.brain = GeminiSalesBrain(config_store=self.config_store, router=self.router)
+        self.brain = GeminiSalesBrain(config_store=self.config_store, router=self.router, redis_conn=self.redis_conn)
         self.learner = FeedbackLearner(db_helper=db_helper, db_conn=db_conn)
         self.outbox = ScheduledOutboxManager(db_helper=db_helper, db_conn=db_conn, redis_conn=redis_conn)
         self.unread_scanner = UnreadLeadScanner()
@@ -658,6 +658,7 @@ class SalesCopilotEngine:
             channel_username=conv.get("channel_username"),
             dry_run=is_copilot_dry_run(self.redis_conn),
             message_type=msg_type,
+            model_used=brain_out.model_used,
         )
         default_pin = any(o.get("should_pin") for o in opt_dicts)
         dry_run = is_copilot_dry_run(self.redis_conn)
@@ -724,7 +725,7 @@ class SalesCopilotEngine:
         text = render_home_screen(
             enabled=is_copilot_enabled(self.redis_conn),
             dry_run=is_copilot_dry_run(self.redis_conn),
-            model=self.brain.model,
+            model=self.brain.get_active_model(),
             owner_count=len(self.control_bot.get_owner_ids()),
             stats=st,
             active_chats=active,
@@ -894,6 +895,7 @@ class SalesCopilotEngine:
             ai_understanding=brain_out.updated_summary or None,
             progress_label=f"{idx + 1}/{len(queue)}",
             history_preview=msgs,
+            model_used=brain_out.model_used,
         )
         default_pin = any(o.get("should_pin") for o in opt_dicts)
         next_idx = idx + 1 if idx + 1 < len(queue) else None
@@ -943,7 +945,7 @@ class SalesCopilotEngine:
             text, kb = render_settings_screen(
                 enabled=is_copilot_enabled(self.redis_conn),
                 dry_run=is_copilot_dry_run(self.redis_conn),
-                model=self.brain.model,
+                model=self.brain.get_active_model(),
                 playbook_version=self.config_store.playbook.get("version", "n/a"),
                 owner_ids=self.control_bot.get_owner_ids(),
                 kill_switch=bool(blocked),
@@ -990,6 +992,7 @@ class SalesCopilotEngine:
             coach_tip=brain_out.coach_tip,
             options=opt_dicts,
             guardrail_warning=validation.warning_badge,
+            model_used=brain_out.model_used,
         )
         await self.control_bot.send_message(txt, reply_markup=kb, chat_id=chat_id)
 
@@ -1102,6 +1105,7 @@ class SalesCopilotEngine:
             channel_username=conv.get("channel_username"),
             dry_run=dry_run,
             ai_understanding=brain_out.updated_summary or None,
+            model_used=brain_out.model_used,
         )
         default_pin = any(o.get("should_pin") for o in opt_dicts)
         unread_idx = self._unread_fb_idx.get(new_fid)
@@ -1367,6 +1371,12 @@ class SalesCopilotEngine:
                 if self.redis_conn is not None:
                     self.redis_conn.set("copilot:grace_sec", str(sec))
                 await self._show_section(chat_id, "settings", edit_msg_id=bot_msg_id)
+            elif sub == "model" and len(parts) >= 4:
+                try:
+                    self.brain.set_active_model(parts[3])
+                except ValueError:
+                    pass
+                await self._show_section(chat_id, "settings", edit_msg_id=bot_msg_id)
             return
 
         # Chat management callbacks
@@ -1442,6 +1452,7 @@ class SalesCopilotEngine:
                 pinned_text=conv.get("pinned_message_text"),
                 channel_username=conv.get("channel_username"),
                 dry_run=is_copilot_dry_run(self.redis_conn),
+                model_used=card.get("model_used"),
             )
             default_pin = bool(card.get("option_1_pin") or card.get("option_2_pin") or card.get("option_3_pin"))
             dry_run = is_copilot_dry_run(self.redis_conn)

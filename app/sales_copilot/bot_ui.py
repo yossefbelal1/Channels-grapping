@@ -223,8 +223,14 @@ def render_suggestion_card(
     ai_understanding: Optional[str] = None,
     progress_label: Optional[str] = None,
     history_preview: Optional[List[Dict[str, Any]]] = None,
+    model_used: Optional[str] = None,
 ) -> str:
-    mode_badge = "⚡ 0 توكنز" if route_mode == "zero_token" else "🧠 Gemini"
+    if route_mode == "zero_token":
+        mode_badge = "⚡ 0 توكنز"
+    elif model_used and model_used != "zero_token_playbook":
+        mode_badge = f"⚡ {esc(model_used)}"
+    else:
+        mode_badge = "🧠 Gemini"
     dry_tag = " · 🟡 تجريبي" if dry_run else " · 🟢 LIVE"
     prog_part = f" [{esc(progress_label)}]" if progress_label else ""
     ch_part = f" (<code>@{esc(channel_username.lstrip('@'))}</code>)" if channel_username else ""
@@ -658,6 +664,19 @@ def render_settings_screen(
         {"text": f"{'✅ ' if grace_sec == s else '⏱️ '}{s // 60} د", "callback_data": f"sc:set:grace:{s}"}
         for s in (60, 120, 180, 300)
     ]
+    model_row = [
+        {"text": f"{'✅ ' if model == 'gemini-3.5-flash-lite' else '⚡ '}Flash-Lite (الأرخص)", "callback_data": "sc:set:model:gemini-3.5-flash-lite"},
+        {"text": f"{'✅ ' if model == 'gemini-3.5-flash' else '🧠 '}3.5-Flash", "callback_data": "sc:set:model:gemini-3.5-flash"},
+        {"text": f"{'✅ ' if model == 'gemini-3.8-flash' else '🚀 '}3.8-Flash", "callback_data": "sc:set:model:gemini-3.8-flash"},
+    ]
+    if model == "gemini-3.5-flash-lite":
+        model_tier = "(الأرخص والأسرع للمحادثات · ~$0.001/رد)"
+    elif model in ("gemini-3.5-flash", "gemini-3.8-flash"):
+        model_tier = "(متوازن · ~$0.0016/رد)"
+    elif model == "gemini-helium":
+        model_tier = "(مكلف للبرمجة · ~$0.005/رد)"
+    else:
+        model_tier = ""
     text = (
         "<b>⚙️ إعدادات المساعد والأمان</b>\n"
         "━━━━━━━━━━━━━━━━━━\n"
@@ -666,7 +685,7 @@ def render_settings_screen(
         f"• فترة انتظارك قبل تدخّل AI: <b>{grace_mins} دقيقة</b>\n"
         f"• فاصل الطابور المجدول: <b>{send_gap_min_sec // 60}–{send_gap_max_sec // 60} دقائق بين كل عميل</b>\n"
         f"• إيقاف الطوارئ (Kill Switch): <b>{'🔴 نشط' if kill_switch else '🟢 سليم'}</b>\n"
-        f"• الموديل: <code>{esc(model)}</code>\n"
+        f"• الموديل: <code>{esc(model)}</code> <i>{model_tier}</i>\n"
         f"• نسخة القوالب: <code>{esc(playbook_version)}</code>\n\n"
         f"<b>👥 الحسابات المصرّح لها بالتحكم ({len(owner_ids)}):</b>\n{owners_txt}\n"
         "<i>ملاحظة: لو الحساب الثاني لسه مستلمش إشعارات، افتح البوت منه واضغط /start مرة واحدة.</i>"
@@ -675,6 +694,7 @@ def render_settings_screen(
         [en_btn],
         [mode_btn],
         grace_row,
+        model_row,
         [{"text": "🔄 تحديث القوالب", "callback_data": "sc:learn:reload"}, {"text": "🔙 الرئيسية", "callback_data": "sc:nav:home"}],
     ]}
     return text, kb
@@ -687,8 +707,14 @@ def render_simulator_result(
     coach_tip: str,
     options: List[Dict[str, Any]],
     guardrail_warning: str = "",
+    model_used: Optional[str] = None,
 ) -> tuple:
-    badge = "⚡ 0 توكنز" if route_mode == "zero_token" else "🧠 Gemini"
+    if route_mode == "zero_token":
+        badge = "⚡ 0 توكنز"
+    elif model_used and model_used != "zero_token_playbook":
+        badge = f"⚡ {esc(model_used)}"
+    else:
+        badge = "🧠 Gemini"
     lines = [
         f"<b>🧪 نتيجة محاكي الذكاء</b>  |  {badge}",
         f"🏷️ التصنيف: <code>{esc(intent)}</code>",
