@@ -13,10 +13,13 @@ STAGE_LABELS: Dict[str, str] = {
     "POST_OFFER": "📩 بعد العرض",
     "INQUIRY": "💬 استفسار",
     "TRIAL_SETUP": "🧪 تجهيز تجربة",
+    "AGREED_TO_TRIAL": "🤝 موافق على التجربة",
+    "AWAITING_ADMIN": "⏳ بانتظار رفع الأدمن",
     "PRICE_NEGOTIATION": "💰 تفاوض أسعار",
     "PAYMENT_PENDING": "⏳ بانتظار الدفع",
     "PAYMENT_VERIFY": "🔎 مراجعة إيصال",
     "ADMIN_PENDING": "🔑 بانتظار الأدمن",
+    "ADMIN_GRANTED": "👑 تم رفعك أدمن!",
     "CLOSED_WON": "🏆 عميل حالي",
     "DECLINED": "🚫 غير مهتم",
     "HUMAN_HANDOFF": "✋ استلام يدوي",
@@ -225,6 +228,7 @@ def render_suggestion_card(
     history_preview: Optional[List[Dict[str, Any]]] = None,
     model_used: Optional[str] = None,
     channel_audit_badge: Optional[str] = None,
+    lead_intel_badge: Optional[str] = None,
 ) -> str:
     if route_mode == "zero_token":
         mode_badge = "⚡ 0 توكنز"
@@ -242,6 +246,8 @@ def render_suggestion_card(
         f"{stage_label(stage)}  |  {mode_badge}{dry_tag}",
         "━━━━━━━━━━━━━━━━━━",
     ]
+    if lead_intel_badge:
+        lines.append(f"💎 <b>{esc(lead_intel_badge, 220)}</b>")
     if ai_understanding:
         lines.append(f"🧠 <b>فهم الـ AI للمحادثة:</b> <i>{esc(ai_understanding, 240)}</i>")
     if channel_audit_badge:
@@ -371,13 +377,21 @@ def render_unread_overview_screen(
         it = items[idx]
         name = it.get("display_name") or it.get("username") or str(it.get("telegram_user_id"))
         uname = it.get("username") or ""
-        src_badge = "🎯 حملة" if it.get("source_tag") == "campaign" else "📩"
+        v_rank = int(it.get("value_rank", 3))
+        prio_lbl = it.get("priority") or "UNK"
+        src_badge = (
+            f"🔥 {prio_lbl}" if v_rank == 0 else
+            (f"⭐ {prio_lbl}" if v_rank == 1 else
+             (f"🔹 {prio_lbl}" if v_rank == 2 else
+              ("🎯 حملة" if it.get("source_tag") == "campaign" else "📩")))
+        )
         u_cnt = int(it.get("unread_count") or 0)
         badge = f"({u_cnt} غير مقروء)" if u_cnt > 0 else "(ينتظر ردك)"
         prev = esc(it.get("last_msg_preview", ""), 42)
+        goal_txt = f" · <i>{esc(it.get('closing_goal', ''), 26)}</i>" if it.get("closing_goal") else ""
         u_str = f" @{esc(uname)}" if uname else ""
-        lines.append(f"<b>{idx + 1}.</b> {src_badge} <b>{esc(name, 26)}</b>{u_str} <i>{badge}</i>\n   ↳ {prev}")
-        btn_label = f"🧠 {idx + 1}: {name[:20]}" + (f" ({u_cnt})" if u_cnt > 0 else "")
+        lines.append(f"<b>{idx + 1}.</b> {src_badge} <b>{esc(name, 24)}</b>{u_str} <i>{badge}</i>{goal_txt}\n   ↳ {prev}")
+        btn_label = f"{'🔥' if v_rank == 0 else ('⭐' if v_rank == 1 else '🧠')} {idx + 1}: {name[:18]}" + (f" ({u_cnt})" if u_cnt > 0 else "")
         rows.append([{"text": btn_label, "callback_data": f"sc:unread:open:{idx}"}])
 
     nav_row = []

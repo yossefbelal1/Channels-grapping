@@ -32,10 +32,13 @@ _ALLOWED_STAGES = {
     "POST_OFFER",
     "INQUIRY",
     "TRIAL_SETUP",
+    "AGREED_TO_TRIAL",
+    "AWAITING_ADMIN",
     "PRICE_NEGOTIATION",
     "PAYMENT_PENDING",
     "PAYMENT_VERIFY",
     "ADMIN_PENDING",
+    "ADMIN_GRANTED",
     "CLOSED_WON",
     "DECLINED",
     "HUMAN_HANDOFF",
@@ -267,45 +270,45 @@ class GeminiSalesBrain:
         )
         system_instruction = "\n".join(p for p in sys_parts if p)
 
-        # Strictly last 5 messages
+        # Strictly last 5 turns (compact truncation to keep input tokens < 1,700)
         tail_msgs = list(recent_messages or [])[-5:]
         history_lines = []
         scrub_map: Dict[str, str] = {}
         for m in tail_msgs:
             role = m.get("sender_role", "lead")
-            label = "Lead" if role == "lead" else "Tamer"
-            raw_content = str(m.get("content_text", "") or "").strip()[:300]
+            label = "L" if role == "lead" else "T"
+            raw_content = str(m.get("content_text", "") or "").strip()[:140].replace("\n", " | ")
             scrubbed, mp = self.scrubber.scrub(raw_content, lead_handle, lead_channel, lead_name)
             scrub_map.update(mp)
             history_lines.append(f"{label}: {scrubbed}")
 
         scrubbed_latest, mp_latest = self.scrubber.scrub(
-            latest_lead_message, lead_handle, lead_channel, lead_name
+            str(latest_lead_message or "")[:240], lead_handle, lead_channel, lead_name
         )
         scrub_map.update(mp_latest)
 
         pin_block = ""
         if pinned_message_text:
-            sp, mp_pin = self.scrubber.scrub(pinned_message_text[:300], lead_handle, lead_channel, lead_name)
+            sp, mp_pin = self.scrubber.scrub(pinned_message_text[:180], lead_handle, lead_channel, lead_name)
             scrub_map.update(mp_pin)
-            pin_block = f"Pinned Agreement: {sp}\n"
+            pin_block = f"Pin: {sp}\n"
 
-        summary_block = f"Summary: {summary_notes[:220]}\n" if summary_notes else ""
+        summary_block = f"Sum: {summary_notes[:120]}\n" if summary_notes else ""
 
         corrections_block = ""
         if recent_corrections:
             c_lines = []
-            for c in recent_corrections[:3]:
-                trg = str(c.get("trigger_message_text", ""))[:80]
-                ans = str(c.get("final_sent_text", ""))[:160]
-                c_lines.append(f"- Lead: {trg} -> Tamer Edit: {ans}")
-            corrections_block = "Tamer Recent Edits (HIGHEST PRIORITY STYLE):\n" + "\n".join(c_lines) + "\n"
+            for c in recent_corrections[:2]:
+                trg = str(c.get("trigger_message_text", ""))[:60]
+                ans = str(c.get("final_sent_text", ""))[:110]
+                c_lines.append(f"- {trg} -> {ans}")
+            corrections_block = "Edits:\n" + "\n".join(c_lines) + "\n"
 
         instructions_block = ""
         if saved_instructions:
-            i_lines = [f"- {str(x).strip()[:260]}" for x in saved_instructions[:8] if str(x).strip()]
+            i_lines = [f"- {str(x).strip()[:140]}" for x in saved_instructions[:4] if str(x).strip()]
             if i_lines:
-                instructions_block = "Tamer Permanent Instructions for Gemini (ALWAYS OBEY):\n" + "\n".join(i_lines) + "\n"
+                instructions_block = "Rules:\n" + "\n".join(i_lines) + "\n"
 
         direct_inst_block = ""
         if turn_instruction and str(turn_instruction).strip():
@@ -319,29 +322,29 @@ class GeminiSalesBrain:
         rag_block = ""
         if retrieved_examples:
             r_lines = []
-            for ex in retrieved_examples[:4]:
-                el = str(ex.get("client_turn_context", ""))[:90].replace("\n", " ")
-                er = str(ex.get("tamer_reply", ""))[:150].replace("\n", " | ")
+            for ex in retrieved_examples[:3]:
+                el = str(ex.get("client_turn_context", ""))[:65].replace("\n", " ")
+                er = str(ex.get("tamer_reply", ""))[:105].replace("\n", " | ")
                 out_tag = str(ex.get("outcome", "WON"))
                 b_tag = "/2b" if ex.get("is_multi_bubble") else ""
                 if el and er:
-                    r_lines.append(f"- [{out_tag}{b_tag}] Lead: {el} => Tamer: {er}")
+                    r_lines.append(f"- [{out_tag}{b_tag}] {el} => {er}")
             if r_lines:
-                rag_block = "Dynamic Style-RAG Examples (mimic tone, obey current pricing):\n" + "\n".join(r_lines) + "\n"
+                rag_block = "RAG:\n" + "\n".join(r_lines) + "\n"
         elif not has_v2_docs and self.config_store:
-            g_examples = self.config_store.get_golden_examples(decision.intent, limit=3)
+            g_examples = self.config_store.get_golden_examples(decision.intent, limit=2)
             if g_examples:
                 g_lines = []
                 for g in g_examples:
-                    gl = str(g.get("lead", g.get("lead_msg", "")))[:80]
-                    gt = str(g.get("tamer", g.get("tamer_reply", "")))[:140]
+                    gl = str(g.get("lead", g.get("lead_msg", "")))[:65]
+                    gt = str(g.get("tamer", g.get("tamer_reply", "")))[:105]
                     if gl and gt:
                         g_lines.append(f"- {gl} => {gt}")
                 if g_lines:
-                    rag_block = "Golden Examples:\n" + "\n".join(g_lines) + "\n"
+                    rag_block = "Examples:\n" + "\n".join(g_lines) + "\n"
 
         user_prompt = (
-            f"Stage: {current_stage} | Intent: {decision.intent} | Lang: {decision.language}\n"
+            f"S:{current_stage}|I:{decision.intent}|L:{decision.language}\n"
             f"{audit_block}"
             f"{direct_inst_block}"
             f"{instructions_block}"
@@ -349,17 +352,13 @@ class GeminiSalesBrain:
             f"{summary_block}"
             f"{corrections_block}"
             f"{rag_block}"
-            "Last 5 Turns:\n" + ("\n".join(history_lines) if history_lines else "(none)") + "\n"
-            f"Latest Lead Message:\n{scrubbed_latest}\n\n"
-            "Return JSON ONLY with keys: "
-            '{"detected_intent": str, "suggested_stage": str, '
-            '"updated_summary": str (1-2 short Arabic lines), '
-            '"coach_tip": str (1 short Arabic line), '
-            '"option_1": {"text": str, "action_tag": str, "should_pin": bool}, '
-            '"option_2": {"text": str, "action_tag": str, "should_pin": bool}, '
-            '"option_3": {"text": str, "action_tag": str, "should_pin": bool}}.\n'
-            "action_tag: NONE, SEND_BINANCE_PAYMENT, REQUEST_ADMIN_EXCHANGE, REQUEST_ADMIN_EXTERNAL, SEND_NETWORK_FOLDER, ALERT_TAMER_PAYMENT, MARK_DECLINED.\n"
-            "Option 1 = Direct & Short, Option 2 = Trust / Win-Win, Option 3 = Negotiation / Closing CTA."
+            "Turns:\n" + ("\n".join(history_lines) if history_lines else "-") + "\n"
+            f"Msg:{scrubbed_latest}\n"
+            'JSON only: {"detected_intent":str,"suggested_stage":str,"updated_summary":str,"coach_tip":str,'
+            '"option_1":{"text":str,"action_tag":str,"should_pin":bool},'
+            '"option_2":{"text":str,"action_tag":str,"should_pin":bool},'
+            '"option_3":{"text":str,"action_tag":str,"should_pin":bool}}. '
+            "tags:NONE,SEND_BINANCE_PAYMENT,REQUEST_ADMIN_EXCHANGE,REQUEST_ADMIN_EXTERNAL,SEND_NETWORK_FOLDER,ALERT_TAMER_PAYMENT,MARK_DECLINED."
         )
         return system_instruction, user_prompt, scrub_map
 
@@ -395,7 +394,7 @@ class GeminiSalesBrain:
                     latest_lead_message,
                     language=decision.language,
                     intent_tag=decision.intent,
-                    top_k=4,
+                    top_k=3,
                 )
             except Exception as exc:
                 logger.debug(f"GeminiSalesBrain: Style-RAG retrieval skipped ({exc})")

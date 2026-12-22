@@ -142,6 +142,7 @@ class SalesCopilotEngine:
         self._handlers = []
         self._outbox_task: Optional[asyncio.Task] = None
         self._scan_trigger_task: Optional[asyncio.Task] = None
+        self._admin_watcher_task: Optional[asyncio.Task] = None
         self._card_msgs_mem: Dict[int, Dict[int, int]] = {}
         self._last_sim_prompt: Dict[int, Dict[str, str]] = {}
         self._unread_queues_mem: Dict[str, List[Dict[str, Any]]] = {}
@@ -249,6 +250,210 @@ class SalesCopilotEngine:
                 logger.warning(f"UnreadLeadScanner trigger error: {type(exc).__name__}: {exc}")
             await asyncio.sleep(3)
 
+    async def _admin_pending_watcher_loop(self) -> None:
+        """0-token background watcher checking stalled agreed_to_trial/awaiting_admin leads every 15 min."""
+        while not self.shutdown_event.is_set():
+            try:
+                if is_copilot_enabled(self.redis_conn):
+                    await self.check_admin_pending_followups()
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                logger.debug(f"AdminPendingWatcher loop note: {exc}")
+            try:
+                await asyncio.wait_for(self.shutdown_event.wait(), timeout=900)
+            except asyncio.TimeoutError:
+                pass
+
+    async def on_admin_channels_synced(self, admin_usernames, admin_channel_ids=None) -> int:
+        """
+        Closed-loop Admin Detection hooked into 2-hour Auto Folder Sync (My_Channels).
+        When an active lead_conversations channel becomes Admin:
+          1) Mark stage = 'ADMIN_GRANTED'
+          2) Upsert scrubbed + price-normalized winning turns into copilot_style_memory (weight=4.5)
+          3) Push warm onboarding card asking for dedicated custom Invite Link.
+        """
+        clean_names = {str(u or "").strip().lstrip("@").lower() for u in (admin_usernames or set()) if str(u or "").strip()}
+        if not clean_names:
+            return 0
+        conn = self._conn()
+        if conn is None:
+            return 0
+
+        try:
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute(
+                    """
+                    SELECT lc.id, lc.contact_username, lc.telegram_user_id, lc.stage, l.channel_username
+                    FROM lead_conversations lc
+                    JOIN leads l ON l.id = lc.lead_id
+                    WHERE UPPER(COALESCE(lc.stage, '')) NOT IN ('CLOSED_WON', 'DECLINED', 'ADMIN_GRANTED')
+                      AND LOWER(REPLACE(COALESCE(l.channel_username, ''), '@', '')) = ANY(%s);
+                    """,
+                    (list(clean_names),),
+                )
+                matches = [dict(r) for r in cur.fetchall()]
+        except Exception as exc:
+            logger.debug(f"on_admin_channels_synced query note: {exc}")
+            return 0
+
+        if not matches:
+            return 0
+
+        from app.sales_copilot.gemini_sales_brain import PIIScrubber
+        from scripts.mine_tamer_chats import normalize_legacy_prices
+
+        scrubber = PIIScrubber()
+        processed = 0
+        for conv in matches:
+            cid = int(conv["id"])
+            self.update_conversation(cid, stage="ADMIN_GRANTED")
+            turns = self.get_last_5_messages(cid)
+            # Extract winning (lead -> tamer) persuasion pairs and store at weight=4.5
+            for i in range(len(turns) - 1):
+                if str(turns[i].get("sender_role", "")).lower() == "lead" and str(turns[i + 1].get("sender_role", "")).lower() != "lead":
+                    l_txt, _ = scrubber.scrub(str(turns[i].get("content_text") or ""), conv.get("contact_username"), conv.get("channel_username"))
+                    t_txt, _ = scrubber.scrub(str(turns[i + 1].get("content_text") or ""), conv.get("contact_username"), conv.get("channel_username"))
+                    l_norm = normalize_legacy_prices(l_txt)
+                    t_norm = normalize_legacy_prices(t_txt)
+                    if len(l_norm) >= 4 and len(t_norm) >= 4:
+                        try:
+                            await self.style_memory.upsert_episode(
+                                client_turn_context=l_norm[:400],
+                                tamer_reply=t_norm[:500],
+                                intent_tag="ADMIN_ASK",
+                                language=detect_language(l_norm),
+                                outcome="ADMIN_GRANTED",
+                                outcome_weight=4.5,
+                                source="admin_win",
+                            )
+                        except Exception:
+                            pass
+
+            opts = [
+                {"text": "تسلم يغالي تم استلام صلاحية الأدمن بنجاح 🤝 ممكن تنشئلي رابط دعوة خاص باسمي وتبعتهولي عشان نتابع عدد الأعضاء بشفافية ونبدأ فوراً؟", "action_tag": "NONE", "should_pin": True},
+                {"text": "نورت الدنيا يغالي ❤️ كل حاجة تمام (نشر وحذف فقط). ابعتلي رابط الدعوة المخصص ليا وأبدأ أدخللك متداولين حالاً.", "action_tag": "NONE", "should_pin": True},
+                {"text": "تمام يا غالي، اعملي رابط دعوة باسمي عشان تحسب بنفسك كل عضو بيدخل من عندي وبالتوفيق لينا سوا 🤝", "action_tag": "NONE", "should_pin": True},
+            ]
+            fid = self.learner.create_pending_card(
+                conversation_id=cid,
+                trigger_message_text="[تم اكتشاف رفعك أدمن تلقائياً في My_Channels]",
+                detected_intent="ADMIN_GRANTED",
+                stage="ADMIN_GRANTED",
+                route_mode="admin_onboarding",
+                coach_tip="🎉 تم رصد القناة في My_Channels! أرسل الترحيب واطلب رابط الدعوة المخصص.",
+                options=opts,
+            )
+            lead_label = f"@{conv.get('contact_username')}" if conv.get("contact_username") else str(conv.get("telegram_user_id"))
+            dry_run = is_copilot_dry_run(self.redis_conn)
+            card_txt = render_suggestion_card(
+                lead_label=lead_label,
+                stage="ADMIN_GRANTED",
+                route_mode="llm_low",
+                incoming_text="تم إضافة القناة تلقائياً لمجلد My_Channels (أدمن فعلي!).",
+                coach_tip="🎉 مبروك! تم ترقية المرحلة إلى ADMIN_GRANTED وحفظ المحادثة في Style-RAG بوزن 4.5.",
+                options=opts,
+                dry_run=dry_run,
+                model_used="admin_sync",
+            )
+            kb = build_suggestion_keyboard(fid, "ADMIN_GRANTED", pin_override=True, dry_run=dry_run)
+            sent_map = await self.control_bot.broadcast_message(card_txt, reply_markup=kb)
+            if sent_map:
+                self._save_card_msgs(fid, sent_map)
+                self.learner.set_control_bot_msg_id(fid, next(iter(sent_map.values())))
+            processed += 1
+        return processed
+
+    async def check_admin_pending_followups(self) -> int:
+        """0-token check: triggers ONE gentle follow-up card if awaiting_admin/agreed_to_trial stalls 20-48h."""
+        conn = self._conn()
+        if conn is None:
+            return 0
+        try:
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute(
+                    """
+                    SELECT lc.*, l.channel_username
+                    FROM lead_conversations lc
+                    LEFT JOIN leads l ON l.id = lc.lead_id
+                    WHERE UPPER(COALESCE(lc.stage, '')) IN ('AGREED_TO_TRIAL', 'AWAITING_ADMIN', 'ADMIN_PENDING', 'TRIAL_SETUP')
+                      AND lc.mode = 'copilot'
+                      AND COALESCE(lc.last_lead_msg_at, lc.last_ai_msg_at, lc.updated_at)
+                          BETWEEN NOW() - INTERVAL '48 hours' AND NOW() - INTERVAL '20 hours'
+                    ORDER BY lc.updated_at ASC
+                    LIMIT 3;
+                    """
+                )
+                rows = [dict(r) for r in cur.fetchall()]
+        except Exception as exc:
+            logger.debug(f"AdminPendingWatcher query note: {exc}")
+            return 0
+
+        if not rows:
+            return 0
+
+        sent_count = 0
+        for conv in rows:
+            cid = int(conv["id"])
+            nudge_key = f"copilot:admin_nudge_sent:{cid}"
+            if self.redis_conn is not None:
+                try:
+                    if self.redis_conn.get(nudge_key):
+                        continue
+                    self.redis_conn.set(nudge_key, "1", ex=86400 * 7)
+                except Exception:
+                    pass
+
+            nudge_instruction = (
+                "العميل وافق على التجربة أو رفع الأدمن وتوقف عن الرد من ~24 ساعة. "
+                "اكتب تذكير مصري لطيف جداً وقصير بدون ضغط أو إلحاح، وطمّنه إن صلاحية الأدمن نشر وحذف فقط مع رابط دعوة خاص."
+            )
+            recent_msgs = self.get_last_5_messages(cid)
+            dec = self.router.route("متابعة رفع أدمن")
+            brain_out = await self.brain.generate(
+                decision=dec,
+                current_stage=conv.get("stage", "AWAITING_ADMIN"),
+                latest_lead_message="[متابعة هادئة بعد 24 ساعة بدون رد]",
+                recent_messages=recent_msgs,
+                pinned_message_text=conv.get("pinned_message_text"),
+                summary_notes=conv.get("summary_notes"),
+                turn_instruction=nudge_instruction,
+                force_ai=True,
+            )
+            opt_dicts = brain_out.to_option_dicts()
+            fid = self.learner.create_pending_card(
+                conversation_id=cid,
+                trigger_message_text="[متابعة 24 ساعة — بانتظار رفع الأدمن]",
+                detected_intent="ADMIN_FOLLOWUP_24H",
+                stage=conv.get("stage", "AWAITING_ADMIN"),
+                route_mode=brain_out.route_mode,
+                coach_tip="⏰ مرّ أكثر من 20 ساعة بدون رد — اقتراح متابعة واحدة هادئة بدون ضغط.",
+                options=opt_dicts,
+                model_used=brain_out.model_used,
+                input_tokens=brain_out.input_tokens,
+                output_tokens=brain_out.output_tokens,
+                estimated_cost_usd=brain_out.estimated_cost_usd,
+            )
+            lead_label = f"@{conv.get('contact_username')}" if conv.get("contact_username") else str(conv.get("telegram_user_id"))
+            dry_run = is_copilot_dry_run(self.redis_conn)
+            card_txt = render_suggestion_card(
+                lead_label=lead_label,
+                stage=conv.get("stage", "AWAITING_ADMIN"),
+                route_mode=brain_out.route_mode,
+                incoming_text="⏰ متابعة تلقائية (20–24 ساعة بدون رد)",
+                coach_tip=brain_out.coach_tip,
+                options=opt_dicts,
+                dry_run=dry_run,
+                model_used=brain_out.model_used,
+            )
+            kb = build_suggestion_keyboard(fid, conv.get("stage", "AWAITING_ADMIN"), pin_override=False, dry_run=dry_run)
+            sent_map = await self.control_bot.broadcast_message(card_txt, reply_markup=kb)
+            if sent_map:
+                self._save_card_msgs(fid, sent_map)
+                self.learner.set_control_bot_msg_id(fid, next(iter(sent_map.values())))
+            sent_count += 1
+        return sent_count
+
     async def run_control_bot_loop(self) -> None:
         await self._ensure_main_account_authorized()
         if self._outbox_task is None or self._outbox_task.done():
@@ -257,6 +462,8 @@ class SalesCopilotEngine:
             )
         if self._scan_trigger_task is None or self._scan_trigger_task.done():
             self._scan_trigger_task = asyncio.create_task(self._unread_scan_trigger_loop())
+        if self._admin_watcher_task is None or self._admin_watcher_task.done():
+            self._admin_watcher_task = asyncio.create_task(self._admin_pending_watcher_loop())
         await self.control_bot.run_polling_loop(self.shutdown_event)
 
     def shutdown(self) -> None:
@@ -265,6 +472,8 @@ class SalesCopilotEngine:
             self._outbox_task.cancel()
         if self._scan_trigger_task and not self._scan_trigger_task.done():
             self._scan_trigger_task.cancel()
+        if self._admin_watcher_task and not self._admin_watcher_task.done():
+            self._admin_watcher_task.cancel()
         self.unregister_handlers()
 
     # ── Scope Gate & DB Helpers ─────────────────────────────────────────────
@@ -954,6 +1163,7 @@ class SalesCopilotEngine:
             history_preview=msgs,
             model_used=brain_out.model_used,
             channel_audit_badge=format_audit_badge_ar(ch_audit),
+            lead_intel_badge=item.get("lead_badge"),
         )
         default_pin = any(o.get("should_pin") for o in opt_dicts)
         next_idx = idx + 1 if idx + 1 < len(queue) else None

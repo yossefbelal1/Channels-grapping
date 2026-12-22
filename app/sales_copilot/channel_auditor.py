@@ -89,17 +89,53 @@ def classify_channel_tier(
     return "WEAK_PREPAID_ONLY"
 
 
+def extract_niche_tags(
+    lead_row: Optional[Dict[str, Any]] = None,
+    keywords: Optional[List[str]] = None,
+) -> List[str]:
+    """Return compact anonymized niche tags (NO usernames, NO links, NO titles)."""
+    tags: List[str] = []
+    row = lead_row or {}
+    if row.get("vip"):
+        tags.append("VIP_SIGNALS")
+    if row.get("account_management"):
+        tags.append("ACCOUNT_MGMT")
+    if row.get("copy_trading"):
+        tags.append("COPY_TRADING")
+    if row.get("funded_accounts"):
+        tags.append("FUNDED_ACCOUNTS")
+    if row.get("gold_score") and int(row.get("gold_score") or 0) >= 40:
+        tags.append("GOLD_XAU")
+
+    kw_blob = " ".join(str(k or "").lower() for k in (keywords or []))
+    cat = str(row.get("forex_category") or "").lower()
+    combined = f"{kw_blob} {cat}"
+    if ("gold" in combined or "xau" in combined or "ذهب" in combined) and "GOLD_XAU" not in tags:
+        tags.append("GOLD_XAU")
+    if ("vip" in combined or "خاص" in combined) and "VIP_SIGNALS" not in tags:
+        tags.append("VIP_SIGNALS")
+    if ("crypto" in combined or "btc" in combined or "كريبتو" in combined) and "CRYPTO" not in tags:
+        tags.append("CRYPTO")
+    if ("إدارة" in combined or "ادارة" in combined or "mgmt" in combined) and "ACCOUNT_MGMT" not in tags:
+        tags.append("ACCOUNT_MGMT")
+    if not tags:
+        tags.append("FOREX")
+    return tags[:4]
+
+
 def format_anonymized_card(audit: Dict[str, Any]) -> str:
-    """Strictly anonymized 1-line summary (NO @username, NO URL, NO channel title!)."""
+    """Strictly anonymized 1-line [CHANNEL_INTEL_CARD] (NO @username, NO URL, NO title!)."""
     tier = audit.get("channel_tier", "WEAK_PREPAID_ONLY")
+    prio = str(audit.get("priority") or "UNK").upper()
     subs = int(audit.get("subscribers", 0) or 0)
     views = round(float(audit.get("avg_views_last_10", 0.0) or 0.0), 1)
     err = round(float(audit.get("err_percent", 0.0) or 0.0), 1)
     days = audit.get("days_since_last_post")
-    days_str = str(days) if days is not None else "unknown"
+    days_str = str(days) if days is not None else "unk"
+    niche = ",".join(audit.get("niche_tags") or ["FOREX"])
     return (
-        f"[CHANNEL_AUDIT_CARD] tier={tier} | subs={subs} | "
-        f"avg_views={views} | err={err}% | last_post_days={days_str}"
+        f"[CHANNEL_INTEL_CARD] tier={tier} | prio={prio} | subs={subs} | "
+        f"avg_views={views} | err={err}% | last_post_days={days_str} | niche={niche}"
     )
 
 
@@ -141,14 +177,16 @@ class ChannelAutoAuditor:
         except Exception:
             pass
 
-    def _lookup_db_fallback(self, db_conn, norm_target: str) -> Optional[Dict[str, Any]]:
+    def _fetch_lead_enrichment(self, db_conn, norm_target: str) -> Optional[Dict[str, Any]]:
         if db_conn is None or not norm_target or norm_target.startswith("+"):
             return None
         try:
             with db_conn.cursor(cursor_factory=RealDictCursor) as cur:
                 cur.execute(
                     """
-                    SELECT member_count, tier
+                    SELECT id, member_count, tier, outreach_priority, vip,
+                           account_management, copy_trading, funded_accounts,
+                           gold_score, forex_category
                     FROM leads
                     WHERE LOWER(REPLACE(COALESCE(channel_username, ''), '@', '')) = %s
                     LIMIT 1;
@@ -158,24 +196,50 @@ class ChannelAutoAuditor:
                 row = cur.fetchone()
                 if not row:
                     return None
-                subs = int(row.get("member_count") or 0)
-                if subs <= 0:
-                    return None
-                est_views = round(subs * 0.14, 1)
-                err = 14.0 if str(row.get("tier") or "").upper() == "TIER_A" else 9.0
-                ch_tier = classify_channel_tier(subs, est_views, err, None)
-                audit = {
-                    "subscribers": subs,
-                    "avg_views_last_10": est_views,
-                    "err_percent": err,
-                    "days_since_last_post": None,
-                    "channel_tier": ch_tier,
-                    "source": "db_fallback",
-                }
-                audit["audit_card"] = format_anonymized_card(audit)
-                return audit
+                lead = dict(row)
+                keywords: List[str] = []
+                if lead.get("id"):
+                    try:
+                        cur.execute(
+                            """
+                            SELECT keyword
+                            FROM channel_keywords
+                            WHERE channel_id = %s
+                            ORDER BY frequency DESC
+                            LIMIT 5;
+                            """,
+                            (lead["id"],),
+                        )
+                        keywords = [str(k.get("keyword") or "") for k in cur.fetchall() if k.get("keyword")]
+                    except Exception:
+                        keywords = []
+                lead["niche_tags"] = extract_niche_tags(lead, keywords)
+                return lead
         except Exception:
             return None
+
+    def _lookup_db_fallback(self, db_conn, norm_target: str) -> Optional[Dict[str, Any]]:
+        lead = self._fetch_lead_enrichment(db_conn, norm_target)
+        if not lead:
+            return None
+        subs = int(lead.get("member_count") or 0)
+        if subs <= 0:
+            return None
+        est_views = round(subs * 0.14, 1)
+        err = 14.0 if str(lead.get("tier") or "").upper() == "TIER_A" else 9.0
+        ch_tier = classify_channel_tier(subs, est_views, err, None)
+        audit = {
+            "subscribers": subs,
+            "avg_views_last_10": est_views,
+            "err_percent": err,
+            "days_since_last_post": None,
+            "channel_tier": ch_tier,
+            "priority": str(lead.get("outreach_priority") or "UNK").upper(),
+            "niche_tags": lead.get("niche_tags") or ["FOREX"],
+            "source": "db_fallback",
+        }
+        audit["audit_card"] = format_anonymized_card(audit)
+        return audit
 
     async def _fetch_telethon_metrics(self, user_client, username: str) -> Optional[Dict[str, Any]]:
         if user_client is None or not username or username.startswith("+"):
@@ -249,6 +313,11 @@ class ChannelAutoAuditor:
 
             live = await self._fetch_telethon_metrics(user_client, tgt)
             if live is not None:
+                enrich = self._fetch_lead_enrichment(db_conn, norm)
+                if enrich:
+                    live["priority"] = str(enrich.get("outreach_priority") or "UNK").upper()
+                    live["niche_tags"] = enrich.get("niche_tags") or ["FOREX"]
+                    live["audit_card"] = format_anonymized_card(live)
                 self._set_cached(redis_conn, norm, live)
                 return live
 

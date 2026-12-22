@@ -86,6 +86,14 @@ class ScheduledOutboxManager:
             return self.db_helper.conn
         return self._conn
 
+    def _sync_queued_gauge(self) -> None:
+        if self.redis_conn is None:
+            return
+        try:
+            self.redis_conn.set("copilot:outbox:queued_count", str(self.count_queued()), ex=3600)
+        except Exception:
+            pass
+
     def enqueue(
         self,
         conversation_id: int,
@@ -152,6 +160,7 @@ class ScheduledOutboxManager:
             )
             item_id = int(_col(cur.fetchone(), "id"))
             conn.commit()
+        self._sync_queued_gauge()
 
         eta_sec = max(0, int((scheduled_for - now).total_seconds()))
         return {
@@ -211,6 +220,7 @@ class ScheduledOutboxManager:
             )
             row = cur.fetchone()
             conn.commit()
+        self._sync_queued_gauge()
         return row is not None
 
     def cancel_for_conversation(self, conversation_id: int, reason: str = "tamer_replied_manually") -> int:
@@ -229,6 +239,7 @@ class ScheduledOutboxManager:
             )
             rows = cur.fetchall()
             conn.commit()
+        self._sync_queued_gauge()
         return len(rows)
 
     def cancel_all(self, reason: str = "cleared_by_owner") -> int:
@@ -247,6 +258,7 @@ class ScheduledOutboxManager:
             )
             rows = cur.fetchall()
             conn.commit()
+        self._sync_queued_gauge()
         return len(rows)
 
     def bump_to_now(self, item_id: int) -> bool:
@@ -299,6 +311,7 @@ class ScheduledOutboxManager:
                 (int(item_id),),
             )
             conn.commit()
+        self._sync_queued_gauge()
 
     def mark_failed(self, item_id: int, error: str) -> None:
         conn = self._get_conn()
@@ -310,6 +323,7 @@ class ScheduledOutboxManager:
                 (str(error)[:500], int(item_id)),
             )
             conn.commit()
+        self._sync_queued_gauge()
 
     def requeue_item(self, item_id: int, delay_sec: int = 60) -> None:
         conn = self._get_conn()

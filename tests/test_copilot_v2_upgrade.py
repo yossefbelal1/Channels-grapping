@@ -158,7 +158,7 @@ class TestChannelAutoAuditor(unittest.IsolatedAsyncioTestCase):
             "days_since_last_post": 1,
             "username": "SECRET_HANDLE_NEVER_SHOW",
         })
-        self.assertIn("[CHANNEL_AUDIT_CARD]", card)
+        self.assertIn("[CHANNEL_INTEL_CARD]", card)
         self.assertIn("STRONG_FREE_MONTH_ELIGIBLE", card)
         self.assertNotIn("SECRET_HANDLE_NEVER_SHOW", card)
         self.assertNotIn("t.me", card)
@@ -205,16 +205,16 @@ class TestV2BrainAndClosedLoop(unittest.IsolatedAsyncioTestCase):
                     "is_multi_bubble": True,
                 }
             ],
-            channel_audit_card="[CHANNEL_AUDIT_CARD] tier=STRONG_FREE_MONTH_ELIGIBLE | subs=4200 | avg_views=750.0 | err=17.8% | last_post_days=1",
+            channel_audit_card="[CHANNEL_INTEL_CARD] tier=STRONG_FREE_MONTH_ELIGIBLE | prio=P0 | subs=4200 | avg_views=750.0 | err=17.8% | last_post_days=1 | niche=VIP_SIGNALS,GOLD_XAU",
         )
         self.assertIn("Skill V2", sys_i)
         self.assertIn("Decision Matrix", sys_i)
         self.assertIn("Style Fingerprint", sys_i)
-        self.assertIn("[CHANNEL_AUDIT_CARD]", u_p)
-        self.assertIn("Dynamic Style-RAG Examples", u_p)
+        self.assertIn("[CHANNEL_INTEL_CARD]", u_p)
+        self.assertIn("RAG:", u_p)
         self.assertNotIn("secret_ch", u_p)
-        # Compact prompt size stays well below 1800 estimated tokens
-        self.assertLess((len(sys_i) + len(u_p)) / 3.0, 1800)
+        # Compact prompt size stays well below 1700 estimated tokens
+        self.assertLess((len(sys_i) + len(u_p)) / 3.0, 1700)
 
     async def test_closed_loop_edit_upserts_weight_5_into_style_memory(self):
         engine = SalesCopilotEngine(user_client=MagicMock(), redis_conn=_FakeRedis(), db_conn=None)

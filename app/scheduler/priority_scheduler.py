@@ -99,7 +99,7 @@ class PriorityScheduler:
                     LIMIT %s;
                 """, (batch_size,))
                 columns = [desc[0] for desc in cur.description]
-                return [dict(zip(columns, row)) for row in cur.fetchall()]
+                return [dict(row) if isinstance(row, dict) else dict(zip(columns, row)) for row in cur.fetchall()]
         except Exception as err:
             logger.warning(f"Failed to fetch due channels for scheduling: {err}")
             return []

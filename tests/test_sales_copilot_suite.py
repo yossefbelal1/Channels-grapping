@@ -213,8 +213,8 @@ class TestPIIScrubberAndBrain(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("msg_4", prompt)
         self.assertIn("msg_5", prompt)
         self.assertIn("msg_9", prompt)
-        self.assertIn("Pinned Agreement", prompt)
-        self.assertIn("Summary:", prompt)
+        self.assertIn("Pin:", prompt)
+        self.assertIn("Sum:", prompt)
         self.assertIn("520 جنيه", prompt)
 
     def test_clamp_stage_forbids_llm_payment_confirm(self):

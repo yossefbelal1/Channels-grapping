@@ -28,6 +28,68 @@ def _col(row: Any, key: str, default: Any = None) -> Any:
         return default
 
 
+def compute_lead_value_rank(
+    priority: Optional[str],
+    tier: Optional[str],
+    has_lead_record: bool,
+) -> int:
+    """Sort order: 0=P0/Tier_A, 1=P1/Tier_B, 2=P2/Tier_C, 3=Unknown, 4=P3/P4/Tier_D."""
+    p = str(priority or "").upper().strip()
+    t = str(tier or "").upper().strip()
+    if p == "P0" or t == "TIER_A":
+        return 0
+    if p == "P1" or t == "TIER_B":
+        return 1
+    if p == "P2" or t == "TIER_C":
+        return 2
+    if not has_lead_record:
+        return 3
+    return 4
+
+
+def compute_closing_goal(
+    priority: Optional[str],
+    tier: Optional[str],
+    member_count: int = 0,
+) -> str:
+    p = str(priority or "").upper().strip()
+    t = str(tier or "").upper().strip()
+    subs = int(member_count or 0)
+    if p == "P0" or t == "TIER_A" or subs >= 2000:
+        return "Fast Admin: 1-Month Free"
+    if p == "P1" or t == "TIER_B" or subs >= 500:
+        return "1-Week Trial"
+    return "Prepaid"
+
+
+def _focus_label_from_meta(meta: Optional[Dict[str, Any]]) -> str:
+    if not meta:
+        return "Forex"
+    parts: List[str] = []
+    if meta.get("vip"):
+        parts.append("VIP")
+    if meta.get("account_management"):
+        parts.append("Mgmt")
+    if meta.get("gold_score") and int(meta.get("gold_score") or 0) >= 40:
+        parts.append("Gold")
+    if meta.get("subscription"):
+        parts.append("Subs")
+    return "/".join(parts[:3]) if parts else "Forex"
+
+
+def build_lead_intel_badge(meta: Optional[Dict[str, Any]], audit: Optional[Dict[str, Any]] = None) -> str:
+    """Strictly anonymized top-of-card badge (NO raw username/URL)."""
+    m = meta or {}
+    a = audit or {}
+    prio = str(m.get("outreach_priority") or m.get("priority") or a.get("priority") or "UNK").upper()
+    tier = str(m.get("tier") or "Unclassified")
+    subs = int(a.get("subscribers") or m.get("member_count") or 0)
+    avg_v = int(round(float(a.get("avg_views_last_10") or (subs * 0.14 if subs else 0))))
+    focus = _focus_label_from_meta(m)
+    goal = compute_closing_goal(prio, tier, subs)
+    return f"[{prio} | {tier} | ~{subs:,} subs | ~{avg_v:,} avg views | Focus: {focus}] · 🎯 {goal}"
+
+
 class UnreadLeadScanner:
     def load_eligible_leads_map(
         self,
@@ -35,7 +97,7 @@ class UnreadLeadScanner:
     ) -> Tuple[Dict[int, Dict[str, Any]], Dict[str, Dict[str, Any]], Set[int]]:
         """
         Return (by_tg_id, by_username_lower, excluded_ids).
-        Excludes CLOSED_WON, DECLINED, and chats with already-queued scheduled sends.
+        Enriches campaign leads AND discovered leads with priority/tier/member_count/focus.
         """
         by_id: Dict[int, Dict[str, Any]] = {}
         by_user: Dict[str, Dict[str, Any]] = {}
@@ -44,11 +106,13 @@ class UnreadLeadScanner:
             return by_id, by_user, excluded_ids
 
         with db_conn.cursor(cursor_factory=RealDictCursor) as cur:
-            # 1. Verified post-Message #2 campaign leads
+            # 1. Verified post-Message #2 campaign leads (enriched from leads)
             cur.execute(
                 """
                 SELECT cl.id AS campaign_log_id, cl.lead_id, cl.telegram_user_id,
-                       l.contact_username, l.channel_username
+                       l.contact_username, l.channel_username,
+                       l.member_count, l.tier, l.outreach_priority, l.outreach_priority_score,
+                       l.vip, l.account_management, l.subscription, l.gold_score
                 FROM campaign_logs cl
                 JOIN leads l ON cl.lead_id = l.id
                 WHERE cl.status = 'sent'
@@ -57,6 +121,7 @@ class UnreadLeadScanner:
             )
             for r in cur.fetchall():
                 d = dict(r)
+                d["is_campaign"] = True
                 tg_id = _col(d, "telegram_user_id")
                 uname = str(_col(d, "contact_username") or "").strip().lstrip("@").lower()
                 if tg_id:
@@ -68,17 +133,21 @@ class UnreadLeadScanner:
             cur.execute(
                 """
                 SELECT lc.id AS conv_id, lc.lead_id, lc.telegram_user_id,
-                       lc.contact_username, lc.stage, lc.mode, l.channel_username
+                       lc.contact_username, lc.stage, lc.mode,
+                       l.channel_username, l.member_count, l.tier,
+                       l.outreach_priority, l.outreach_priority_score,
+                       l.vip, l.account_management, l.subscription, l.gold_score
                 FROM lead_conversations lc
                 LEFT JOIN leads l ON l.id = lc.lead_id;
                 """
             )
             for r in cur.fetchall():
                 d = dict(r)
+                d["is_campaign"] = True
                 tg_id = _col(d, "telegram_user_id")
                 uname = str(_col(d, "contact_username") or "").strip().lstrip("@").lower()
                 stage = str(_col(d, "stage") or "").upper()
-                if stage in ("CLOSED_WON", "DECLINED"):
+                if stage in ("CLOSED_WON", "DECLINED", "ADMIN_GRANTED"):
                     if tg_id:
                         excluded_ids.add(int(tg_id))
                     if uname:
@@ -89,7 +158,30 @@ class UnreadLeadScanner:
                 if uname:
                     by_user.setdefault(uname, d)
 
-            # 3. Skip leads that already have a queued outgoing message
+            # 3. Direct leads enrichment for non-contact dialogs matched by contact_username
+            try:
+                cur.execute(
+                    """
+                    SELECT id AS lead_id, contact_username, channel_username,
+                           member_count, tier, outreach_priority, outreach_priority_score,
+                           vip, account_management, subscription, gold_score
+                    FROM leads
+                    WHERE status != 'rejected'
+                      AND contact_username IS NOT NULL
+                      AND contact_username != ''
+                    ORDER BY COALESCE(outreach_priority_score, 0) DESC;
+                    """
+                )
+                for r in cur.fetchall():
+                    d = dict(r)
+                    d["is_campaign"] = False
+                    uname = str(_col(d, "contact_username") or "").strip().lstrip("@").lower()
+                    if uname and uname not in by_user:
+                        by_user[uname] = d
+            except Exception:
+                pass
+
+            # 4. Skip leads that already have a queued outgoing message
             try:
                 cur.execute(
                     """
@@ -196,6 +288,11 @@ class UnreadLeadScanner:
             ).strip()
 
             seen_ids.add(tg_id)
+            prio = str(meta.get("outreach_priority") or "").upper() if meta else ""
+            tier = str(meta.get("tier") or "") if meta else ""
+            m_cnt = int(meta.get("member_count") or 0) if meta else 0
+            v_rank = compute_lead_value_rank(prio, tier, has_lead_record=meta is not None)
+            goal = compute_closing_goal(prio, tier, m_cnt)
             results.append({
                 "telegram_user_id": tg_id,
                 "username": getattr(entity, "username", "") or (meta.get("contact_username") if meta else "") or "",
@@ -204,14 +301,28 @@ class UnreadLeadScanner:
                 "last_msg_preview": preview or "(رسالة غير نصية)",
                 "last_msg_ts": ts_iso,
                 "last_msg_epoch": ts_epoch,
-                "source_tag": "campaign" if is_campaign_lead else "non_contact",
+                "source_tag": "campaign" if (meta and meta.get("is_campaign", True)) else "non_contact",
                 "lead_id": str(meta.get("lead_id")) if meta and meta.get("lead_id") else None,
                 "campaign_log_id": str(meta.get("campaign_log_id")) if meta and meta.get("campaign_log_id") else None,
                 "channel_username": (meta.get("channel_username") if meta else "") or "",
+                "priority": prio or "UNK",
+                "tier": tier or "Unknown",
+                "member_count": m_cnt,
+                "value_rank": v_rank,
+                "focus_tags": _focus_label_from_meta(meta),
+                "closing_goal": goal,
+                "lead_badge": build_lead_intel_badge(meta),
             })
 
-        # Sort newest truly-unread chats first!
-        results.sort(key=lambda r: (1 if int(r.get("unread_count") or 0) > 0 else 0, float(r.get("last_msg_epoch") or 0.0)), reverse=True)
+        # Sort strictly by Lead Value First (P0/Tier_A -> P1/Tier_B -> P2/Tier_C -> Unknown -> Tier_D),
+        # then unread status, then newest message within each bucket!
+        results.sort(
+            key=lambda r: (
+                int(r.get("value_rank", 3)),
+                0 if int(r.get("unread_count") or 0) > 0 else 1,
+                -float(r.get("last_msg_epoch") or 0.0),
+            )
+        )
         return results
 
     async def fetch_single_lead_context(

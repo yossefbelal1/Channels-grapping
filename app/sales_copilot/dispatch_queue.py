@@ -18,7 +18,7 @@ import random
 import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from typing import Callable, Optional
+from typing import Callable, Optional, Tuple
 
 from app.outreach.emergency import emergency_stop, is_kill_switch_active
 
@@ -26,6 +26,59 @@ logger = logging.getLogger(__name__)
 
 SELF_SENT_REDIS_KEY = "copilot:self_sent_ids"
 OUTBOX_LOCK_KEY = "account_outbox_lock:user_session"
+FLOODWAIT_UNTIL_KEY = "account_governor:floodwait_until:user_session"
+OUTBOX_QUEUED_GAUGE_KEY = "copilot:outbox:queued_count"
+
+
+def record_account_floodwait(redis_conn, seconds: int = 0, cooldown_minutes: int = 60) -> None:
+    """Record a 60m (or longer) Anti-Ban cooldown pausing background outreach & scraping."""
+    if redis_conn is None:
+        return
+    try:
+        dur = max(int(seconds or 0), int(cooldown_minutes) * 60)
+        until_ts = int(time.time()) + dur
+        redis_conn.set(FLOODWAIT_UNTIL_KEY, str(until_ts), ex=dur)
+    except Exception:
+        pass
+
+
+def should_pause_background_work(redis_conn, db_conn=None) -> Tuple[bool, str]:
+    """
+    Strict priority preemption governor on @tamerads1:
+    Pause Campaign Dispatcher & Validation/Rescan whenever:
+      1) A FloodWait occurred within the last 60 minutes, OR
+      2) copilot_scheduled_sends has pending queued replies.
+    """
+    if redis_conn is not None:
+        try:
+            raw_fw = redis_conn.get(FLOODWAIT_UNTIL_KEY)
+            if raw_fw is not None:
+                val = raw_fw.decode() if isinstance(raw_fw, bytes) else str(raw_fw)
+                if float(val.strip()) > time.time():
+                    return True, "floodwait_cooldown_60m"
+        except Exception:
+            pass
+        try:
+            raw_q = redis_conn.get(OUTBOX_QUEUED_GAUGE_KEY)
+            if raw_q is not None:
+                qval = raw_q.decode() if isinstance(raw_q, bytes) else str(raw_q)
+                if int(float(qval.strip())) > 0:
+                    return True, "copilot_replies_pending"
+                return False, ""
+        except Exception:
+            pass
+
+    if db_conn is not None:
+        try:
+            with db_conn.cursor() as cur:
+                cur.execute("SELECT COUNT(*) FROM copilot_scheduled_sends WHERE status = 'queued';")
+                row = cur.fetchone()
+                cnt = int(next(iter(row.values())) if isinstance(row, dict) else row[0]) if row else 0
+                if cnt > 0:
+                    return True, "copilot_replies_pending"
+        except Exception:
+            pass
+    return False, ""
 
 
 def is_copilot_enabled(redis_conn=None) -> bool:
@@ -227,6 +280,8 @@ class AccountDispatchQueue:
 
             except Exception as exc:
                 cls_name = exc.__class__.__name__
+                if cls_name == "FloodWaitError":
+                    record_account_floodwait(self.redis_conn, seconds=int(getattr(exc, "seconds", 0)))
                 if cls_name == "PeerFloodError" or (
                     cls_name == "FloodWaitError" and int(getattr(exc, "seconds", 0)) > 30
                 ):

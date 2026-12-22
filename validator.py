@@ -3532,6 +3532,17 @@ class LeadValidator:
                         await asyncio.sleep(60)
                         continue
 
+                # V2.5 Anti-Ban Governor: pause rescans during Copilot replies or 60m FloodWait
+                try:
+                    from app.sales_copilot.dispatch_queue import should_pause_background_work
+                    _gov_paused, _gov_reason = should_pause_background_work(self.redis_conn, getattr(self.db_helper, 'conn', None))
+                    if _gov_paused:
+                        logging.info(f"Rescan Scheduler paused by Anti-Ban Governor ({_gov_reason}). Sleeping 60s.")
+                        await asyncio.sleep(60)
+                        continue
+                except Exception:
+                    pass
+
                 # Query and schedule due channels via PriorityScheduler with leader lock
                 if hasattr(self, 'scheduler') and self.scheduler:
                     lock_ok = self.scheduler.acquire_leader_lock(ttl_seconds=30)
@@ -3550,7 +3561,11 @@ class LeadValidator:
                                 username = ch.get("channel_username")
                                 if not username:
                                     continue
-                                wm = int(ch.get("last_scanned_message_id") or 0)
+                                raw_wm = ch.get("last_scanned_message_id")
+                                try:
+                                    wm = int(raw_wm or 0)
+                                except (TypeError, ValueError):
+                                    wm = 0
                                 job_id = self.scheduler.schedule_channel_crawl(
                                     channel_id=channel_id,
                                     channel_username=username,
@@ -3901,6 +3916,26 @@ class LeadValidator:
                 logging.info(
                     f"Auto Folder Sync: Successfully verified and synced {len(target_admin_peers)} admin channels in 'My_Channels' / 'قنواتي'."
                 )
+
+                # V2.5 Closed-Loop Admin Detection: notify AI Sales Copilot when a lead grants Admin
+                if getattr(self, 'sales_copilot_engine', None):
+                    try:
+                        _admin_unames = {
+                            str(getattr(d.entity, 'username', '') or '').strip().lstrip('@').lower()
+                            for d in channels
+                            if not getattr(d.entity, 'left', False)
+                            and not getattr(d.entity, 'kicked', False)
+                            and not getattr(d.entity, 'deactivated', False)
+                            and (getattr(d.entity, 'creator', False) or getattr(d.entity, 'admin_rights', None) is not None)
+                            and getattr(d.entity, 'username', None)
+                        }
+                        if _admin_unames:
+                            await self.sales_copilot_engine.on_admin_channels_synced(
+                                admin_usernames=_admin_unames,
+                                admin_channel_ids=admin_channel_ids,
+                            )
+                    except Exception as _adm_sync_err:
+                        logging.debug(f"Auto Folder Sync -> Copilot admin hook note: {_adm_sync_err}")
 
                 # ----------------------------------------------------
                 # Step 2: Intake, Scrape & Extract Contacts for ALL Target Channels Joined by Tamer
@@ -4424,6 +4459,17 @@ class LeadValidator:
                 await asyncio.sleep(120)
                 continue
 
+            # V2.5 Single-Account Anti-Ban Governor: preempt outreach when Copilot has pending replies or FloodWait cooldown
+            try:
+                from app.sales_copilot.dispatch_queue import should_pause_background_work
+                _gov_paused, _gov_reason = should_pause_background_work(self.redis_conn, getattr(self.db_helper, 'conn', None))
+                if _gov_paused:
+                    logging.info(f"Campaign Dispatcher paused by Anti-Ban Governor ({_gov_reason}). Sleeping 30s.")
+                    await asyncio.sleep(30)
+                    continue
+            except Exception:
+                pass
+
             # ── Active Human Working Hours Check (Cairo 11:00 AM - 08:00 PM) ──
             now_utc_hour = datetime.now(timezone.utc).hour
             active_start_utc = int(os.getenv("CAMPAIGN_ACTIVE_HOURS_START_UTC", 9))
@@ -4474,6 +4520,17 @@ class LeadValidator:
                            OR (cl.status = 'processing' AND cl.sent_at IS NULL AND cl.last_attempt_at < NOW() - INTERVAL '15 minutes'))
                           AND l.contact_username IS NOT NULL
                           AND l.contact_username != ''
+                          AND (
+                              COALESCE(l.outreach_priority, cl.priority, 'P3') IN ('P0', 'P1')
+                              OR NOT EXISTS (
+                                  SELECT 1 FROM campaign_logs cl_hi
+                                  JOIN leads l_hi ON cl_hi.lead_id = l_hi.id
+                                  WHERE cl_hi.status = 'approved'
+                                    AND COALESCE(l_hi.outreach_priority, cl_hi.priority, 'P3') IN ('P0', 'P1')
+                                    AND l_hi.contact_username IS NOT NULL
+                                    AND l_hi.contact_username != ''
+                              )
+                          )
                           AND LOWER(TRIM(LEADING '@' FROM TRIM(l.contact_username))) NOT IN (
                               SELECT DISTINCT LOWER(TRIM(LEADING '@' FROM TRIM(l2.contact_username)))
                               FROM campaign_logs cl2
@@ -4787,6 +4844,11 @@ class LeadValidator:
                         error_message = f"Telegram rate limit: FloodWaitError ({flood_err.seconds}s)"
                         logging.warning(f"⚠️ Campaign Dispatcher: Rate limit triggered for @{target_username}: {error_message}. Setting cooling cooldown ({wait_seconds}s).")
                         self.redis_conn.set("health:user_session:dm_rate_limited_until", time.time() + wait_seconds, ex=wait_seconds + 3600)
+                        try:
+                            from app.sales_copilot.dispatch_queue import record_account_floodwait
+                            record_account_floodwait(self.redis_conn, seconds=int(flood_err.seconds), cooldown_minutes=60)
+                        except Exception:
+                            pass
                         # ── Outreach Engine: Record FloodWait ──────────────
                         if self.account_health_mgr:
                             self.account_health_mgr.record_flood_wait('user_session', 'send_message', flood_err.seconds)
@@ -5382,6 +5444,16 @@ class LeadValidator:
             logging.info("Validator queue listener is active. Monitoring priority queues...")
             while not self.shutdown_event.is_set():
                 try:
+                    try:
+                        from app.sales_copilot.dispatch_queue import should_pause_background_work
+                        _gov_paused, _gov_reason = should_pause_background_work(self.redis_conn, getattr(self.db_helper, 'conn', None))
+                        if _gov_paused:
+                            logging.debug(f"Validator loop paused by Anti-Ban Governor ({_gov_reason}).")
+                            await asyncio.sleep(20)
+                            continue
+                    except Exception:
+                        pass
+
                     res = await loop.run_in_executor(
                         None, 
                         self.redis_conn.blpop, 
