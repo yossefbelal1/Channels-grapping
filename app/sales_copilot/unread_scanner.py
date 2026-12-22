@@ -56,9 +56,9 @@ def compute_closing_goal(
     t = str(tier or "").upper().strip()
     subs = int(member_count or 0)
     if p == "P0" or t == "TIER_A" or subs >= 2000:
-        return "Fast Admin: 1-Month Free"
+        return "Fast Admin: Free Trial"
     if p == "P1" or t == "TIER_B" or subs >= 500:
-        return "1-Week Trial"
+        return "Free Trial / Starter"
     return "Prepaid"
 
 

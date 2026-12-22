@@ -36,8 +36,8 @@ _IGNORED_HANDLES = {
 }
 
 TIER_LABELS_AR = {
-    "STRONG_FREE_MONTH_ELIGIBLE": "🟢 قوية (مؤهّلة لشهر مجاني تبادل)",
-    "MEDIUM_WEEK_TRIAL_ONLY": "🟡 متوسطة (تجربة أسبوع أو مقدم)",
+    "STRONG_FREE_MONTH_ELIGIBLE": "🟢 قوية (تجربة مجانية · تصعيد لشهر عند الإصرار فقط)",
+    "MEDIUM_WEEK_TRIAL_ONLY": "🟡 متوسطة (تجربة مجانية أو مقدم)",
     "WEAK_PREPAID_ONLY": "🔴 ضعيفة/صغيرة (دفع مقدم فقط)",
 }
 

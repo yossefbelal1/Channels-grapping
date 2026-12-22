@@ -81,13 +81,13 @@ class TestValuePrioritizedUnreadInbox(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(compute_lead_value_rank("", "", False), 3)
         self.assertEqual(compute_lead_value_rank("P3", "Tier_D", True), 4)
 
-        self.assertEqual(compute_closing_goal("P0", "Tier_A", 1200), "Fast Admin: 1-Month Free")
-        self.assertEqual(compute_closing_goal("P1", "Tier_B", 900), "1-Week Trial")
+        self.assertEqual(compute_closing_goal("P0", "Tier_A", 1200), "Fast Admin: Free Trial")
+        self.assertEqual(compute_closing_goal("P1", "Tier_B", 900), "Free Trial / Starter")
         self.assertEqual(compute_closing_goal("P3", "Tier_D", 200), "Prepaid")
 
         badge = build_lead_intel_badge({"outreach_priority": "P0", "tier": "Tier_A", "member_count": 5000, "vip": True, "gold_score": 80})
         self.assertIn("P0 | Tier_A", badge)
-        self.assertIn("Fast Admin: 1-Month Free", badge)
+        self.assertIn("Fast Admin: Free Trial", badge)
         self.assertIn("VIP/Gold", badge)
 
     async def test_scan_sorts_p0_before_p1_before_p2_before_unknown_before_tier_d(self):
@@ -140,6 +140,8 @@ class TestIntelCardAndAntiBanGovernor(unittest.TestCase):
 
     def test_v25_real_skill_files_prompt_budget_under_1700_tokens(self):
         store = CopilotConfigStore()
+        self.assertIn("ممنوع تحدد مدة الفترة المجانية", store.skill_md)
+        self.assertIn("لا تذكر «شهر» إلا لو رفض الأسبوع وصمّم", store.decision_matrix_md)
         router = IntentRouter(store)
         brain = GeminiSalesBrain(store, router)
         dec = router.route("دي قناتي https://t.me/my_ch_test")
