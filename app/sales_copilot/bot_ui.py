@@ -1,0 +1,491 @@
+"""
+app/sales_copilot/bot_ui.py
+Operate-Mode Telegram App UI (clean HTML, zero Markdown parse crashes).
+Provides structured Arabic screens, persistent bottom app bar, BotFather commands,
+synchronized suggestion cards, Learning Center, Live Simulator, and 2-step Live safety gates.
+"""
+
+import html
+from typing import Any, Dict, List, Optional
+
+STAGE_LABELS: Dict[str, str] = {
+    "POST_OFFER": "📩 بعد العرض",
+    "INQUIRY": "💬 استفسار",
+    "TRIAL_SETUP": "🧪 تجهيز تجربة",
+    "PRICE_NEGOTIATION": "💰 تفاوض أسعار",
+    "PAYMENT_PENDING": "⏳ بانتظار الدفع",
+    "PAYMENT_VERIFY": "🔎 مراجعة إيصال",
+    "ADMIN_PENDING": "🔑 بانتظار الأدمن",
+    "CLOSED_WON": "🏆 عميل حالي",
+    "DECLINED": "🚫 غير مهتم",
+    "HUMAN_HANDOFF": "✋ استلام يدوي",
+}
+
+ACTION_BADGES: Dict[str, str] = {
+    "SEND_BINANCE_PAYMENT": "💰 دفع",
+    "REQUEST_ADMIN": "🔑 أدمن",
+    "REQUEST_ADMIN_EXCHANGE": "🔑 أدمن تبادل",
+    "REQUEST_ADMIN_EXTERNAL": "🔑 أدمن خارجي",
+    "SEND_NETWORK_FOLDER": "📂 مجلد",
+    "ALERT_TAMER_PAYMENT": "🔎 مراجعة دفع",
+    "MARK_DECLINED": "🚫 إغلاق",
+}
+
+OPTION_TITLES = (
+    "1️⃣ مباشر وسريع",
+    "2️⃣ ثقة ومصلحة مشتركة",
+    "3️⃣ تفاوض وإغلاق",
+)
+
+# Persistent Bottom App Bar labels -> internal action keys
+MENU_BUTTON_MAP: Dict[str, str] = {
+    "📥 الوارد المعلّق": "inbox",
+    "💬 المحادثات": "chats",
+    "🎓 مركز التعلّم": "learn",
+    "📊 الإحصائيات": "stats",
+    "🧪 اختبار الذكاء": "test",
+    "⚙️ الإعدادات": "settings",
+}
+
+BOT_COMMANDS: List[Dict[str, str]] = [
+    {"command": "start", "description": "الصفحة الرئيسية للنظام"},
+    {"command": "inbox", "description": "البطاقات والردود المعلّقة"},
+    {"command": "chats", "description": "إدارة المحادثات النشطة"},
+    {"command": "learn", "description": "مركز التعلّم وتدريب الذكاء"},
+    {"command": "test", "description": "محاكي اختبار ردود الذكاء"},
+    {"command": "stats", "description": "إحصائيات القبول والتكلفة"},
+    {"command": "settings", "description": "إعدادات الأمان والتشغيل"},
+]
+
+
+def esc(value: Any, limit: Optional[int] = None) -> str:
+    s = str(value if value is not None else "")
+    if limit is not None and len(s) > limit:
+        s = s[: max(0, limit - 1)] + "…"
+    return html.escape(s, quote=False)
+
+
+def stage_label(stage: str) -> str:
+    return STAGE_LABELS.get((stage or "").upper(), esc(stage or "POST_OFFER"))
+
+
+def progress_bar(pct: float, width: int = 10) -> str:
+    clamped = max(0.0, min(100.0, float(pct or 0.0)))
+    filled = int(round((clamped / 100.0) * width))
+    return "█" * filled + "░" * (width - filled)
+
+
+def build_main_reply_keyboard() -> Dict[str, Any]:
+    return {
+        "keyboard": [
+            [{"text": "📥 الوارد المعلّق"}, {"text": "💬 المحادثات"}, {"text": "🎓 مركز التعلّم"}],
+            [{"text": "📊 الإحصائيات"}, {"text": "🧪 اختبار الذكاء"}, {"text": "⚙️ الإعدادات"}],
+        ],
+        "resize_keyboard": True,
+        "is_persistent": True,
+    }
+
+
+def build_home_keyboard() -> Dict[str, Any]:
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "📥 الوارد المعلّق", "callback_data": "sc:nav:inbox"},
+                {"text": "💬 المحادثات", "callback_data": "sc:nav:chats"},
+            ],
+            [
+                {"text": "🎓 مركز التعلّم", "callback_data": "sc:nav:learn"},
+                {"text": "🧪 اختبار الذكاء", "callback_data": "sc:nav:test"},
+            ],
+            [
+                {"text": "📊 الإحصائيات", "callback_data": "sc:nav:stats"},
+                {"text": "⚙️ الإعدادات", "callback_data": "sc:nav:settings"},
+            ],
+        ]
+    }
+
+
+def render_home_screen(
+    enabled: bool,
+    dry_run: bool,
+    model: str,
+    owner_count: int,
+    stats: Dict[str, Any],
+    active_chats: int = 0,
+    kill_switch: bool = False,
+) -> str:
+    if kill_switch:
+        mode_line = "🔴 إيقاف طوارئ مفعّل (Kill Switch)"
+    elif not enabled:
+        mode_line = "⚪ المساعد متوقف (Paused)"
+    elif dry_run:
+        mode_line = "🟡 تجريبي آمن (DRY_RUN)"
+    else:
+        mode_line = "🟢 تشغيل مباشر (LIVE)"
+
+    pending = int(stats.get("pending", 0) or 0)
+    acc = float(stats.get("acceptance_rate_pct", 0.0) or 0.0)
+    zero_tok = int(stats.get("zero_token_cards", 0) or 0)
+    total_cards = int(stats.get("total_cards", 0) or 0)
+    edits = int(stats.get("edited_sent", 0) or 0)
+
+    return (
+        "<b>🤖 Tamer Sales Copilot</b>\n"
+        f"<i>نظام إدارة ومبيعات تيليجرام الذكي</i>\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        f"• <b>الحالة:</b> {mode_line}\n"
+        f"• <b>الموديل:</b> <code>{esc(model)}</code> | <b>الحسابات المصرّح لها:</b> {owner_count}\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        f"📥 معلّق: <b>{pending}</b>  |  💬 محادثات: <b>{active_chats}</b>\n"
+        f"🎓 تصحيحات متعلَّمة: <b>{edits}</b>  |  ⚡ 0-توكن: <b>{zero_tok}/{total_cards}</b>\n"
+        f"🎯 نسبة القبول: <code>{progress_bar(acc)}</code> <b>{acc:.1f}%</b>\n"
+        "\nاختار القسم من القائمة تحت أو من الأزرار:"
+    )
+
+
+def render_suggestion_card(
+    lead_label: str,
+    stage: str,
+    route_mode: str,
+    incoming_text: str,
+    coach_tip: str,
+    options: List[Dict[str, Any]],
+    guardrail_warning: str = "",
+    pinned_text: Optional[str] = None,
+    channel_username: Optional[str] = None,
+    dry_run: bool = True,
+    message_type: str = "text",
+) -> str:
+    mode_badge = "⚡ 0 توكنز" if route_mode == "zero_token" else "🧠 Gemini"
+    dry_tag = " · 🟡 تجريبي" if dry_run else " · 🟢 LIVE"
+    ch_part = f" (<code>@{esc(channel_username.lstrip('@'))}</code>)" if channel_username else ""
+    msg_icon = "🎙️ رسالة صوتية مفرّغة" if message_type == "voice" else ("📷 صورة/إيصال" if message_type == "photo" else "📩 رسالة العميل")
+
+    lines = [
+        f"<b>🎯 {esc(lead_label)}</b>{ch_part}",
+        f"{stage_label(stage)}  |  {mode_badge}{dry_tag}",
+        "━━━━━━━━━━━━━━━━━━",
+        f"<b>{msg_icon}:</b>\n<blockquote>{esc(incoming_text, 450)}</blockquote>",
+    ]
+    if pinned_text:
+        lines.append(f"📌 <b>المثبّت:</b> <i>{esc(pinned_text, 140)}</i>")
+    if guardrail_warning:
+        lines.append(f"<b>{esc(guardrail_warning)}</b>")
+    if coach_tip:
+        lines.append(f"💡 <b>نصيحة البيع:</b> {esc(coach_tip, 220)}")
+
+    lines.append("")
+    for idx, opt in enumerate(options[:3]):
+        title = OPTION_TITLES[idx]
+        badges: List[str] = []
+        act = str(opt.get("action_tag", "NONE") or "NONE").upper()
+        if act in ACTION_BADGES:
+            badges.append(ACTION_BADGES[act])
+        if opt.get("should_pin"):
+            badges.append("📌 تثبيت")
+        suffix = f" · <code>{' + '.join(badges)}</code>" if badges else ""
+        lines.append(f"<b>{title}</b>{suffix}\n<blockquote>{esc(opt.get('text', ''), 340)}</blockquote>")
+
+    return "\n".join(lines)
+
+
+def build_suggestion_keyboard(
+    feedback_id: int,
+    stage: str,
+    pin_override: bool = False,
+) -> Dict[str, Any]:
+    pin_label = "📌 تثبيت: ✅" if pin_override else "📌 تثبيت: ❌"
+    rows = [
+        [
+            {"text": "✅ إرسال 1", "callback_data": f"sc:send:{feedback_id}:1"},
+            {"text": "✅ إرسال 2", "callback_data": f"sc:send:{feedback_id}:2"},
+            {"text": "✅ إرسال 3", "callback_data": f"sc:send:{feedback_id}:3"},
+        ],
+        [
+            {"text": pin_label, "callback_data": f"sc:togglepin:{feedback_id}"},
+            {"text": "✏️ تصحيح وتعليم", "callback_data": f"sc:edit:{feedback_id}"},
+        ],
+        [
+            {"text": "❌ رفض", "callback_data": f"sc:reject:{feedback_id}"},
+            {"text": "✋ يدوي", "callback_data": f"sc:takeover:{feedback_id}"},
+            {"text": "📜 آخر 5 رسائل", "callback_data": f"sc:hist:{feedback_id}"},
+        ],
+    ]
+    if stage in ("PAYMENT_PENDING", "PAYMENT_VERIFY", "ADMIN_PENDING"):
+        rows.append([
+            {"text": "💰 تأكيد استلام الدفع", "callback_data": f"sc:payok:{feedback_id}"},
+            {"text": "🏁 إغلاق كعميل حالي", "callback_data": f"sc:closewon:{feedback_id}"},
+        ])
+    return {"inline_keyboard": rows}
+
+
+def render_inbox_screen(pending_cards: List[Dict[str, Any]]) -> tuple:
+    if not pending_cards:
+        text = (
+            "<b>📥 الوارد المعلّق</b>\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            "✅ مفيش أي بطاقات معلّقة حالياً. أول ما عميل يرد هتوصللك هنا فوراً."
+        )
+        kb = {"inline_keyboard": [
+            [{"text": "🔄 تحديث", "callback_data": "sc:nav:inbox"}, {"text": "🔙 الرئيسية", "callback_data": "sc:nav:home"}]
+        ]}
+        return text, kb
+
+    lines = [f"<b>📥 الوارد المعلّق ({len(pending_cards)})</b>", "━━━━━━━━━━━━━━━━━━"]
+    rows = []
+    for c in pending_cards:
+        fid = c["id"]
+        handle = c.get("contact_username") or str(c.get("telegram_user_id") or "lead")
+        stg = stage_label(c.get("stage", "POST_OFFER"))
+        preview = esc(c.get("trigger_message_text", ""), 48)
+        lines.append(f"• <b>@{esc(handle)}</b> ({stg})\n  <i>{preview}</i>")
+        rows.append([{"text": f"📂 فتح @{handle[:18]} (#{fid})", "callback_data": f"sc:open:{fid}"}])
+
+    rows.append([{"text": "🔄 تحديث", "callback_data": "sc:nav:inbox"}, {"text": "🔙 الرئيسية", "callback_data": "sc:nav:home"}])
+    return "\n".join(lines), {"inline_keyboard": rows}
+
+
+def render_chats_screen(conversations: List[Dict[str, Any]]) -> tuple:
+    if not conversations:
+        text = (
+            "<b>💬 المحادثات المتابَعة</b>\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            "لا توجد محادثات مسجّلة بعد. يمكنك إضافة عميل يدوياً بالزر بالأسفل."
+        )
+        kb = {"inline_keyboard": [
+            [{"text": "➕ إضافة عميل (@user)", "callback_data": "sc:enroll:start"}],
+            [{"text": "🔄 تحديث", "callback_data": "sc:nav:chats"}, {"text": "🔙 الرئيسية", "callback_data": "sc:nav:home"}],
+        ]}
+        return text, kb
+
+    lines = [f"<b>💬 المحادثات النشطة ({len(conversations)})</b>", "━━━━━━━━━━━━━━━━━━"]
+    rows = []
+    for conv in conversations:
+        cid = conv["id"]
+        handle = conv.get("contact_username") or str(conv.get("telegram_user_id") or f"id_{cid}")
+        mode_icon = "⏸️" if conv.get("mode") == "paused_human" else "🤖"
+        lines.append(f"{mode_icon} <b>@{esc(handle)}</b> — {stage_label(conv.get('stage', 'POST_OFFER'))}")
+        rows.append([{"text": f"{mode_icon} @{handle[:20]}", "callback_data": f"sc:chat:{cid}"}])
+
+    rows.append([{"text": "➕ إضافة عميل (@user)", "callback_data": "sc:enroll:start"}])
+    rows.append([{"text": "🔄 تحديث", "callback_data": "sc:nav:chats"}, {"text": "🔙 الرئيسية", "callback_data": "sc:nav:home"}])
+    return "\n".join(lines), {"inline_keyboard": rows}
+
+
+def render_chat_detail_screen(conv: Dict[str, Any], last_5_msgs: List[Dict[str, Any]]) -> tuple:
+    cid = conv["id"]
+    handle = conv.get("contact_username") or str(conv.get("telegram_user_id") or f"id_{cid}")
+    is_paused = conv.get("mode") == "paused_human"
+    mode_txt = "⏸️ يدوي (متوقف مؤقتاً)" if is_paused else "🤖 المساعد نشط"
+
+    lines = [
+        f"<b>💬 @{esc(handle)}</b>",
+        f"{stage_label(conv.get('stage', 'POST_OFFER'))} | {mode_txt}",
+        f"🔢 ردود المساعد: <b>{int(conv.get('ai_turn_count') or 0)}</b>",
+        "━━━━━━━━━━━━━━━━━━",
+    ]
+    if conv.get("pinned_message_text"):
+        lines.append(f"📌 <b>المثبّت:</b> <i>{esc(conv['pinned_message_text'], 220)}</i>")
+    if conv.get("summary_notes"):
+        lines.append(f"📝 <b>الملخص:</b> {esc(conv['summary_notes'], 220)}")
+
+    lines.append("\n<b>📜 آخر 5 رسائل:</b>")
+    if last_5_msgs:
+        for m in last_5_msgs:
+            role = "👤 العميل" if m.get("sender_role") == "lead" else "🧑‍💼 تامر"
+            lines.append(f"• <b>{role}:</b> {esc(m.get('content_text', ''), 120)}")
+    else:
+        lines.append("<i>لا توجد رسائل محفوظة بعد.</i>")
+
+    toggle_btn = (
+        {"text": "▶️ إعادة تفعيل المساعد", "callback_data": f"sc:chat_resume:{cid}"}
+        if is_paused
+        else {"text": "⏸️ إيقاف مؤقت (يدوي)", "callback_data": f"sc:chat_pause:{cid}"}
+    )
+    kb = {"inline_keyboard": [
+        [toggle_btn, {"text": "📌 تحديث ملاحظة مثبتة", "callback_data": f"sc:chat_pin:{cid}"}],
+        [{"text": "🏁 إغلاق كعميل حالي", "callback_data": f"sc:chat_close:{cid}"}],
+        [{"text": "🔙 المحادثات", "callback_data": "sc:nav:chats"}, {"text": "🏠 الرئيسية", "callback_data": "sc:nav:home"}],
+    ]}
+    return "\n".join(lines), kb
+
+
+def render_learning_center_screen(stats: Dict[str, Any], recent_edits: List[Dict[str, Any]]) -> tuple:
+    acc = float(stats.get("acceptance_rate_pct", 0.0) or 0.0)
+    edits_cnt = len(recent_edits)
+    total_edits_db = int(stats.get("edited_sent", 0) or 0)
+    zero_tok = int(stats.get("zero_token_cards", 0) or 0)
+    total_cards = int(stats.get("total_cards", 0) or 0)
+    ready = "✅ جاهز للـ Autopilot" if acc >= 90.0 and total_cards >= 20 else "⏳ قيد التدريب (الهدف 90%+)"
+
+    lines = [
+        "<b>🎓 مركز التعلّم وتدريب الذكاء</b>",
+        "━━━━━━━━━━━━━━━━━━",
+        f"🎯 <b>دقة أسلوبك:</b> <code>{progress_bar(acc)}</code> <b>{acc:.1f}%</b>",
+        f"📌 <b>الحالة:</b> {ready}",
+        f"📚 <b>إجمالي التصحيحات والأمثلة المتعلَّمة:</b> {total_edits_db}",
+        f"⚡ <b>ردود 0-توكن:</b> {zero_tok} من {total_cards}",
+    ]
+    if recent_edits:
+        lines.append("\n<b>آخر ما تعلّمه منك:</b>")
+        for e in recent_edits[:3]:
+            trig = esc(e.get("trigger_message_text", ""), 42)
+            ans = esc(e.get("final_sent_text", ""), 60)
+            lines.append(f"• <i>{trig}</i>\n  ↳ <b>{ans}</b>")
+
+    kb = {"inline_keyboard": [
+        [
+            {"text": "➕ علّمني مثال جديد", "callback_data": "sc:learn:teach"},
+            {"text": f"📚 التصحيحات ({total_edits_db})", "callback_data": "sc:learn:edits"},
+        ],
+        [
+            {"text": "📋 قوالبي الـ 5", "callback_data": "sc:learn:templates"},
+            {"text": "🧠 تقرير التحليل", "callback_data": "sc:learn:distill"},
+        ],
+        [
+            {"text": "🔄 تحديث الملفات", "callback_data": "sc:learn:reload"},
+            {"text": "🔙 الرئيسية", "callback_data": "sc:nav:home"},
+        ],
+    ]}
+    return "\n".join(lines), kb
+
+
+def render_edits_list_screen(edits: List[Dict[str, Any]]) -> tuple:
+    if not edits:
+        return (
+            "<b>📚 سجل التصحيحات والأمثلة المتعلَّمة</b>\n━━━━━━━━━━━━━━━━━━\n"
+            "لا توجد تصحيحات بعد. اضغط «➕ علّمني مثال جديد» لتدريب المساعد فوراً.",
+            {"inline_keyboard": [
+                [{"text": "➕ علّمني مثال جديد", "callback_data": "sc:learn:teach"}],
+                [{"text": "🔙 مركز التعلّم", "callback_data": "sc:nav:learn"}],
+            ]},
+        )
+
+    lines = [f"<b>📚 آخر {len(edits)} تصحيح ومثال متعلَّم</b>", "━━━━━━━━━━━━━━━━━━"]
+    rows = []
+    for e in edits[:8]:
+        eid = e["id"]
+        intent = esc(e.get("detected_intent") or "GENERAL")
+        trig = esc(e.get("trigger_message_text", ""), 45)
+        ans = esc(e.get("final_sent_text", ""), 80)
+        tag = "✍️ يدوي" if e.get("decision") == "taught_manual" else "✏️ تصحيح"
+        lines.append(f"<b>#{eid}</b> [{tag} · {intent}]\n• العميل: <i>{trig}</i>\n• تامر: <blockquote>{ans}</blockquote>")
+        rows.append([{"text": f"🗑️ حذف مثال #{eid}", "callback_data": f"sc:learn:del:{eid}"}])
+
+    rows.append([{"text": "➕ علّمني مثال جديد", "callback_data": "sc:learn:teach"}, {"text": "🔙 مركز التعلّم", "callback_data": "sc:nav:learn"}])
+    return "\n".join(lines), {"inline_keyboard": rows}
+
+
+def render_templates_screen(config_store) -> tuple:
+    templates = (config_store.playbook.get("verbatim_pinned_templates") or {}) if config_store else {}
+    names = {
+        "template_1_rate_card_full": "1️⃣ قائمة الأسعار + شرح التبادل",
+        "template_2_trial_yield_and_rates": "2️⃣ نتيجة التجربة (20-50) + الأسعار",
+        "template_3_simple_value_pitch": "3️⃣ الفكرة ببساطة",
+        "template_5_win_win_followup": "4️⃣ بنكمل بعض (Win-Win)",
+        "template_6_free_channel_audit": "5️⃣ نصيحة تحسين محتوى القناة",
+    }
+    lines = ["<b>📋 قوالبك الـ 5 الرسمية (0 توكنز)</b>", "━━━━━━━━━━━━━━━━━━"]
+    for key, title in names.items():
+        body = templates.get(key, "")
+        lines.append(f"<b>{title}</b>\n<blockquote>{esc(body, 220)}</blockquote>")
+    kb = {"inline_keyboard": [
+        [{"text": "🔄 إعادة تحميل القوالب", "callback_data": "sc:learn:reload"}],
+        [{"text": "🔙 مركز التعلّم", "callback_data": "sc:nav:learn"}, {"text": "🏠 الرئيسية", "callback_data": "sc:nav:home"}],
+    ]}
+    return "\n".join(lines), kb
+
+
+def render_stats_screen(stats: Dict[str, Any]) -> tuple:
+    total = int(stats.get("total_cards", 0) or 0)
+    resolved = int(stats.get("resolved_cards", 0) or 0)
+    unedited = int(stats.get("unedited_sent", 0) or 0)
+    edited = int(stats.get("edited_sent", 0) or 0)
+    rejected = int(stats.get("rejected", 0) or 0)
+    pending = int(stats.get("pending", 0) or 0)
+    zero_tok = int(stats.get("zero_token_cards", 0) or 0)
+    acc = float(stats.get("acceptance_rate_pct", 0.0) or 0.0)
+    in_t = int(stats.get("total_input_tokens", 0) or 0)
+    cache_t = int(stats.get("total_cached_tokens", 0) or 0)
+    out_t = int(stats.get("total_output_tokens", 0) or 0)
+    cost = float(stats.get("total_cost_usd", 0.0) or 0.0)
+
+    text = (
+        "<b>📊 إحصائيات الأداء والتكلفة</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        f"🎯 <b>نسبة القبول بدون تعديل:</b>\n<code>{progress_bar(acc, 14)}</code> <b>{acc:.1f}%</b>\n\n"
+        f"• إجمالي البطاقات: <b>{total}</b> (معلّق: {pending} | محسوم: {resolved})\n"
+        f"• إرسال مباشر: <b>{unedited}</b> | تصحيحات: <b>{edited}</b> | رفض: <b>{rejected}</b>\n"
+        f"• ⚡ ردود 0-توكن: <b>{zero_tok}</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        f"🔤 <b>التوكنز:</b> In <code>{in_t:,}</code> | Cache <code>{cache_t:,}</code> | Out <code>{out_t:,}</code>\n"
+        f"💵 <b>التكلفة التقديرية:</b> <code>${cost:.4f}</code>"
+    )
+    kb = {"inline_keyboard": [
+        [{"text": "🔄 تحديث", "callback_data": "sc:nav:stats"}, {"text": "🔙 الرئيسية", "callback_data": "sc:nav:home"}]
+    ]}
+    return text, kb
+
+
+def render_settings_screen(
+    enabled: bool,
+    dry_run: bool,
+    model: str,
+    playbook_version: str,
+    owner_ids: List[int],
+    kill_switch: bool,
+) -> tuple:
+    owners_txt = "\n".join(f"  • <code>{uid}</code>" for uid in owner_ids) or "  • (غير محدد)"
+    en_btn = {"text": "⚪ إيقاف المساعد" if enabled else "🟢 تشغيل المساعد", "callback_data": "sc:set:toggle_en"}
+    mode_btn = (
+        {"text": "🟢 تفعيل الإرسال الفعلي (LIVE)", "callback_data": "sc:set:live_ask"}
+        if dry_run
+        else {"text": "🟡 العودة للوضع التجريبي (DRY_RUN)", "callback_data": "sc:set:dry_on"}
+    )
+    text = (
+        "<b>⚙️ إعدادات المساعد والأمان</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        f"• التشغيل: <b>{'🟢 مفعّل' if enabled else '⚪ متوقف'}</b>\n"
+        f"• وضع الإرسال: <b>{'🟡 تجريبي آمن (DRY_RUN)' if dry_run else '🟢 إرسال فعلي (LIVE)'}</b>\n"
+        f"• إيقاف الطوارئ (Kill Switch): <b>{'🔴 نشط' if kill_switch else '🟢 سليم'}</b>\n"
+        f"• الموديل: <code>{esc(model)}</code>\n"
+        f"• نسخة القوالب: <code>{esc(playbook_version)}</code>\n\n"
+        f"<b>👥 الحسابات المصرّح لها بالتحكم ({len(owner_ids)}):</b>\n{owners_txt}\n"
+        "<i>ملاحظة: لو الحساب الثاني لسه مستلمش إشعارات، افتح البوت منه واضغط /start مرة واحدة.</i>"
+    )
+    kb = {"inline_keyboard": [
+        [en_btn],
+        [mode_btn],
+        [{"text": "🔄 تحديث القوالب", "callback_data": "sc:learn:reload"}, {"text": "🔙 الرئيسية", "callback_data": "sc:nav:home"}],
+    ]}
+    return text, kb
+
+
+def render_simulator_result(
+    sample_msg: str,
+    intent: str,
+    route_mode: str,
+    coach_tip: str,
+    options: List[Dict[str, Any]],
+    guardrail_warning: str = "",
+) -> tuple:
+    badge = "⚡ 0 توكنز" if route_mode == "zero_token" else "🧠 Gemini"
+    lines = [
+        f"<b>🧪 نتيجة محاكي الذكاء</b>  |  {badge}",
+        f"🏷️ التصنيف: <code>{esc(intent)}</code>",
+        "━━━━━━━━━━━━━━━━━━",
+        f"<b>رسالة العميل التجريبية:</b>\n<blockquote>{esc(sample_msg, 300)}</blockquote>",
+    ]
+    if guardrail_warning:
+        lines.append(f"<b>{esc(guardrail_warning)}</b>")
+    if coach_tip:
+        lines.append(f"💡 <b>نصيحة البيع:</b> {esc(coach_tip, 220)}")
+    lines.append("")
+    for idx, opt in enumerate(options[:3]):
+        lines.append(f"<b>{OPTION_TITLES[idx]}</b>\n<blockquote>{esc(opt.get('text', ''), 320)}</blockquote>")
+    lines.append("\n<i>(لم يتم إرسال أي رسالة لأي عميل حقيقي)</i>")
+    kb = {"inline_keyboard": [
+        [{"text": "✏️ علّمه رد أحسن", "callback_data": "sc:sim:teach"}, {"text": "🧪 جرّب رسالة تانية", "callback_data": "sc:nav:test"}],
+        [{"text": "🔙 الرئيسية", "callback_data": "sc:nav:home"}],
+    ]}
+    return "\n".join(lines), kb

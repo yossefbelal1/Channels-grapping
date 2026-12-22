@@ -234,3 +234,104 @@ class FeedbackLearner:
             ans = str(e.get("final_sent_text") or "").replace("\n", " ")[:120]
             lines.append(f"{i}. [{intent}] العميل: {trig} ⇐ تامر: {ans}")
         return "\n".join(lines)
+
+    def get_pending_cards(self, limit: int = 8) -> List[Dict[str, Any]]:
+        conn = self._get_conn()
+        if conn is None:
+            return []
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(
+                """
+                SELECT af.id, af.conversation_id, af.trigger_message_text, af.detected_intent,
+                       af.stage, af.route_mode, af.created_at,
+                       lc.contact_username, lc.telegram_user_id
+                FROM ai_reply_feedback af
+                LEFT JOIN lead_conversations lc ON lc.id = af.conversation_id
+                WHERE af.decision = 'pending'
+                ORDER BY af.created_at DESC, af.id DESC
+                LIMIT %s;
+                """,
+                (int(limit),),
+            )
+            return [dict(r) for r in cur.fetchall()]
+
+    def get_recent_edits_full(self, limit: int = 10) -> List[Dict[str, Any]]:
+        conn = self._get_conn()
+        if conn is None:
+            return []
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(
+                """
+                SELECT id, detected_intent, trigger_message_text, final_sent_text, decision, resolved_at
+                FROM ai_reply_feedback
+                WHERE was_edited = TRUE AND final_sent_text IS NOT NULL AND final_sent_text != ''
+                ORDER BY resolved_at DESC NULLS LAST, id DESC
+                LIMIT %s;
+                """,
+                (int(limit),),
+            )
+            return [dict(r) for r in cur.fetchall()]
+
+    def add_taught_example(
+        self,
+        trigger_text: str,
+        ideal_reply: str,
+        intent: str = "GENERAL_NEGOTIATION",
+    ) -> int:
+        conn = self._get_conn()
+        if conn is None:
+            return 0
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO ai_reply_feedback (
+                    conversation_id, trigger_message_text, detected_intent, stage, route_mode,
+                    decision, final_sent_text, was_edited, resolved_at
+                )
+                VALUES (NULL, %s, %s, 'LEARNED', 'manual_teach', 'taught_manual', %s, TRUE, NOW())
+                RETURNING id;
+                """,
+                (trigger_text.strip(), (intent or "GENERAL_NEGOTIATION").upper(), ideal_reply.strip()),
+            )
+            fid = int(cur.fetchone()[0])
+            conn.commit()
+        return fid
+
+    def delete_correction(self, feedback_id: int) -> bool:
+        conn = self._get_conn()
+        if conn is None:
+            return False
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT decision FROM ai_reply_feedback WHERE id = %s;",
+                (int(feedback_id),),
+            )
+            row = cur.fetchone()
+            if not row:
+                return False
+            if row[0] == "taught_manual":
+                cur.execute("DELETE FROM ai_reply_feedback WHERE id = %s;", (int(feedback_id),))
+            else:
+                cur.execute(
+                    "UPDATE ai_reply_feedback SET was_edited = FALSE, decision = 'deleted' WHERE id = %s;",
+                    (int(feedback_id),),
+                )
+            conn.commit()
+        return True
+
+    def list_conversations(self, limit: int = 12) -> List[Dict[str, Any]]:
+        conn = self._get_conn()
+        if conn is None:
+            return []
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(
+                """
+                SELECT lc.*, l.channel_username
+                FROM lead_conversations lc
+                LEFT JOIN leads l ON l.id = lc.lead_id
+                ORDER BY lc.updated_at DESC, lc.id DESC
+                LIMIT %s;
+                """,
+                (int(limit),),
+            )
+            return [dict(r) for r in cur.fetchall()]

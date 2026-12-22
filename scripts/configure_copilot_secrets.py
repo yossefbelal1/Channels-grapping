@@ -289,6 +289,14 @@ def main() -> int:
 
     if owner_id_int:
         updates["TAMER_OWNER_TELEGRAM_ID"] = str(owner_id_int)
+        extra_ids = input("IDs حسابات إضافية مسموح لها بالتحكم (مفصولة بفاصلة، Enter للتخطي): ").strip()
+        all_ids = [str(owner_id_int)]
+        for part in extra_ids.replace(";", ",").split(","):
+            p = part.strip()
+            if p.isdigit() and p not in all_ids:
+                all_ids.append(p)
+        updates["TAMER_OWNER_TELEGRAM_IDS"] = ",".join(all_ids)
+        updates["COPILOT_ALLOW_MAIN_ACCOUNT"] = "true"
 
     # Step B: Gemini API Key
     gemini_key = getpass.getpass("\n2) الصق GEMINI_API_KEY (مخفي، يبدأ بـ AQ. — Enter للتخطي): ").strip()

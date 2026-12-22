@@ -2,7 +2,8 @@
 app/sales_copilot/copilot_engine.py
 Main orchestrator connecting Telethon incoming/outgoing listeners, strict scope gate,
 first-seen 5-message + pinned bootstrap, voice transcription, photo relay, debouncer,
-Zero-Token router, Gemini Helium brain, ActionHydrator, FeedbackLearner, Control Bot,
+Zero-Token router, Gemini Helium brain, ActionHydrator, FeedbackLearner,
+Multi-Owner App Control Bot (synchronized across Tamer's accounts),
 and Global Single-Lane AccountDispatchQueue.
 """
 
@@ -15,8 +16,25 @@ from typing import Any, Dict, List, Optional
 from psycopg2.extras import RealDictCursor
 
 from app.sales_copilot.action_hydrator import ActionHydrator
+from app.sales_copilot.bot_ui import (
+    build_home_keyboard,
+    build_main_reply_keyboard,
+    build_suggestion_keyboard,
+    esc,
+    render_chat_detail_screen,
+    render_chats_screen,
+    render_edits_list_screen,
+    render_home_screen,
+    render_inbox_screen,
+    render_learning_center_screen,
+    render_settings_screen,
+    render_simulator_result,
+    render_stats_screen,
+    render_suggestion_card,
+    render_templates_screen,
+)
 from app.sales_copilot.config_store import CopilotConfigStore
-from app.sales_copilot.control_bot import CopilotControlBot, build_card_keyboard, build_card_text
+from app.sales_copilot.control_bot import CopilotControlBot
 from app.sales_copilot.debouncer import BufferedMessage, MessageDebouncer
 from app.sales_copilot.dispatch_queue import (
     AccountDispatchQueue,
@@ -32,6 +50,7 @@ logger = logging.getLogger(__name__)
 
 MAX_AI_TURNS_PER_CHAT = int(os.getenv("COPILOT_MAX_AI_TURNS", "20"))
 TERMINAL_STAGES = {"CLOSED_WON", "DECLINED"}
+CARD_MSGS_PREFIX = "copilot:card_msgs:"
 
 
 class SalesCopilotEngine:
@@ -63,15 +82,60 @@ class SalesCopilotEngine:
             on_callback=self._handle_bot_callback,
             on_command=self._handle_bot_command,
             on_edit_text=self._handle_bot_edit_text,
+            on_menu_action=self._handle_menu_action,
+            on_text_input=self._handle_wizard_text,
         )
 
         self._handlers = []
+        self._card_msgs_mem: Dict[int, Dict[int, int]] = {}
+        self._last_sim_prompt: Dict[int, Dict[str, str]] = {}
 
     def _conn(self):
         if self.db_helper is not None:
             self.db_helper.check_connection()
             return self.db_helper.conn
         return self._db_conn
+
+    # ── Cross-Account Card Message Map ──────────────────────────────────────
+    def _save_card_msgs(self, feedback_id: int, msgs: Dict[int, int]) -> None:
+        if not msgs:
+            return
+        self._card_msgs_mem[int(feedback_id)] = {int(k): int(v) for k, v in msgs.items()}
+        if self.redis_conn is not None:
+            try:
+                key = f"{CARD_MSGS_PREFIX}{feedback_id}"
+                mapping = {str(k): str(v) for k, v in msgs.items()}
+                if hasattr(self.redis_conn, "hset"):
+                    self.redis_conn.hset(key, mapping=mapping)
+                    self.redis_conn.expire(key, 86400 * 7)
+            except Exception:
+                pass
+
+    def _get_card_msgs(self, feedback_id: int, fallback_chat_id: Optional[int] = None, fallback_msg_id: Optional[int] = None) -> Dict[int, int]:
+        out: Dict[int, int] = dict(self._card_msgs_mem.get(int(feedback_id), {}))
+        if not out and self.redis_conn is not None and hasattr(self.redis_conn, "hgetall"):
+            try:
+                raw = self.redis_conn.hgetall(f"{CARD_MSGS_PREFIX}{feedback_id}") or {}
+                for k, v in raw.items():
+                    ks = k.decode() if isinstance(k, bytes) else str(k)
+                    vs = v.decode() if isinstance(v, bytes) else str(v)
+                    out[int(ks)] = int(vs)
+            except Exception:
+                pass
+        if not out and fallback_chat_id and fallback_msg_id:
+            out[int(fallback_chat_id)] = int(fallback_msg_id)
+        return out
+
+    async def _ensure_main_account_authorized(self) -> None:
+        allow_main = os.getenv("COPILOT_ALLOW_MAIN_ACCOUNT", "true").strip().lower() in ("1", "true", "yes", "on")
+        if not allow_main or not self.user_client:
+            return
+        try:
+            me = await self.user_client.get_me()
+            if me and getattr(me, "id", None):
+                self.control_bot.add_owner_id(int(me.id))
+        except Exception:
+            pass
 
     def register_handlers(self) -> None:
         if not self.user_client:
@@ -102,6 +166,7 @@ class SalesCopilotEngine:
         self._handlers = []
 
     async def run_control_bot_loop(self) -> None:
+        await self._ensure_main_account_authorized()
         await self.control_bot.run_polling_loop(self.shutdown_event)
 
     def shutdown(self) -> None:
@@ -126,7 +191,6 @@ class SalesCopilotEngine:
         clean_user = (username or "").strip().lstrip("@")
 
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
-            # 1. Existing tracked conversation (covers manual /enroll too)
             cur.execute(
                 """
                 SELECT lc.*, l.channel_username
@@ -142,7 +206,6 @@ class SalesCopilotEngine:
             if existing:
                 return dict(existing)
 
-            # 2. Strict campaign_logs scope gate (post-Message #2 ONLY)
             cur.execute(
                 """
                 SELECT cl.id AS campaign_log_id, cl.lead_id, l.contact_username, l.channel_username
@@ -339,7 +402,6 @@ class SalesCopilotEngine:
             peer = await event.get_input_chat()
             conv = await self.bootstrap_history_if_needed(conv, peer)
 
-            # Determine content type
             raw_text = (getattr(event, "raw_text", "") or "").strip()
             msg_type = "text"
             transcription_source = "none"
@@ -362,23 +424,20 @@ class SalesCopilotEngine:
                 transcription_source=transcription_source,
             )
 
-            # Silent terminal/paused gate
             if conv.get("stage") in TERMINAL_STAGES or conv.get("mode") == "paused_human":
                 return
 
-            # Hard turn cap against bot-to-bot loops
             if int(conv.get("ai_turn_count") or 0) >= MAX_AI_TURNS_PER_CHAT:
                 self.update_conversation(conv_id, mode="paused_human", stage="HUMAN_HANDOFF")
-                await self.control_bot.send_message(
-                    f"✋ تم إيقاف المساعد مؤقتاً للعميل @{conv.get('contact_username') or sender_id} "
+                await self.control_bot.broadcast_message(
+                    f"✋ تم إيقاف المساعد مؤقتاً للعميل <b>@{esc(conv.get('contact_username') or sender_id)}</b> "
                     f"(تجاوز الحد الأقصى {MAX_AI_TURNS_PER_CHAT} رد)."
                 )
                 return
 
-            # Supersede any stale pending cards before coalescing new turn
             stale_ids = self.learner.supersede_pending_cards(conv_id)
             for mid in stale_ids:
-                await self.control_bot.edit_message_text(mid, "🔄 تم استبدال هذه البطاقة برسالة أحدث من العميل.")
+                await self.control_bot.edit_message_text(mid, "🔄 <i>تم استبدال هذه البطاقة برسالة أحدث من العميل.</i>")
 
             await self.debouncer.enqueue(
                 conv_id,
@@ -399,7 +458,7 @@ class SalesCopilotEngine:
                 return
             msg_id = getattr(event, "id", None)
             if self.dispatch_queue.is_self_sent(msg_id):
-                return  # Sent by Copilot itself
+                return
 
             chat_id = getattr(event, "chat_id", None)
             if not chat_id:
@@ -423,10 +482,10 @@ class SalesCopilotEngine:
                 self.debouncer.cancel(conv_id)
                 stale_ids = self.learner.supersede_pending_cards(conv_id)
                 for mid in stale_ids:
-                    await self.control_bot.edit_message_text(mid, "✋ تم إيقاف البطاقة — تامر رد يدوياً.")
-                label = f"@{conv.get('contact_username')}" if conv.get("contact_username") else str(chat_id)
-                await self.control_bot.send_message(
-                    f"✋ تم اكتشاف رد يدوي منك للعميل {label} — تم إيقاف المساعد مؤقتاً.",
+                    await self.control_bot.edit_message_text(mid, "✋ <i>تم إيقاف البطاقة — تامر رد يدوياً.</i>")
+                label = f"@{esc(conv.get('contact_username'))}" if conv.get("contact_username") else str(chat_id)
+                await self.control_bot.broadcast_message(
+                    f"✋ تم اكتشاف رد يدوي منك للعميل <b>{label}</b> — تم إيقاف المساعد مؤقتاً.",
                     reply_markup={
                         "inline_keyboard": [
                             [{"text": "▶️ إعادة تفعيل المساعد", "callback_data": f"sc:resume:{conv_id}"}]
@@ -438,7 +497,6 @@ class SalesCopilotEngine:
             logger.error(f"SalesCopilotEngine outgoing takeover error: {exc}", exc_info=True)
 
     async def _relay_photo_to_owner(self, conv: Dict[str, Any], event, caption: str) -> None:
-        """Relay client photo/receipt directly to Control Bot (NEVER sent to Gemini Free Tier)."""
         if not self.user_client or not self.control_bot.is_configured:
             return
         buf = io.BytesIO()
@@ -450,7 +508,7 @@ class SalesCopilotEngine:
                 cap = f"📷 صورة من العميل {label} (لم تُرسل لـ Gemini)"
                 if caption:
                     cap += f"\n📝 {caption[:300]}"
-                await self.control_bot.send_photo_bytes(data, caption=cap)
+                await self.control_bot.broadcast_photo_bytes(data, caption=cap)
         except Exception as exc:
             logger.warning(f"SalesCopilotEngine photo relay failed: {exc}")
         finally:
@@ -464,6 +522,7 @@ class SalesCopilotEngine:
 
         combined_text = "\n".join(b.text for b in batch if b.text).strip()
         has_photo = any(b.message_type == "photo" for b in batch)
+        msg_type = "voice" if any(b.message_type == "voice" for b in batch) else ("photo" if has_photo else "text")
         if not combined_text and not has_photo:
             return
 
@@ -512,7 +571,7 @@ class SalesCopilotEngine:
         )
 
         lead_label = f"@{conv.get('contact_username')}" if conv.get("contact_username") else str(conv.get("telegram_user_id"))
-        card_text = build_card_text(
+        card_text = render_suggestion_card(
             lead_label=lead_label,
             stage=brain_out.suggested_stage,
             route_mode=brain_out.route_mode,
@@ -520,48 +579,372 @@ class SalesCopilotEngine:
             coach_tip=brain_out.coach_tip,
             options=opt_dicts,
             guardrail_warning=validation.warning_badge,
-            has_pin_context=bool(conv.get("pinned_message_text")),
+            pinned_text=conv.get("pinned_message_text"),
+            channel_username=conv.get("channel_username"),
             dry_run=is_copilot_dry_run(self.redis_conn),
+            message_type=msg_type,
         )
         default_pin = any(o.get("should_pin") for o in opt_dicts)
-        kb = build_card_keyboard(feedback_id, brain_out.suggested_stage, pin_override=default_pin)
-        msg_id = await self.control_bot.send_message(card_text, reply_markup=kb)
-        if msg_id:
-            self.learner.set_control_bot_msg_id(feedback_id, msg_id)
+        kb = build_suggestion_keyboard(feedback_id, brain_out.suggested_stage, pin_override=default_pin)
+        sent_map = await self.control_bot.broadcast_message(card_text, reply_markup=kb)
+        if sent_map:
+            self._save_card_msgs(feedback_id, sent_map)
+            first_msg_id = next(iter(sent_map.values()))
+            self.learner.set_control_bot_msg_id(feedback_id, first_msg_id)
 
-    # ── Control Bot Callbacks & Commands ────────────────────────────────────
+    # ── App Screens Renderer ────────────────────────────────────────────────
+    def _build_home_payload(self) -> tuple:
+        st = self.learner.get_stats() or {}
+        convs = self.learner.list_conversations(limit=100)
+        active = sum(1 for c in convs if c.get("stage") not in TERMINAL_STAGES)
+        blocked, _ = self.dispatch_queue.is_hard_blocked()
+        text = render_home_screen(
+            enabled=is_copilot_enabled(self.redis_conn),
+            dry_run=is_copilot_dry_run(self.redis_conn),
+            model=self.brain.model,
+            owner_count=len(self.control_bot.get_owner_ids()),
+            stats=st,
+            active_chats=active,
+            kill_switch=bool(blocked),
+        )
+        return text, build_home_keyboard()
+
+    async def _show_section(self, chat_id: int, section: str, edit_msg_id: Optional[int] = None) -> None:
+        if section == "home":
+            text, kb = self._build_home_payload()
+        elif section == "inbox":
+            text, kb = render_inbox_screen(self.learner.get_pending_cards(limit=8))
+        elif section == "chats":
+            text, kb = render_chats_screen(self.learner.list_conversations(limit=12))
+        elif section == "learn":
+            text, kb = render_learning_center_screen(
+                self.learner.get_stats() or {},
+                self.learner.get_recent_edits_full(limit=5),
+            )
+        elif section == "stats":
+            text, kb = render_stats_screen(self.learner.get_stats() or {})
+        elif section == "settings":
+            blocked, _ = self.dispatch_queue.is_hard_blocked()
+            text, kb = render_settings_screen(
+                enabled=is_copilot_enabled(self.redis_conn),
+                dry_run=is_copilot_dry_run(self.redis_conn),
+                model=self.brain.model,
+                playbook_version=self.config_store.playbook.get("version", "n/a"),
+                owner_ids=self.control_bot.get_owner_ids(),
+                kill_switch=bool(blocked),
+            )
+        elif section == "test":
+            self.control_bot.set_chat_state(chat_id, {"mode": "simulate"})
+            text = (
+                "<b>🧪 محاكي اختبار الذكاء</b>\n"
+                "━━━━━━━━━━━━━━━━━━\n"
+                "اكتب أي رسالة كأنك عميل (مثلاً: <i>«السعر غالي مفيش أسبوعي؟»</i> أو <i>«ده رشق؟»</i>)، "
+                "وهتشوف رد المساعد وتصنيفه فوراً <b>بدون إرسال أي شيء لأي عميل حقيقي</b>."
+            )
+            kb = {"inline_keyboard": [[{"text": "❌ إلغاء", "callback_data": "sc:cancel"}]]}
+        else:
+            text, kb = self._build_home_payload()
+
+        if edit_msg_id:
+            await self.control_bot.edit_message_text(edit_msg_id, text, reply_markup=kb, chat_id=chat_id)
+        else:
+            await self.control_bot.send_message(text, reply_markup=kb, chat_id=chat_id)
+
+    async def _run_simulator(self, chat_id: int, sample_msg: str) -> None:
+        decision = self.router.route(sample_msg)
+        recent_edits = self.learner.get_recent_corrections(decision.intent, limit=3)
+        brain_out = await self.brain.generate(
+            decision=decision,
+            current_stage="PRICE_NEGOTIATION" if "PRICE" in decision.intent else "INQUIRY",
+            latest_lead_message=sample_msg,
+            recent_messages=[{"sender_role": "lead", "content_text": sample_msg}],
+            recent_corrections=recent_edits,
+        )
+        opt_dicts = brain_out.to_option_dicts()
+        validation = self.hydrator.validate_options(opt_dicts)
+        self._last_sim_prompt[chat_id] = {"text": sample_msg, "intent": brain_out.detected_intent}
+        txt, kb = render_simulator_result(
+            sample_msg=sample_msg,
+            intent=brain_out.detected_intent,
+            route_mode=brain_out.route_mode,
+            coach_tip=brain_out.coach_tip,
+            options=opt_dicts,
+            guardrail_warning=validation.warning_badge,
+        )
+        await self.control_bot.send_message(txt, reply_markup=kb, chat_id=chat_id)
+
+    # ── Menu / Wizard / Command Handlers ────────────────────────────────────
+    async def _handle_menu_action(self, chat_id: int, action_key: str) -> None:
+        await self._show_section(chat_id, action_key)
+
+    async def _handle_wizard_text(self, chat_id: int, state: Dict[str, Any], text: str) -> None:
+        mode = state.get("mode")
+        if mode == "edit_card":
+            await self._handle_bot_edit_text(int(state["feedback_id"]), text, chat_id=chat_id)
+            return
+        if mode == "simulate":
+            await self._run_simulator(chat_id, text)
+            return
+        if mode == "teach_q":
+            self.control_bot.set_chat_state(chat_id, {"mode": "teach_a", "trigger_text": text})
+            await self.control_bot.send_message(
+                f"✍️ تمام! الرسالة هي:\n<blockquote>{esc(text, 250)}</blockquote>\n"
+                "دلوقتي اكتب <b>ردك المثالي بأسلوبك</b> عشان المساعد يتعلّمه ويستخدمه فوراً:",
+                reply_markup={"inline_keyboard": [[{"text": "❌ إلغاء", "callback_data": "sc:cancel"}]]},
+                chat_id=chat_id,
+            )
+            return
+        if mode == "teach_a":
+            trig = str(state.get("trigger_text", "") or "").strip()
+            intent = str(state.get("intent") or self.router.route(trig).intent)
+            fid = self.learner.add_taught_example(trig, text, intent=intent)
+            await self.control_bot.send_message(
+                f"🎓 <b>تم الحفظ بنجاح!</b> (مثال #{fid} · <code>{esc(intent)}</code>)\n"
+                "المساعد هيبدأ يستخدم أسلوبك ده في الردود الجاية تلقائياً.",
+                reply_markup={"inline_keyboard": [
+                    [{"text": "➕ علّمه مثال تاني", "callback_data": "sc:learn:teach"}, {"text": "🎓 مركز التعلّم", "callback_data": "sc:nav:learn"}]
+                ]},
+                chat_id=chat_id,
+            )
+            return
+        if mode == "enroll":
+            uname = text.strip().lstrip("@")
+            conn = self._conn()
+            with conn.cursor() as cur:
+                cur.execute(
+                    "INSERT INTO lead_conversations (contact_username, stage, mode) VALUES (%s, 'POST_OFFER', 'copilot') ON CONFLICT DO NOTHING;",
+                    (uname,),
+                )
+                conn.commit()
+            await self.control_bot.send_message(
+                f"✅ تم إضافة <b>@{esc(uname)}</b> لنطاق المساعد.",
+                reply_markup={"inline_keyboard": [[{"text": "💬 المحادثات", "callback_data": "sc:nav:chats"}]]},
+                chat_id=chat_id,
+            )
+            return
+        if mode == "pin_note":
+            cid = int(state["conversation_id"])
+            self.update_conversation(cid, pinned_message_text=text[:400])
+            conv = self.get_conversation_by_id(cid)
+            if conv:
+                dt, dk = render_chat_detail_screen(conv, self.get_last_5_messages(cid))
+                await self.control_bot.send_message(f"📌 تم تحديث الملاحظة المثبتة!\n\n{dt}", reply_markup=dk, chat_id=chat_id)
+
+    # ── Control Bot Callbacks ───────────────────────────────────────────────
     async def _handle_bot_callback(self, data: str, cq: Dict[str, Any]) -> None:
         parts = data.split(":")
-        if len(parts) < 3 or parts[0] != "sc":
+        if len(parts) < 2 or parts[0] != "sc":
             return
         action = parts[1]
-        bot_msg_id = (cq.get("message") or {}).get("message_id")
+        msg_obj = cq.get("message") or {}
+        bot_msg_id = msg_obj.get("message_id")
+        chat_id = int((msg_obj.get("chat") or {}).get("id") or (cq.get("from") or {}).get("id") or self.control_bot.owner_id)
 
-        if action == "resume":
+        if action == "cancel":
+            self.control_bot.set_chat_state(chat_id, None)
+            await self._show_section(chat_id, "home", edit_msg_id=bot_msg_id)
+            return
+
+        if action == "nav" and len(parts) >= 3:
+            await self._show_section(chat_id, parts[2], edit_msg_id=bot_msg_id)
+            return
+
+        if action == "enroll":
+            self.control_bot.set_chat_state(chat_id, {"mode": "enroll"})
+            await self.control_bot.send_message(
+                "➕ اكتب يوزر العميل (مثال: <code>@trader_owner</code>) لإضافته للمساعد:",
+                reply_markup={"inline_keyboard": [[{"text": "❌ إلغاء", "callback_data": "sc:cancel"}]]},
+                chat_id=chat_id,
+            )
+            return
+
+        if action == "sim" and len(parts) >= 3 and parts[2] == "teach":
+            sim = self._last_sim_prompt.get(chat_id)
+            if not sim:
+                self.control_bot.set_chat_state(chat_id, {"mode": "teach_q"})
+                await self.control_bot.send_message("✍️ اكتب رسالة العميل الأول:", chat_id=chat_id)
+                return
+            self.control_bot.set_chat_state(chat_id, {"mode": "teach_a", "trigger_text": sim["text"], "intent": sim["intent"]})
+            await self.control_bot.send_message(
+                f"✍️ اكتب ردك المثالي للرسالة:\n<blockquote>{esc(sim['text'], 250)}</blockquote>",
+                reply_markup={"inline_keyboard": [[{"text": "❌ إلغاء", "callback_data": "sc:cancel"}]]},
+                chat_id=chat_id,
+            )
+            return
+
+        # Learning Center actions
+        if action == "learn" and len(parts) >= 3:
+            sub = parts[2]
+            if sub == "teach":
+                self.control_bot.set_chat_state(chat_id, {"mode": "teach_q"})
+                await self.control_bot.send_message(
+                    "🎓 <b>إضافة مثال تدريبي (خطوة 1/2)</b>\n"
+                    "اكتب سؤال أو اعتراض العميل (مثال: <i>«بكام النشر الخارجي؟»</i> أو <i>«ده رشق؟»</i>):",
+                    reply_markup={"inline_keyboard": [[{"text": "❌ إلغاء", "callback_data": "sc:cancel"}]]},
+                    chat_id=chat_id,
+                )
+            elif sub == "edits":
+                t, kb = render_edits_list_screen(self.learner.get_recent_edits_full(limit=8))
+                await self.control_bot.edit_message_text(bot_msg_id, t, reply_markup=kb, chat_id=chat_id)
+            elif sub == "del" and len(parts) >= 4:
+                self.learner.delete_correction(int(parts[3]))
+                t, kb = render_edits_list_screen(self.learner.get_recent_edits_full(limit=8))
+                await self.control_bot.edit_message_text(bot_msg_id, t, reply_markup=kb, chat_id=chat_id)
+            elif sub == "templates":
+                t, kb = render_templates_screen(self.config_store)
+                await self.control_bot.edit_message_text(bot_msg_id, t, reply_markup=kb, chat_id=chat_id)
+            elif sub == "distill":
+                rep = self.learner.generate_distillation_report(limit=30)
+                await self.control_bot.send_message(
+                    f"<b>🧠 تقرير التقطير</b>\n<pre>{esc(rep, 3400)}</pre>",
+                    reply_markup={"inline_keyboard": [[{"text": "🔙 مركز التعلّم", "callback_data": "sc:nav:learn"}]]},
+                    chat_id=chat_id,
+                )
+            elif sub == "reload":
+                info = self.config_store.reload()
+                await self.control_bot.send_message(
+                    f"🔄 <b>تم تحديث القوالب والأسلوب!</b>\n<code>{esc(info)}</code>",
+                    chat_id=chat_id,
+                )
+            return
+
+        # Settings actions (with 2-step confirmation before LIVE)
+        if action == "set" and len(parts) >= 3:
+            sub = parts[2]
+            if sub == "toggle_en":
+                new_val = "false" if is_copilot_enabled(self.redis_conn) else "true"
+                if self.redis_conn is not None:
+                    self.redis_conn.set("copilot:enabled", new_val)
+                await self._show_section(chat_id, "settings", edit_msg_id=bot_msg_id)
+            elif sub == "dry_on":
+                if self.redis_conn is not None:
+                    self.redis_conn.set("copilot:dry_run", "true")
+                await self._show_section(chat_id, "settings", edit_msg_id=bot_msg_id)
+            elif sub == "live_ask":
+                await self.control_bot.edit_message_text(
+                    bot_msg_id,
+                    "⚠️ <b>تأكيد تفعيل الإرسال الفعلي (LIVE)</b>\n"
+                    "━━━━━━━━━━━━━━━━━━\n"
+                    "بعد التأكيد، أي ضغطة على <b>[✅ إرسال 1/2/3]</b> ستُرسل الرسالة فعلياً من حسابك <b>@tamerads1</b> إلى العميل.\n"
+                    "(لن يُرسل أي شيء بدون ضغطتك!)",
+                    reply_markup={"inline_keyboard": [
+                        [{"text": "🟢 نعم، فعّل الإرسال الفعلي", "callback_data": "sc:set:live_confirm"}],
+                        [{"text": "🟡 لا، خلّيه تجريبي (DRY_RUN)", "callback_data": "sc:nav:settings"}],
+                    ]},
+                    chat_id=chat_id,
+                )
+            elif sub == "live_confirm":
+                if self.redis_conn is not None:
+                    self.redis_conn.set("copilot:dry_run", "false")
+                await self._show_section(chat_id, "settings", edit_msg_id=bot_msg_id)
+            return
+
+        # Chat management callbacks
+        if action == "chat" and len(parts) >= 3:
+            cid = int(parts[2])
+            conv = self.get_conversation_by_id(cid)
+            if conv:
+                dt, dk = render_chat_detail_screen(conv, self.get_last_5_messages(cid))
+                await self.control_bot.edit_message_text(bot_msg_id, dt, reply_markup=dk, chat_id=chat_id)
+            return
+
+        if action in ("chat_pause", "chat_resume", "chat_close") and len(parts) >= 3:
+            cid = int(parts[2])
+            if action == "chat_pause":
+                self.update_conversation(cid, mode="paused_human")
+                self.debouncer.cancel(cid)
+            elif action == "chat_resume":
+                self.update_conversation(cid, mode="copilot")
+            elif action == "chat_close":
+                self.update_conversation(cid, stage="CLOSED_WON")
+            conv = self.get_conversation_by_id(cid)
+            if conv:
+                dt, dk = render_chat_detail_screen(conv, self.get_last_5_messages(cid))
+                await self.control_bot.edit_message_text(bot_msg_id, dt, reply_markup=dk, chat_id=chat_id)
+            return
+
+        if action == "chat_pin" and len(parts) >= 3:
+            cid = int(parts[2])
+            self.control_bot.set_chat_state(chat_id, {"mode": "pin_note", "conversation_id": cid})
+            await self.control_bot.send_message(
+                "📌 اكتب الملاحظة أو الاتفاق المختصر لتثبيته في ذاكرة هذه المحادثة (يوفّر توكنز جداً):",
+                reply_markup={"inline_keyboard": [[{"text": "❌ إلغاء", "callback_data": "sc:cancel"}]]},
+                chat_id=chat_id,
+            )
+            return
+
+        if action == "resume" and len(parts) >= 3:
             conv_id = int(parts[2])
             self.update_conversation(conv_id, mode="copilot")
             if bot_msg_id:
-                await self.control_bot.edit_message_text(bot_msg_id, "▶️ تم إعادة تفعيل المساعد لهذه المحادثة.")
+                await self.control_bot.edit_message_text(
+                    bot_msg_id, "▶️ <b>تم إعادة تفعيل المساعد لهذه المحادثة.</b>", chat_id=chat_id
+                )
             return
 
+        # Suggestion card callbacks
+        if len(parts) < 3:
+            return
         feedback_id = int(parts[2])
         card = self.learner.get_card(feedback_id)
         if not card:
             return
-        conv = self.get_conversation_by_id(card["conversation_id"])
+        conv = self.get_conversation_by_id(card["conversation_id"]) if card.get("conversation_id") else None
         if not conv:
+            return
+        card_msgs = self._get_card_msgs(feedback_id, chat_id, bot_msg_id)
+
+        if action == "open":
+            opts = [
+                {"text": card.get("option_1", ""), "action_tag": card.get("option_1_action", "NONE"), "should_pin": card.get("option_1_pin", False)},
+                {"text": card.get("option_2", ""), "action_tag": card.get("option_2_action", "NONE"), "should_pin": card.get("option_2_pin", False)},
+                {"text": card.get("option_3", ""), "action_tag": card.get("option_3_action", "NONE"), "should_pin": card.get("option_3_pin", False)},
+            ]
+            lead_label = f"@{conv.get('contact_username')}" if conv.get("contact_username") else str(conv.get("telegram_user_id"))
+            txt = render_suggestion_card(
+                lead_label=lead_label,
+                stage=card.get("stage", "POST_OFFER"),
+                route_mode=card.get("route_mode", "llm"),
+                incoming_text=card.get("trigger_message_text", ""),
+                coach_tip=card.get("coach_tip", ""),
+                options=opts,
+                guardrail_warning=card.get("guardrail_warning") or "",
+                pinned_text=conv.get("pinned_message_text"),
+                channel_username=conv.get("channel_username"),
+                dry_run=is_copilot_dry_run(self.redis_conn),
+            )
+            default_pin = bool(card.get("option_1_pin") or card.get("option_2_pin") or card.get("option_3_pin"))
+            kb = build_suggestion_keyboard(feedback_id, card.get("stage", "INQUIRY"), pin_override=default_pin)
+            mid = await self.control_bot.send_message(txt, reply_markup=kb, chat_id=chat_id)
+            if mid:
+                card_msgs[chat_id] = mid
+                self._save_card_msgs(feedback_id, card_msgs)
+            return
+
+        if action == "hist":
+            msgs = self.get_last_5_messages(conv["id"])
+            lines = [f"<b>📜 آخر 5 رسائل — @{esc(conv.get('contact_username') or conv.get('telegram_user_id'))}</b>", "━━━━━━━━━━━━━━━━━━"]
+            for m in msgs:
+                r = "👤 العميل" if m.get("sender_role") == "lead" else "🧑‍💼 تامر"
+                lines.append(f"• <b>{r}:</b> {esc(m.get('content_text', ''), 160)}")
+            await self.control_bot.send_message("\n".join(lines), chat_id=chat_id)
             return
 
         if action == "togglepin":
             default_pin = bool(card.get("option_1_pin") or card.get("option_2_pin") or card.get("option_3_pin"))
             new_pin = self.control_bot.toggle_pin_override(feedback_id, default_val=default_pin)
-            if bot_msg_id:
-                await self.control_bot.edit_reply_markup(
-                    bot_msg_id, build_card_keyboard(feedback_id, card.get("stage", "INQUIRY"), pin_override=new_pin)
-                )
+            kb = build_suggestion_keyboard(feedback_id, card.get("stage", "INQUIRY"), pin_override=new_pin)
+            await self.control_bot.sync_card_markup(card_msgs, kb)
             return
 
         if action == "send" and len(parts) >= 4:
+            # Double-send protection across both owner accounts
+            if card.get("decision") != "pending":
+                await self.control_bot.edit_message_text(
+                    bot_msg_id, f"✅ <i>تم التعامل مع هذه البطاقة بالفعل ({esc(card.get('decision'))}).</i>", chat_id=chat_id
+                )
+                return
+
             idx = int(parts[3])
             text = str(card.get(f"option_{idx}", "") or "").strip()
             opt_action = str(card.get(f"option_{idx}_action", "NONE") or "NONE")
@@ -589,55 +972,60 @@ class SalesCopilotEngine:
                 self.learner.resolve_card(
                     feedback_id, decision=f"sent_opt_{idx}", final_sent_text=text, was_edited=False, did_pin=res.pinned
                 )
-                suffix = " (DRY_RUN)" if res.dry_run else ""
-                pin_note = " + 📌 مثبت" if res.pinned else ""
-                if bot_msg_id:
-                    await self.control_bot.edit_message_text(bot_msg_id, f"✅ تم إرسال خيار {idx}{pin_note}{suffix}:\n{text[:300]}")
+                suffix = " · 🟡 DRY_RUN" if res.dry_run else ""
+                pin_note = " + 📌 مثبّت" if res.pinned else ""
+                await self.control_bot.sync_card_messages(
+                    card_msgs,
+                    f"✅ <b>تم إرسال خيار {idx}{pin_note}{suffix}</b>\n<blockquote>{esc(text, 300)}</blockquote>",
+                )
             else:
-                await self.control_bot.send_message(f"❌ فشل الإرسال: {res.error}")
+                await self.control_bot.send_message(f"❌ فشل الإرسال: <code>{esc(res.error)}</code>", chat_id=chat_id)
             return
 
         if action == "edit":
-            self.control_bot.set_pending_edit(feedback_id)
-            await self.control_bot.send_message("✏️ اكتب الرد الصحيح الآن (هيتبعت للعميل ويتعلّم منه المساعد فوراً):")
+            self.control_bot.set_pending_edit(feedback_id, chat_id=chat_id)
+            await self.control_bot.send_message(
+                "✏️ اكتب الرد الصحيح الآن (هيتبعت للعميل ويتعلّم منه المساعد فوراً):",
+                reply_markup={"inline_keyboard": [[{"text": "❌ إلغاء", "callback_data": "sc:cancel"}]]},
+                chat_id=chat_id,
+            )
             return
 
         if action == "reject":
             self.learner.resolve_card(feedback_id, decision="rejected")
-            if bot_msg_id:
-                await self.control_bot.edit_message_text(bot_msg_id, "❌ تم رفض الاقتراحات.")
+            await self.control_bot.sync_card_messages(card_msgs, "❌ <i>تم رفض الاقتراحات.</i>")
             return
 
         if action == "takeover":
             self.update_conversation(conv["id"], mode="paused_human")
             self.debouncer.cancel(conv["id"])
             self.learner.resolve_card(feedback_id, decision="takeover")
-            if bot_msg_id:
-                await self.control_bot.edit_message_text(bot_msg_id, "✋ تم تحويل المحادثة للاستلام اليدوي.")
+            await self.control_bot.sync_card_messages(card_msgs, "✋ <i>تم تحويل المحادثة للاستلام اليدوي.</i>")
             return
 
         if action == "payok":
             self.update_conversation(conv["id"], stage="ADMIN_PENDING")
-            await self.control_bot.send_message(
-                f"💰 تم تأكيد استلام الدفع للعميل @{conv.get('contact_username') or conv.get('telegram_user_id')} -> المرحلة الآن ADMIN_PENDING."
+            await self.control_bot.broadcast_message(
+                f"💰 تم تأكيد استلام الدفع للعميل <b>@{esc(conv.get('contact_username') or conv.get('telegram_user_id'))}</b> ← المرحلة الآن <code>ADMIN_PENDING</code>."
             )
             return
 
         if action == "closewon":
             self.update_conversation(conv["id"], stage="CLOSED_WON")
-            await self.control_bot.send_message(
-                f"🏁 مبروك! تم إغلاق @{conv.get('contact_username') or conv.get('telegram_user_id')} كعميل حالي (CLOSED_WON)."
+            await self.control_bot.broadcast_message(
+                f"🏁 مبروك! تم إغلاق <b>@{esc(conv.get('contact_username') or conv.get('telegram_user_id'))}</b> كعميل حالي (<code>CLOSED_WON</code>)."
             )
 
-    async def _handle_bot_edit_text(self, feedback_id: int, edited_text: str) -> None:
+    async def _handle_bot_edit_text(self, feedback_id: int, edited_text: str, chat_id: Optional[int] = None) -> None:
         card = self.learner.get_card(feedback_id)
         if not card:
             return
-        conv = self.get_conversation_by_id(card["conversation_id"])
+        conv = self.get_conversation_by_id(card["conversation_id"]) if card.get("conversation_id") else None
         if not conv:
             return
         pin_ov = self.control_bot.get_pin_override(feedback_id)
         should_pin = bool(pin_ov) if pin_ov is not None else False
+        card_msgs = self._get_card_msgs(feedback_id, chat_id, card.get("control_bot_msg_id"))
 
         peer = conv.get("telegram_user_id") or conv.get("contact_username")
         res = await self.dispatch_queue.send_copilot_reply(
@@ -645,7 +1033,7 @@ class SalesCopilotEngine:
             peer=peer,
             chat_id=int(conv.get("telegram_user_id") or 0),
             text=edited_text,
-            secondary_bubble=None,  # Suppress auto-templates on manual edit
+            secondary_bubble=None,
             should_pin=should_pin,
         )
         if res.ok:
@@ -655,35 +1043,53 @@ class SalesCopilotEngine:
             self.learner.resolve_card(
                 feedback_id, decision="edited", final_sent_text=edited_text, was_edited=True, did_pin=res.pinned
             )
-            suffix = " (DRY_RUN)" if res.dry_run else ""
-            await self.control_bot.send_message(f"🎓 تم إرسال تصحيحك وحفظه للتعلّم{suffix}!")
+            suffix = " · 🟡 DRY_RUN" if res.dry_run else ""
+            await self.control_bot.sync_card_messages(
+                card_msgs,
+                f"🎓 <b>تم إرسال تصحيحك وتعلّمه{suffix}</b>\n<blockquote>{esc(edited_text, 300)}</blockquote>",
+            )
         else:
-            await self.control_bot.send_message(f"❌ فشل إرسال التصحيح: {res.error}")
+            await self.control_bot.send_message(f"❌ فشل إرسال التصحيح: <code>{esc(res.error)}</code>", chat_id=chat_id)
 
-    async def _handle_bot_command(self, cmd: str, arg: str) -> str:
-        if cmd == "/status":
-            return (
-                f"🤖 AI Sales Copilot\n"
-                f"• Enabled: {is_copilot_enabled(self.redis_conn)}\n"
-                f"• Dry-Run: {is_copilot_dry_run(self.redis_conn)}\n"
-                f"• Model: {self.brain.model}\n"
-                f"• Playbook: {self.config_store.playbook.get('version', 'n/a')}"
+    async def _handle_bot_command(self, cmd: str, arg: str, chat_id: Optional[int] = None) -> Optional[str]:
+        target = chat_id or self.control_bot.owner_id
+        if cmd in ("/start", "/home", "/menu"):
+            text, inline_kb = self._build_home_payload()
+            await self.control_bot.send_message(
+                "👋 أهلاً بك يا تامر في لوحة تحكم <b>Sales Copilot</b>.",
+                reply_markup=build_main_reply_keyboard(),
+                chat_id=target,
             )
+            await self.control_bot.send_message(text, reply_markup=inline_kb, chat_id=target)
+            return None
+        if cmd == "/inbox":
+            await self._show_section(target, "inbox")
+            return None
+        if cmd == "/chats":
+            await self._show_section(target, "chats")
+            return None
+        if cmd == "/learn":
+            await self._show_section(target, "learn")
+            return None
+        if cmd == "/test":
+            await self._show_section(target, "test")
+            return None
         if cmd == "/stats":
-            st = self.learner.get_stats()
-            return (
-                f"📊 إحصائيات Copilot\n"
-                f"• البطاقات: {st.get('total_cards', 0)} (Pending: {st.get('pending', 0)})\n"
-                f"• نسبة القبول بدون تعديل: {st.get('acceptance_rate_pct', 0)}%\n"
-                f"• Zero-Token: {st.get('zero_token_cards', 0)}\n"
-                f"• التوكنز: In {st.get('total_input_tokens', 0)} / Out {st.get('total_output_tokens', 0)}\n"
-                f"• التكلفة التقديرية: ${st.get('total_cost_usd', 0.0):.4f}"
-            )
+            await self._show_section(target, "stats")
+            return None
+        if cmd == "/settings":
+            await self._show_section(target, "settings")
+            return None
+        if cmd == "/status":
+            text, kb = self._build_home_payload()
+            await self.control_bot.send_message(text, reply_markup=kb, chat_id=target)
+            return None
         if cmd == "/reload_playbook":
             info = self.config_store.reload()
-            return f"🔄 تم تحديث القوالب: {info}"
+            return f"🔄 تم تحديث القوالب: <code>{esc(info)}</code>"
         if cmd == "/distill":
-            return self.learner.generate_distillation_report(limit=30)
+            rep = self.learner.generate_distillation_report(limit=30)
+            return f"<b>🧠 تقرير التحليل</b>\n<pre>{esc(rep, 3400)}</pre>"
         if cmd in ("/pause", "/resume", "/close") and arg:
             uname = arg.strip().lstrip("@")
             conn = self._conn()
@@ -695,19 +1101,17 @@ class SalesCopilotEngine:
                 elif cmd == "/close":
                     cur.execute("UPDATE lead_conversations SET stage='CLOSED_WON', updated_at=NOW() WHERE LOWER(contact_username)=LOWER(%s);", (uname,))
                 conn.commit()
-            return f"✅ تم تنفيذ {cmd} على @{uname}"
+            return f"✅ تم تنفيذ <code>{cmd}</code> على <b>@{esc(uname)}</b>"
         if cmd == "/enroll" and arg:
             uname = arg.strip().lstrip("@")
             conn = self._conn()
             with conn.cursor() as cur:
                 cur.execute(
-                    """
-                    INSERT INTO lead_conversations (contact_username, stage, mode)
-                    VALUES (%s, 'POST_OFFER', 'copilot')
-                    ON CONFLICT DO NOTHING;
-                    """,
+                    "INSERT INTO lead_conversations (contact_username, stage, mode) VALUES (%s, 'POST_OFFER', 'copilot') ON CONFLICT DO NOTHING;",
                     (uname,),
                 )
                 conn.commit()
-            return f"✅ تم إضافة @{uname} لنطاق المساعد."
-        return "الأوامر المتاحة: /status /stats /enroll @user /pause @user /resume @user /close @user /distill /reload_playbook"
+            return f"✅ تم إضافة <b>@{esc(uname)}</b> لنطاق المساعد."
+        text, kb = self._build_home_payload()
+        await self.control_bot.send_message(text, reply_markup=kb, chat_id=target)
+        return None

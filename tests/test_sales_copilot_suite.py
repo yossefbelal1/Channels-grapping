@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 from app.sales_copilot.action_hydrator import ActionHydrator
+from app.sales_copilot.bot_ui import build_main_reply_keyboard, render_suggestion_card
 from app.sales_copilot.config_store import CopilotConfigStore
 from app.sales_copilot.control_bot import CopilotControlBot, build_card_keyboard, build_card_text
 from app.sales_copilot.copilot_engine import SalesCopilotEngine
@@ -335,7 +336,7 @@ class TestControlBotSecurityAndEngine(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Zero-Token", txt)
         self.assertIn("DRY_RUN", txt)
         kb = build_card_keyboard(10, "PAYMENT_VERIFY", pin_override=True)
-        self.assertEqual(len(kb["inline_keyboard"]), 3)  # Includes Pay OK + Close Won row
+        self.assertEqual(len(kb["inline_keyboard"]), 4)  # 3 core rows + Pay OK / Close Won row
 
     async def test_human_takeover_and_self_sent_ignore(self):
         redis_conn = _FakeRedis()
@@ -349,7 +350,7 @@ class TestControlBotSecurityAndEngine(unittest.IsolatedAsyncioTestCase):
         engine.record_message = MagicMock()
         engine.update_conversation = MagicMock()
         engine.learner.supersede_pending_cards = MagicMock(return_value=[])
-        engine.control_bot.send_message = AsyncMock()
+        engine.control_bot.broadcast_message = AsyncMock(return_value={378431580: 1})
 
         # Self-sent message ID 500 must NOT trigger takeover
         await engine.handle_outgoing_event(
@@ -362,7 +363,7 @@ class TestControlBotSecurityAndEngine(unittest.IsolatedAsyncioTestCase):
             SimpleNamespace(is_private=True, out=True, id=501, chat_id=123, raw_text="manual reply")
         )
         engine.update_conversation.assert_called_once_with(1, mode="paused_human")
-        engine.control_bot.send_message.assert_awaited_once()
+        engine.control_bot.broadcast_message.assert_awaited_once()
 
     async def test_scope_gate_ignores_personal_chats(self):
         redis_conn = _FakeRedis()
@@ -383,6 +384,97 @@ class TestControlBotSecurityAndEngine(unittest.IsolatedAsyncioTestCase):
         )
         await engine.handle_incoming_event(ev)
         engine.record_message.assert_not_called()
+
+    async def test_multi_owner_auth_and_httpx_silenced(self):
+        import logging
+
+        self.assertGreaterEqual(logging.getLogger("httpx").level, logging.WARNING)
+        self.assertGreaterEqual(logging.getLogger("httpcore").level, logging.WARNING)
+
+        bot = CopilotControlBot(token="123:abc", owner_ids=[378431580, 5626871252])
+        self.assertTrue(bot.is_authorized(378431580))
+        self.assertTrue(bot.is_authorized(5626871252))
+        self.assertFalse(bot.is_authorized(111111111))
+
+        # Reply keyboard routing invokes on_menu_action with chat_id
+        menu_calls = []
+
+        async def _on_menu(cid, key):
+            menu_calls.append((cid, key))
+
+        bot.on_menu_action = _on_menu
+        ok = await bot.handle_update(
+            {"message": {"from": {"id": 5626871252}, "chat": {"id": 5626871252}, "text": "🎓 مركز التعلّم"}}
+        )
+        self.assertTrue(ok)
+        self.assertEqual(menu_calls, [(5626871252, "learn")])
+        self.assertEqual(len(build_main_reply_keyboard()["keyboard"]), 2)
+
+    async def test_html_card_escapes_unsafe_chars(self):
+        html_txt = render_suggestion_card(
+            lead_label="@lead_x",
+            stage="PRICE_NEGOTIATION",
+            route_mode="llm_medium",
+            incoming_text="<script>alert(1)</script> & غالي",
+            coach_tip="حافظ على $30",
+            options=[
+                {"text": "خيار 1", "action_tag": "NONE", "should_pin": False},
+                {"text": "خيار 2", "action_tag": "SEND_BINANCE_PAYMENT", "should_pin": True},
+                {"text": "خيار 3", "action_tag": "NONE", "should_pin": False},
+            ],
+            pinned_text="اتفاق سابق",
+            dry_run=True,
+        )
+        self.assertNotIn("<script>", html_txt)
+        self.assertIn("&lt;script&gt;", html_txt)
+        self.assertIn("تفاوض أسعار", html_txt)
+        self.assertIn("اتفاق سابق", html_txt)
+        self.assertIn("<blockquote>", html_txt)
+
+    async def test_cross_account_sync_and_double_send_prevention(self):
+        redis_conn = _FakeRedis()
+        engine = SalesCopilotEngine(user_client=MagicMock(), redis_conn=redis_conn)
+        engine.learner.get_card = MagicMock(
+            return_value={"id": 55, "conversation_id": 1, "decision": "sent_opt_1", "option_1": "hi"}
+        )
+        engine.get_conversation_by_id = MagicMock(return_value={"id": 1, "contact_username": "lead_x"})
+        engine.dispatch_queue.send_copilot_reply = AsyncMock()
+        engine.control_bot.edit_message_text = AsyncMock()
+
+        await engine._handle_bot_callback(
+            "sc:send:55:2",
+            {"from": {"id": 5626871252}, "message": {"message_id": 99, "chat": {"id": 5626871252}}},
+        )
+        engine.dispatch_queue.send_copilot_reply.assert_not_awaited()
+        engine.control_bot.edit_message_text.assert_awaited_once()
+
+    async def test_teach_wizard_simulator_and_live_confirm(self):
+        redis_conn = _FakeRedis()
+        engine = SalesCopilotEngine(user_client=MagicMock(), redis_conn=redis_conn)
+        engine.learner.add_taught_example = MagicMock(return_value=77)
+        engine.learner.get_recent_corrections = MagicMock(return_value=[])
+        engine.control_bot.send_message = AsyncMock()
+        engine.control_bot.edit_message_text = AsyncMock()
+        engine.dispatch_queue.send_copilot_reply = AsyncMock()
+
+        # 2-step Teach Wizard
+        await engine._handle_wizard_text(378431580, {"mode": "teach_q"}, "ده رشق ولا حقيقي؟")
+        st = engine.control_bot.get_chat_state(378431580)
+        self.assertEqual(st["mode"], "teach_a")
+        await engine._handle_wizard_text(378431580, st, "كله حقيقي بيدخل بإرادته 🤝")
+        engine.learner.add_taught_example.assert_called_once()
+
+        # Simulator never triggers real Telethon send
+        await engine._run_simulator(378431580, "بكام الباقات؟")
+        engine.dispatch_queue.send_copilot_reply.assert_not_awaited()
+
+        # 2-step LIVE confirmation toggles Redis copilot:dry_run
+        redis_conn.set("copilot:dry_run", "true")
+        await engine._handle_bot_callback(
+            "sc:set:live_confirm",
+            {"from": {"id": 378431580}, "message": {"message_id": 12, "chat": {"id": 378431580}}},
+        )
+        self.assertEqual(redis_conn.get("copilot:dry_run"), "false")
 
 
 if __name__ == "__main__":
