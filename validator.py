@@ -5272,7 +5272,7 @@ class LeadValidator:
                 self.redis_conn, self.db_helper.conn
             )
             # Run schema migrations safely
-            for mig_file in ['migrate_channel_edges.sql', 'migrate_outreach_engine.sql', 'migrate_v6_channel_intelligence.sql', 'migrate_v7_production_hardening.sql', 'migrate_v8_outreach_intelligence.sql', 'migrate_v9_auto_reply.sql', 'migrate_v13_ai_sales_copilot.sql']:
+            for mig_file in ['migrate_channel_edges.sql', 'migrate_outreach_engine.sql', 'migrate_v6_channel_intelligence.sql', 'migrate_v7_production_hardening.sql', 'migrate_v8_outreach_intelligence.sql', 'migrate_v9_auto_reply.sql', 'migrate_v13_ai_sales_copilot.sql', 'migrate_v14_scheduled_outbox.sql']:
                 try:
                     migration_path = os.path.join(os.path.dirname(__file__), mig_file)
                     if os.path.exists(migration_path):

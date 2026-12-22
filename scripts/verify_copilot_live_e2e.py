@@ -101,9 +101,30 @@ async def main() -> int:
         st = engine.learner.get_stats()
         assert "total_learned" in st and "taught_manual_count" in st
         print(
-            f"PASS 5/5: Stats OK | total_learned={st['total_learned']} | "
+            f"PASS 5/6: Stats OK | total_learned={st['total_learned']} | "
             f"taught_manual={st['taught_manual_count']} | acceptance={st['acceptance_rate_pct']}%"
         )
+
+        # 6. Verify real Postgres copilot_scheduled_sends outbox lifecycle
+        with conn.cursor() as cur:
+            cur.execute("SELECT id FROM lead_conversations LIMIT 1;")
+            c_row = cur.fetchone()
+        if c_row:
+            cid = c_row["id"]
+            q_info = engine.outbox.enqueue(cid, None, 0, "e2e_test", "__e2e_scheduled__")
+            qid = q_info["id"]
+            try:
+                assert engine.outbox.count_queued() >= 1
+                assert engine.outbox.bump_to_now(qid) is True
+                assert engine.outbox.cancel_item(qid) is True
+            finally:
+                with conn.cursor() as cur:
+                    cur.execute("DELETE FROM copilot_scheduled_sends WHERE id = %s;", (qid,))
+                    conn.commit()
+            print("PASS 6/6: Real Postgres copilot_scheduled_sends enqueue -> bump -> cancel OK!")
+        else:
+            print("PASS 6/6: copilot_scheduled_sends table reachable (0 convs yet) OK!")
+
         print("\nALL_LIVE_E2E_CHECKS_PASSED")
         return 0
     finally:

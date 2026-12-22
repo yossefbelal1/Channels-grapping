@@ -11,6 +11,7 @@ import asyncio
 import io
 import logging
 import os
+import random
 from typing import Any, Dict, List, Optional
 
 from psycopg2.extras import RealDictCursor
@@ -21,12 +22,14 @@ from app.sales_copilot.bot_ui import (
     build_main_reply_keyboard,
     build_suggestion_keyboard,
     esc,
+    format_eta,
     render_chat_detail_screen,
     render_chats_screen,
     render_edits_list_screen,
     render_home_screen,
     render_inbox_screen,
     render_learning_center_screen,
+    render_queue_screen,
     render_settings_screen,
     render_simulator_result,
     render_stats_screen,
@@ -44,6 +47,11 @@ from app.sales_copilot.dispatch_queue import (
 from app.sales_copilot.feedback_learner import FeedbackLearner
 from app.sales_copilot.gemini_sales_brain import GeminiSalesBrain
 from app.sales_copilot.intent_router import IntentRouter
+from app.sales_copilot.scheduled_outbox import (
+    ScheduledOutboxManager,
+    get_grace_window_sec,
+    get_send_gap_range_sec,
+)
 from app.sales_copilot.voice_transcriber import VoiceTranscriber
 
 logger = logging.getLogger(__name__)
@@ -75,9 +83,13 @@ class SalesCopilotEngine:
         self.hydrator = ActionHydrator(config_store=self.config_store)
         self.brain = GeminiSalesBrain(config_store=self.config_store, router=self.router)
         self.learner = FeedbackLearner(db_helper=db_helper, db_conn=db_conn)
+        self.outbox = ScheduledOutboxManager(db_helper=db_helper, db_conn=db_conn, redis_conn=redis_conn)
         self.transcriber = VoiceTranscriber()
         self.dispatch_queue = dispatch_queue or AccountDispatchQueue(redis_conn=redis_conn)
-        self.debouncer = MessageDebouncer(on_flush=self._process_debounced_turn)
+        self.debouncer = MessageDebouncer(
+            on_flush=self._process_debounced_turn,
+            delay_provider=lambda: float(get_grace_window_sec(self.redis_conn)) + random.uniform(0.0, 15.0),
+        )
         self.control_bot = CopilotControlBot(
             on_callback=self._handle_bot_callback,
             on_command=self._handle_bot_command,
@@ -87,6 +99,7 @@ class SalesCopilotEngine:
         )
 
         self._handlers = []
+        self._outbox_task: Optional[asyncio.Task] = None
         self._card_msgs_mem: Dict[int, Dict[int, int]] = {}
         self._last_sim_prompt: Dict[int, Dict[str, str]] = {}
 
@@ -167,10 +180,16 @@ class SalesCopilotEngine:
 
     async def run_control_bot_loop(self) -> None:
         await self._ensure_main_account_authorized()
+        if self._outbox_task is None or self._outbox_task.done():
+            self._outbox_task = asyncio.create_task(
+                self.outbox.run_worker_loop(self.shutdown_event, self._execute_scheduled_send)
+            )
         await self.control_bot.run_polling_loop(self.shutdown_event)
 
     def shutdown(self) -> None:
         self.debouncer.cancel_all()
+        if self._outbox_task and not self._outbox_task.done():
+            self._outbox_task.cancel()
         self.unregister_handlers()
 
     # ── Scope Gate & DB Helpers ─────────────────────────────────────────────
@@ -206,6 +225,8 @@ class SalesCopilotEngine:
             if existing:
                 return dict(existing)
 
+            # Strict post-Message #2 scope gate + 30s grace after Auto-Reply
+            # Prevents Copilot from firing on the initial "عليكم السلام" that triggered Message #2!
             cur.execute(
                 """
                 SELECT cl.id AS campaign_log_id, cl.lead_id, l.contact_username, l.channel_username
@@ -213,6 +234,8 @@ class SalesCopilotEngine:
                 JOIN leads l ON cl.lead_id = l.id
                 WHERE cl.status = 'sent'
                   AND cl.auto_reply_sent = TRUE
+                  AND cl.auto_reply_sent_at IS NOT NULL
+                  AND cl.auto_reply_sent_at <= NOW() - INTERVAL '30 seconds'
                   AND (
                       (cl.telegram_user_id IS NOT NULL AND cl.telegram_user_id = %s)
                       OR (%s != '' AND LOWER(l.contact_username) = LOWER(%s))
@@ -225,6 +248,14 @@ class SalesCopilotEngine:
             matched = cur.fetchone()
             if not matched:
                 return None
+
+            # Double-guard: skip if Auto-Reply Engine is currently mid-flight on this log
+            if self.redis_conn is not None:
+                try:
+                    if self.redis_conn.get(f"autoreply_in_flight:{matched['campaign_log_id']}"):
+                        return None
+                except Exception:
+                    pass
 
             cur.execute(
                 """
@@ -480,12 +511,14 @@ class SalesCopilotEngine:
             if conv.get("mode") != "paused_human":
                 self.update_conversation(conv_id, mode="paused_human")
                 self.debouncer.cancel(conv_id)
+                cancelled_q = self.outbox.cancel_for_conversation(conv_id, reason="tamer_replied_manually")
                 stale_ids = self.learner.supersede_pending_cards(conv_id)
                 for mid in stale_ids:
                     await self.control_bot.edit_message_text(mid, "✋ <i>تم إيقاف البطاقة — تامر رد يدوياً.</i>")
                 label = f"@{esc(conv.get('contact_username'))}" if conv.get("contact_username") else str(chat_id)
+                q_note = f"\n<i>(تم إلغاء {cancelled_q} رسالة مجدولة لهذا العميل)</i>" if cancelled_q else ""
                 await self.control_bot.broadcast_message(
-                    f"✋ تم اكتشاف رد يدوي منك للعميل <b>{label}</b> — تم إيقاف المساعد مؤقتاً.",
+                    f"✋ تم اكتشاف رد يدوي منك للعميل <b>{label}</b> — تم إيقاف المساعد مؤقتاً.{q_note}",
                     reply_markup={
                         "inline_keyboard": [
                             [{"text": "▶️ إعادة تفعيل المساعد", "callback_data": f"sc:resume:{conv_id}"}]
@@ -585,12 +618,60 @@ class SalesCopilotEngine:
             message_type=msg_type,
         )
         default_pin = any(o.get("should_pin") for o in opt_dicts)
-        kb = build_suggestion_keyboard(feedback_id, brain_out.suggested_stage, pin_override=default_pin)
+        dry_run = is_copilot_dry_run(self.redis_conn)
+        kb = build_suggestion_keyboard(feedback_id, brain_out.suggested_stage, pin_override=default_pin, dry_run=dry_run)
         sent_map = await self.control_bot.broadcast_message(card_text, reply_markup=kb)
         if sent_map:
             self._save_card_msgs(feedback_id, sent_map)
             first_msg_id = next(iter(sent_map.values()))
             self.learner.set_control_bot_msg_id(feedback_id, first_msg_id)
+
+    # ── Scheduled Outbox Execution ──────────────────────────────────────────
+    async def _execute_scheduled_send(self, item: Dict[str, Any]) -> None:
+        item_id = int(item["id"])
+        conv_id = int(item["conversation_id"])
+        conv = self.get_conversation_by_id(conv_id)
+        if not conv or conv.get("mode") == "paused_human" or conv.get("stage") in TERMINAL_STAGES:
+            self.outbox.cancel_item(item_id, reason="paused_or_terminal_before_send")
+            return
+
+        text = str(item.get("message_text", "") or "").strip()
+        secondary = item.get("secondary_bubble") or None
+        should_pin = bool(item.get("should_pin", False))
+        opt_action = str(item.get("opt_action", "NONE") or "NONE")
+        was_edited = bool(item.get("was_edited", False))
+        peer = conv.get("telegram_user_id") or conv.get("contact_username")
+        label = f"@{esc(conv.get('contact_username') or conv.get('telegram_user_id'))}"
+
+        res = await self.dispatch_queue.send_copilot_reply(
+            user_client=self.user_client,
+            peer=peer,
+            chat_id=int(conv.get("telegram_user_id") or 0),
+            text=text,
+            secondary_bubble=secondary,
+            should_pin=should_pin,
+        )
+        if res.ok:
+            self.outbox.mark_sent(item_id)
+            role = "tamer_human" if was_edited else "ai_copilot"
+            self.record_message(conv_id, role, text, telegram_msg_id=res.primary_msg_id, is_pinned=res.pinned)
+            if res.pinned:
+                self.update_conversation(conv_id, pinned_message_id=res.primary_msg_id, pinned_message_text=text[:400])
+            if opt_action == "MARK_DECLINED":
+                self.update_conversation(conv_id, stage="DECLINED")
+            elif opt_action == "ALERT_TAMER_PAYMENT":
+                self.update_conversation(conv_id, stage="PAYMENT_VERIFY")
+            suffix = " · 🟡 DRY_RUN (لم يُرسل فعلياً)" if res.dry_run else " · 🟢 أُرسل فعلياً!"
+            pin_note = " + 📌 مثبّت" if res.pinned else ""
+            await self.control_bot.broadcast_message(
+                f"📤 <b>اكتمل الإرسال المجدول لـ {label}</b>{pin_note}{suffix}\n<blockquote>{esc(text, 240)}</blockquote>",
+                disable_notification=True,
+            )
+        else:
+            self.outbox.mark_failed(item_id, str(res.error or "unknown"))
+            await self.control_bot.broadcast_message(
+                f"❌ <b>فشل الإرسال المجدول لـ {label}:</b> <code>{esc(res.error)}</code>"
+            )
 
     # ── App Screens Renderer ────────────────────────────────────────────────
     def _build_home_payload(self) -> tuple:
@@ -606,6 +687,8 @@ class SalesCopilotEngine:
             stats=st,
             active_chats=active,
             kill_switch=bool(blocked),
+            queued_count=self.outbox.count_queued(),
+            grace_sec=get_grace_window_sec(self.redis_conn),
         )
         return text, build_home_keyboard()
 
@@ -614,6 +697,11 @@ class SalesCopilotEngine:
             text, kb = self._build_home_payload()
         elif section == "inbox":
             text, kb = render_inbox_screen(self.learner.get_pending_cards(limit=8))
+        elif section == "queue":
+            text, kb = render_queue_screen(
+                self.outbox.list_queued(limit=12),
+                dry_run=is_copilot_dry_run(self.redis_conn),
+            )
         elif section == "chats":
             text, kb = render_chats_screen(self.learner.list_conversations(limit=12))
         elif section == "learn":
@@ -625,6 +713,7 @@ class SalesCopilotEngine:
             text, kb = render_stats_screen(self.learner.get_stats() or {})
         elif section == "settings":
             blocked, _ = self.dispatch_queue.is_hard_blocked()
+            gap_lo, gap_hi = get_send_gap_range_sec(self.redis_conn)
             text, kb = render_settings_screen(
                 enabled=is_copilot_enabled(self.redis_conn),
                 dry_run=is_copilot_dry_run(self.redis_conn),
@@ -632,6 +721,9 @@ class SalesCopilotEngine:
                 playbook_version=self.config_store.playbook.get("version", "n/a"),
                 owner_ids=self.control_bot.get_owner_ids(),
                 kill_switch=bool(blocked),
+                grace_sec=get_grace_window_sec(self.redis_conn),
+                send_gap_min_sec=gap_lo,
+                send_gap_max_sec=gap_hi,
             )
         elif section == "test":
             self.control_bot.set_chat_state(chat_id, {"mode": "simulate"})
@@ -749,6 +841,33 @@ class SalesCopilotEngine:
             await self._show_section(chat_id, parts[2], edit_msg_id=bot_msg_id)
             return
 
+        if action == "inbox" and len(parts) >= 3 and parts[2] == "next":
+            pending = self.learner.get_pending_cards(limit=1)
+            if not pending:
+                await self.control_bot.send_message(
+                    "✅ مفيش عملاء تانيين معلّقين حالياً!",
+                    reply_markup={"inline_keyboard": [[{"text": "🗓️ عرض الطابور المجدول", "callback_data": "sc:nav:queue"}]]},
+                    chat_id=chat_id,
+                )
+                return
+            await self._handle_bot_callback(f"sc:open:{pending[0]['id']}", cq)
+            return
+
+        if action == "q" and len(parts) >= 3:
+            sub = parts[2]
+            if sub == "cancel" and len(parts) >= 4:
+                self.outbox.cancel_item(int(parts[3]))
+                await self._show_section(chat_id, "queue", edit_msg_id=bot_msg_id)
+            elif sub == "now" and len(parts) >= 4:
+                self.outbox.bump_to_now(int(parts[3]))
+                await self.control_bot.send_message("⚡ تم تقديم الرسالة للإرسال الفوري في الدورة القادمة (خلال ثوانٍ).", chat_id=chat_id)
+                await self._show_section(chat_id, "queue", edit_msg_id=bot_msg_id)
+            elif sub == "clear":
+                n = self.outbox.cancel_all()
+                await self.control_bot.send_message(f"🧹 تم إلغاء {n} رسالة من الطابور.", chat_id=chat_id)
+                await self._show_section(chat_id, "queue", edit_msg_id=bot_msg_id)
+            return
+
         if action == "enroll":
             self.control_bot.set_chat_state(chat_id, {"mode": "enroll"})
             await self.control_bot.send_message(
@@ -837,6 +956,11 @@ class SalesCopilotEngine:
                 if self.redis_conn is not None:
                     self.redis_conn.set("copilot:dry_run", "false")
                 await self._show_section(chat_id, "settings", edit_msg_id=bot_msg_id)
+            elif sub == "grace" and len(parts) >= 4:
+                sec = max(60, min(300, int(parts[3])))
+                if self.redis_conn is not None:
+                    self.redis_conn.set("copilot:grace_sec", str(sec))
+                await self._show_section(chat_id, "settings", edit_msg_id=bot_msg_id)
             return
 
         # Chat management callbacks
@@ -914,7 +1038,8 @@ class SalesCopilotEngine:
                 dry_run=is_copilot_dry_run(self.redis_conn),
             )
             default_pin = bool(card.get("option_1_pin") or card.get("option_2_pin") or card.get("option_3_pin"))
-            kb = build_suggestion_keyboard(feedback_id, card.get("stage", "INQUIRY"), pin_override=default_pin)
+            dry_run = is_copilot_dry_run(self.redis_conn)
+            kb = build_suggestion_keyboard(feedback_id, card.get("stage", "INQUIRY"), pin_override=default_pin, dry_run=dry_run)
             mid = await self.control_bot.send_message(txt, reply_markup=kb, chat_id=chat_id)
             if mid:
                 card_msgs[chat_id] = mid
@@ -933,7 +1058,9 @@ class SalesCopilotEngine:
         if action == "togglepin":
             default_pin = bool(card.get("option_1_pin") or card.get("option_2_pin") or card.get("option_3_pin"))
             new_pin = self.control_bot.toggle_pin_override(feedback_id, default_val=default_pin)
-            kb = build_suggestion_keyboard(feedback_id, card.get("stage", "INQUIRY"), pin_override=new_pin)
+            kb = build_suggestion_keyboard(
+                feedback_id, card.get("stage", "INQUIRY"), pin_override=new_pin, dry_run=is_copilot_dry_run(self.redis_conn)
+            )
             await self.control_bot.sync_card_markup(card_msgs, kb)
             return
 
@@ -952,34 +1079,34 @@ class SalesCopilotEngine:
             should_pin = pin_ov if pin_ov is not None else bool(card.get(f"option_{idx}_pin", False))
             secondary = self.hydrator.hydrate_action_bubble(opt_action)
 
-            peer = conv.get("telegram_user_id") or conv.get("contact_username")
-            res = await self.dispatch_queue.send_copilot_reply(
-                user_client=self.user_client,
-                peer=peer,
-                chat_id=int(conv.get("telegram_user_id") or 0),
-                text=text,
+            # Enqueue into persistent staggered anti-ban outbox (1–3 min apart)
+            q_info = self.outbox.enqueue(
+                conversation_id=conv["id"],
+                feedback_id=feedback_id,
+                telegram_user_id=conv.get("telegram_user_id"),
+                contact_username=conv.get("contact_username"),
+                message_text=text,
                 secondary_bubble=secondary,
                 should_pin=should_pin,
+                opt_action=opt_action,
+                was_edited=False,
             )
-            if res.ok:
-                self.record_message(conv["id"], "ai_copilot", text, telegram_msg_id=res.primary_msg_id, is_pinned=res.pinned)
-                if res.pinned:
-                    self.update_conversation(conv["id"], pinned_message_id=res.primary_msg_id, pinned_message_text=text[:400])
-                if opt_action == "MARK_DECLINED":
-                    self.update_conversation(conv["id"], stage="DECLINED")
-                elif opt_action == "ALERT_TAMER_PAYMENT":
-                    self.update_conversation(conv["id"], stage="PAYMENT_VERIFY")
-                self.learner.resolve_card(
-                    feedback_id, decision=f"sent_opt_{idx}", final_sent_text=text, was_edited=False, did_pin=res.pinned
-                )
-                suffix = " · 🟡 DRY_RUN" if res.dry_run else ""
-                pin_note = " + 📌 مثبّت" if res.pinned else ""
-                await self.control_bot.sync_card_messages(
-                    card_msgs,
-                    f"✅ <b>تم إرسال خيار {idx}{pin_note}{suffix}</b>\n<blockquote>{esc(text, 300)}</blockquote>",
-                )
-            else:
-                await self.control_bot.send_message(f"❌ فشل الإرسال: <code>{esc(res.error)}</code>", chat_id=chat_id)
+            self.learner.resolve_card(
+                feedback_id, decision=f"sent_opt_{idx}", final_sent_text=text, was_edited=False, did_pin=should_pin
+            )
+            dry_run = is_copilot_dry_run(self.redis_conn)
+            suffix = " · 🟡 DRY_RUN (تجريبي)" if dry_run else " · 🟢 LIVE"
+            pin_note = " + 📌 تثبيت" if should_pin else ""
+            eta_txt = format_eta(q_info["eta_seconds"])
+            await self.control_bot.sync_card_messages(
+                card_msgs,
+                f"🗓️ <b>تمت الجدولة في الطابور (#{q_info['queue_position']} — خلال {eta_txt})</b>{pin_note}{suffix}\n"
+                f"<blockquote>{esc(text, 300)}</blockquote>",
+                reply_markup={"inline_keyboard": [
+                    [{"text": "❌ إلغاء الجدولة", "callback_data": f"sc:q:cancel:{q_info['id']}"}, {"text": "⏭️ العميل التالي", "callback_data": "sc:inbox:next"}],
+                    [{"text": "🗓️ فتح الطابور", "callback_data": "sc:nav:queue"}],
+                ]},
+            )
             return
 
         if action == "edit":
@@ -1027,29 +1154,31 @@ class SalesCopilotEngine:
         should_pin = bool(pin_ov) if pin_ov is not None else False
         card_msgs = self._get_card_msgs(feedback_id, chat_id, card.get("control_bot_msg_id"))
 
-        peer = conv.get("telegram_user_id") or conv.get("contact_username")
-        res = await self.dispatch_queue.send_copilot_reply(
-            user_client=self.user_client,
-            peer=peer,
-            chat_id=int(conv.get("telegram_user_id") or 0),
-            text=edited_text,
+        q_info = self.outbox.enqueue(
+            conversation_id=conv["id"],
+            feedback_id=feedback_id,
+            telegram_user_id=conv.get("telegram_user_id"),
+            contact_username=conv.get("contact_username"),
+            message_text=edited_text,
             secondary_bubble=None,
             should_pin=should_pin,
+            opt_action="NONE",
+            was_edited=True,
         )
-        if res.ok:
-            self.record_message(conv["id"], "tamer_human", edited_text, telegram_msg_id=res.primary_msg_id, is_pinned=res.pinned)
-            if res.pinned:
-                self.update_conversation(conv["id"], pinned_message_id=res.primary_msg_id, pinned_message_text=edited_text[:400])
-            self.learner.resolve_card(
-                feedback_id, decision="edited", final_sent_text=edited_text, was_edited=True, did_pin=res.pinned
-            )
-            suffix = " · 🟡 DRY_RUN" if res.dry_run else ""
-            await self.control_bot.sync_card_messages(
-                card_msgs,
-                f"🎓 <b>تم إرسال تصحيحك وتعلّمه{suffix}</b>\n<blockquote>{esc(edited_text, 300)}</blockquote>",
-            )
-        else:
-            await self.control_bot.send_message(f"❌ فشل إرسال التصحيح: <code>{esc(res.error)}</code>", chat_id=chat_id)
+        self.learner.resolve_card(
+            feedback_id, decision="edited", final_sent_text=edited_text, was_edited=True, did_pin=should_pin
+        )
+        dry_run = is_copilot_dry_run(self.redis_conn)
+        suffix = " · 🟡 DRY_RUN" if dry_run else " · 🟢 LIVE"
+        eta_txt = format_eta(q_info["eta_seconds"])
+        await self.control_bot.sync_card_messages(
+            card_msgs,
+            f"🎓🗓️ <b>تم حفظ تصحيحك وجدولته (#{q_info['queue_position']} — خلال {eta_txt})</b>{suffix}\n"
+            f"<blockquote>{esc(edited_text, 300)}</blockquote>",
+            reply_markup={"inline_keyboard": [
+                [{"text": "❌ إلغاء الجدولة", "callback_data": f"sc:q:cancel:{q_info['id']}"}, {"text": "⏭️ العميل التالي", "callback_data": "sc:inbox:next"}],
+            ]},
+        )
 
     async def _handle_bot_command(self, cmd: str, arg: str, chat_id: Optional[int] = None) -> Optional[str]:
         target = chat_id or self.control_bot.owner_id
@@ -1064,6 +1193,9 @@ class SalesCopilotEngine:
             return None
         if cmd == "/inbox":
             await self._show_section(target, "inbox")
+            return None
+        if cmd == "/queue":
+            await self._show_section(target, "queue")
             return None
         if cmd == "/chats":
             await self._show_section(target, "chats")

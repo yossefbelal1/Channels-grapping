@@ -32,10 +32,12 @@ class MessageDebouncer:
         on_flush: Callable[[int, List[BufferedMessage]], Awaitable[None]],
         min_delay_sec: float = 15.0,
         max_delay_sec: float = 25.0,
+        delay_provider: Optional[Callable[[], float]] = None,
     ):
         self.on_flush = on_flush
         self.min_delay_sec = min_delay_sec
         self.max_delay_sec = max_delay_sec
+        self.delay_provider = delay_provider
         self._buckets: Dict[int, _Bucket] = {}
 
     async def enqueue(self, conversation_id: int, message: BufferedMessage) -> None:
@@ -45,7 +47,7 @@ class MessageDebouncer:
         if bucket.task and not bucket.task.done():
             bucket.task.cancel()
 
-        delay = random.uniform(self.min_delay_sec, self.max_delay_sec)
+        delay = self.delay_provider() if self.delay_provider else random.uniform(self.min_delay_sec, self.max_delay_sec)
         bucket.task = asyncio.create_task(self._wait_and_flush(conversation_id, delay))
 
     async def _wait_and_flush(self, conversation_id: int, delay: float) -> None:

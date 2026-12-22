@@ -6,6 +6,7 @@ Compatible with both pytest and unittest discovery inside worker_validator.
 """
 
 import asyncio
+import datetime
 import os
 import sys
 import unittest
@@ -218,6 +219,85 @@ class _RealDictFakeCursor:
             pass
         elif "from conversation_messages" in s:
             self._last_all = []
+        # ── copilot_scheduled_sends emulation ──
+        elif "select count(*) as cnt, max(scheduled_for) as max_ts from copilot_scheduled_sends" in s:
+            queued = [r for r in self.db.outbox.values() if r["status"] == "queued"]
+            self._last_one = {
+                "cnt": len(queued),
+                "max_ts": max((r["scheduled_for"] for r in queued), default=None),
+            }
+        elif "insert into copilot_scheduled_sends" in s:
+            qid = self.db.next_q_id
+            self.db.next_q_id += 1
+            self.db.outbox[qid] = {
+                "id": qid,
+                "conversation_id": params[0],
+                "feedback_id": params[1],
+                "telegram_user_id": params[2],
+                "contact_username": params[3],
+                "message_text": params[4],
+                "secondary_bubble": params[5],
+                "should_pin": params[6],
+                "opt_action": params[7],
+                "was_edited": params[8],
+                "scheduled_for": params[9],
+                "status": "queued",
+                "error_message": None,
+            }
+            self._last_one = {"id": qid}
+        elif "from copilot_scheduled_sends where status = 'queued' order by" in s:
+            rows = [dict(r) for r in self.db.outbox.values() if r["status"] == "queued"]
+            rows.sort(key=lambda r: r["scheduled_for"])
+            self._last_all = rows[: params[0]] if params else rows
+        elif "select count(*) as cnt from copilot_scheduled_sends where status = 'queued'" in s:
+            self._last_one = {"cnt": sum(1 for r in self.db.outbox.values() if r["status"] == "queued")}
+        elif "update copilot_scheduled_sends set status = 'cancelled'" in s and "where id = %s" in s:
+            reason, qid = params
+            r = self.db.outbox.get(qid)
+            if r and r["status"] == "queued":
+                r["status"] = "cancelled"
+                r["error_message"] = reason
+                self._last_one = {"id": qid}
+        elif "update copilot_scheduled_sends set status = 'cancelled'" in s and "where conversation_id = %s" in s:
+            reason, cid = params
+            res = []
+            for r in self.db.outbox.values():
+                if r["conversation_id"] == cid and r["status"] == "queued":
+                    r["status"] = "cancelled"
+                    r["error_message"] = reason
+                    res.append({"id": r["id"]})
+            self._last_all = res
+        elif "update copilot_scheduled_sends set status = 'cancelled'" in s:
+            reason = params[0]
+            res = []
+            for r in self.db.outbox.values():
+                if r["status"] == "queued":
+                    r["status"] = "cancelled"
+                    r["error_message"] = reason
+                    res.append({"id": r["id"]})
+            self._last_all = res
+        elif "update copilot_scheduled_sends set scheduled_for = now()" in s:
+            qid = params[0]
+            r = self.db.outbox.get(qid)
+            if r and r["status"] == "queued":
+                r["scheduled_for"] = datetime.datetime.utcnow() - datetime.timedelta(seconds=1)
+                self._last_one = {"id": qid}
+        elif "update copilot_scheduled_sends set status = 'sending'" in s:
+            now = datetime.datetime.utcnow()
+            due = [r for r in self.db.outbox.values() if r["status"] == "queued" and r["scheduled_for"] <= now]
+            due.sort(key=lambda r: r["scheduled_for"])
+            if due:
+                due[0]["status"] = "sending"
+                self._last_one = dict(due[0])
+        elif "update copilot_scheduled_sends set status = 'sent'" in s:
+            qid = params[0]
+            if qid in self.db.outbox:
+                self.db.outbox[qid]["status"] = "sent"
+        elif "update copilot_scheduled_sends set status = 'failed'" in s:
+            err, qid = params
+            if qid in self.db.outbox:
+                self.db.outbox[qid]["status"] = "failed"
+                self.db.outbox[qid]["error_message"] = err
 
     def fetchone(self):
         return self._last_one
@@ -230,8 +310,10 @@ class _RealDictFakeConn:
     def __init__(self):
         self.feedback = {}
         self.convs = {}
+        self.outbox = {}
         self.next_fb_id = 1
         self.next_conv_id = 1
+        self.next_q_id = 1
 
     def cursor(self, cursor_factory=None):
         return _RealDictFakeCursor(self)
@@ -393,6 +475,47 @@ class TestCopilotE2EWorkflow(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(
             bot._extract_authorized_chat_id({"message": {"from": {"id": 999999}, "chat": {"id": 999999}, "text": "x"}})
         )
+
+    async def test_scheduled_outbox_staggering_grace_and_manual_cancel(self):
+        from app.sales_copilot.scheduled_outbox import get_grace_window_sec
+
+        bot = self.engine.control_bot
+        self.assertEqual(get_grace_window_sec(self.redis), 60)
+
+        # Change grace window live to 3 min (180s) via Settings button
+        await bot.handle_update({"callback_query": {"id": "g1", "from": {"id": 378431580}, "data": "sc:set:grace:180", "message": {"message_id": 1, "chat": {"id": 378431580}}}})
+        self.assertEqual(get_grace_window_sec(self.redis), 180)
+
+        # Enqueue 3 separate leads -> must be strictly staggered in ascending order
+        q1 = self.engine.outbox.enqueue(1, 10, 101, "lead1", "رد 1")
+        q2 = self.engine.outbox.enqueue(2, 11, 102, "lead2", "رد 2")
+        q3 = self.engine.outbox.enqueue(3, 12, 103, "lead3", "رد 3")
+        self.assertEqual((q1["queue_position"], q2["queue_position"], q3["queue_position"]), (1, 2, 3))
+        self.assertLess(q1["scheduled_for"], q2["scheduled_for"])
+        self.assertLess(q2["scheduled_for"], q3["scheduled_for"])
+
+        # Bump #1 to now & pop strictly 1 due item
+        self.assertTrue(self.engine.outbox.bump_to_now(q1["id"]))
+        due = self.engine.outbox.pop_next_due()
+        self.assertIsNotNone(due)
+        self.assertEqual(due["id"], q1["id"])
+        self.assertIsNone(self.engine.outbox.pop_next_due())
+
+        # Manual reply on conversation 2 auto-cancels lead2's queued message
+        cancelled = self.engine.outbox.cancel_for_conversation(2)
+        self.assertEqual(cancelled, 1)
+        self.assertEqual(self.conn.outbox[q2["id"]]["status"], "cancelled")
+
+        # Queue screen + /queue command + clear all
+        await bot.handle_update({"message": {"from": {"id": 378431580}, "chat": {"id": 378431580}, "text": "🗓️ الطابور المجدول"}})
+        await bot.handle_update({"callback_query": {"id": "qc", "from": {"id": 378431580}, "data": "sc:q:clear", "message": {"message_id": 1, "chat": {"id": 378431580}}}})
+        self.assertEqual(self.engine.outbox.count_queued(), 0)
+
+    async def test_autoreply_race_condition_sql_guard_present(self):
+        import inspect
+        src = inspect.getsource(SalesCopilotEngine.lookup_or_create_conversation)
+        self.assertIn("INTERVAL '30 seconds'", src)
+        self.assertIn("autoreply_in_flight:", src)
 
 
 if __name__ == "__main__":

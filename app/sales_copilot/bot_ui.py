@@ -40,9 +40,9 @@ OPTION_TITLES = (
 # Persistent Bottom App Bar labels -> internal action keys
 MENU_BUTTON_MAP: Dict[str, str] = {
     "📥 الوارد المعلّق": "inbox",
+    "🗓️ الطابور المجدول": "queue",
     "💬 المحادثات": "chats",
     "🎓 مركز التعلّم": "learn",
-    "📊 الإحصائيات": "stats",
     "🧪 اختبار الذكاء": "test",
     "⚙️ الإعدادات": "settings",
 }
@@ -50,6 +50,7 @@ MENU_BUTTON_MAP: Dict[str, str] = {
 BOT_COMMANDS: List[Dict[str, str]] = [
     {"command": "start", "description": "الصفحة الرئيسية للنظام"},
     {"command": "inbox", "description": "البطاقات والردود المعلّقة"},
+    {"command": "queue", "description": "الطابور المجدول للإرسال الآمن"},
     {"command": "chats", "description": "إدارة المحادثات النشطة"},
     {"command": "learn", "description": "مركز التعلّم وتدريب الذكاء"},
     {"command": "test", "description": "محاكي اختبار ردود الذكاء"},
@@ -78,8 +79,8 @@ def progress_bar(pct: float, width: int = 10) -> str:
 def build_main_reply_keyboard() -> Dict[str, Any]:
     return {
         "keyboard": [
-            [{"text": "📥 الوارد المعلّق"}, {"text": "💬 المحادثات"}, {"text": "🎓 مركز التعلّم"}],
-            [{"text": "📊 الإحصائيات"}, {"text": "🧪 اختبار الذكاء"}, {"text": "⚙️ الإعدادات"}],
+            [{"text": "📥 الوارد المعلّق"}, {"text": "🗓️ الطابور المجدول"}, {"text": "💬 المحادثات"}],
+            [{"text": "🎓 مركز التعلّم"}, {"text": "🧪 اختبار الذكاء"}, {"text": "⚙️ الإعدادات"}],
         ],
         "resize_keyboard": True,
         "is_persistent": True,
@@ -91,18 +92,29 @@ def build_home_keyboard() -> Dict[str, Any]:
         "inline_keyboard": [
             [
                 {"text": "📥 الوارد المعلّق", "callback_data": "sc:nav:inbox"},
+                {"text": "🗓️ الطابور المجدول", "callback_data": "sc:nav:queue"},
+            ],
+            [
                 {"text": "💬 المحادثات", "callback_data": "sc:nav:chats"},
-            ],
-            [
                 {"text": "🎓 مركز التعلّم", "callback_data": "sc:nav:learn"},
-                {"text": "🧪 اختبار الذكاء", "callback_data": "sc:nav:test"},
             ],
             [
+                {"text": "🧪 اختبار الذكاء", "callback_data": "sc:nav:test"},
                 {"text": "📊 الإحصائيات", "callback_data": "sc:nav:stats"},
-                {"text": "⚙️ الإعدادات", "callback_data": "sc:nav:settings"},
+            ],
+            [
+                {"text": "⚙️ الإعدادات والأمان", "callback_data": "sc:nav:settings"},
             ],
         ]
     }
+
+
+def format_eta(seconds: int) -> str:
+    sec = max(0, int(seconds or 0))
+    if sec < 60:
+        return f"{sec} ث"
+    mins, rem = divmod(sec, 60)
+    return f"{mins} د {rem} ث" if rem else f"{mins} د"
 
 
 def render_home_screen(
@@ -113,15 +125,17 @@ def render_home_screen(
     stats: Dict[str, Any],
     active_chats: int = 0,
     kill_switch: bool = False,
+    queued_count: int = 0,
+    grace_sec: int = 60,
 ) -> str:
     if kill_switch:
         mode_line = "🔴 إيقاف طوارئ مفعّل (Kill Switch)"
     elif not enabled:
         mode_line = "⚪ المساعد متوقف (Paused)"
     elif dry_run:
-        mode_line = "🟡 تجريبي آمن (DRY_RUN)"
+        mode_line = "🟡 تجريبي آمن (DRY_RUN — لا يرسل فعلياً)"
     else:
-        mode_line = "🟢 تشغيل مباشر (LIVE)"
+        mode_line = "🟢 تشغيل مباشر (LIVE — إرسال مجدول)"
 
     pending = int(stats.get("pending", 0) or 0)
     acc = float(stats.get("acceptance_rate_pct", 0.0) or 0.0)
@@ -134,10 +148,11 @@ def render_home_screen(
         f"<i>نظام إدارة ومبيعات تيليجرام الذكي</i>\n"
         "━━━━━━━━━━━━━━━━━━\n"
         f"• <b>الحالة:</b> {mode_line}\n"
-        f"• <b>الموديل:</b> <code>{esc(model)}</code> | <b>الحسابات المصرّح لها:</b> {owner_count}\n"
+        f"• <b>فترة انتظارك قبل AI:</b> <b>{max(1, grace_sec // 60)} د</b> | <b>الحسابات:</b> {owner_count}\n"
+        f"• <b>الموديل:</b> <code>{esc(model)}</code>\n"
         "━━━━━━━━━━━━━━━━━━\n"
-        f"📥 معلّق: <b>{pending}</b>  |  💬 محادثات: <b>{active_chats}</b>\n"
-        f"🎓 تصحيحات متعلَّمة: <b>{edits}</b>  |  ⚡ 0-توكن: <b>{zero_tok}/{total_cards}</b>\n"
+        f"📥 معلّق: <b>{pending}</b>  |  🗓️ مجدول: <b>{queued_count}</b>  |  💬 محادثات: <b>{active_chats}</b>\n"
+        f"🎓 متعلَّم: <b>{edits}</b>  |  ⚡ 0-توكن: <b>{zero_tok}/{total_cards}</b>\n"
         f"🎯 نسبة القبول: <code>{progress_bar(acc)}</code> <b>{acc:.1f}%</b>\n"
         "\nاختار القسم من القائمة تحت أو من الأزرار:"
     )
@@ -186,6 +201,11 @@ def render_suggestion_card(
         suffix = f" · <code>{' + '.join(badges)}</code>" if badges else ""
         lines.append(f"<b>{title}</b>{suffix}\n<blockquote>{esc(opt.get('text', ''), 340)}</blockquote>")
 
+    if dry_run:
+        lines.append("\n<i>🟡 وضع تجريبي (DRY_RUN): الضغط يُحاكي الجدولة فقط بدون إرسال فعلي. لتفعيل الإرسال الحقيقي افتح ⚙️ الإعدادات ← 🟢 تفعيل LIVE.</i>")
+    else:
+        lines.append("\n<i>🗓️ عند اختيار رد سيُجدوَل في الطابور الآمن (1–3 دقائق بين كل عميل).</i>")
+
     return "\n".join(lines)
 
 
@@ -193,13 +213,15 @@ def build_suggestion_keyboard(
     feedback_id: int,
     stage: str,
     pin_override: bool = False,
+    dry_run: bool = False,
 ) -> Dict[str, Any]:
     pin_label = "📌 تثبيت: ✅" if pin_override else "📌 تثبيت: ❌"
+    lbl = "🧪 تجريب" if dry_run else "🗓️ جدولة"
     rows = [
         [
-            {"text": "✅ إرسال 1", "callback_data": f"sc:send:{feedback_id}:1"},
-            {"text": "✅ إرسال 2", "callback_data": f"sc:send:{feedback_id}:2"},
-            {"text": "✅ إرسال 3", "callback_data": f"sc:send:{feedback_id}:3"},
+            {"text": f"{lbl} 1", "callback_data": f"sc:send:{feedback_id}:1"},
+            {"text": f"{lbl} 2", "callback_data": f"sc:send:{feedback_id}:2"},
+            {"text": f"{lbl} 3", "callback_data": f"sc:send:{feedback_id}:3"},
         ],
         [
             {"text": pin_label, "callback_data": f"sc:togglepin:{feedback_id}"},
@@ -217,6 +239,43 @@ def build_suggestion_keyboard(
             {"text": "🏁 إغلاق كعميل حالي", "callback_data": f"sc:closewon:{feedback_id}"},
         ])
     return {"inline_keyboard": rows}
+
+
+def render_queue_screen(items: List[Dict[str, Any]], dry_run: bool = True) -> tuple:
+    mode_txt = "🟡 تجريبي (DRY_RUN)" if dry_run else "🟢 إرسال فعلي مجدول (LIVE)"
+    if not items:
+        return (
+            f"<b>🗓️ الطابور المجدول</b> · {mode_txt}\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            "✅ الطابور فارغ حالياً.\n"
+            "<i>عندما تختار رداً من الوارد المعلّق، سيُجدول هنا تلقائياً بفواصل آمنة (1–3 دقائق بين كل عميل).</i>",
+            {"inline_keyboard": [
+                [{"text": "📥 فتح الوارد المعلّق", "callback_data": "sc:nav:inbox"}],
+                [{"text": "🔄 تحديث", "callback_data": "sc:nav:queue"}, {"text": "🔙 الرئيسية", "callback_data": "sc:nav:home"}],
+            ]},
+        )
+
+    lines = [
+        f"<b>🗓️ الطابور المجدول ({len(items)})</b> · {mode_txt}",
+        "<i>يُرسل شات واحد فقط في المرة بفواصل 1–3 دقائق (وبيتكنسل تلقائياً لو ردّيت بنفسك)</i>",
+        "━━━━━━━━━━━━━━━━━━",
+    ]
+    rows = []
+    for idx, it in enumerate(items[:10], start=1):
+        qid = it["id"]
+        handle = it.get("contact_username") or str(it.get("telegram_user_id") or "lead")
+        eta = format_eta(int(it.get("eta_seconds", 0) or 0))
+        pin_mark = " 📌" if it.get("should_pin") else ""
+        preview = esc(it.get("message_text", ""), 50)
+        lines.append(f"<b>#{idx}</b> · <b>@{esc(handle)}</b>{pin_mark} — <i>خلال {eta}</i>\n  ↳ {preview}")
+        rows.append([
+            {"text": f"⚡ إرسال الآن #{qid}", "callback_data": f"sc:q:now:{qid}"},
+            {"text": f"❌ إلغاء #{qid}", "callback_data": f"sc:q:cancel:{qid}"},
+        ])
+
+    rows.append([{"text": "🧹 إلغاء كل الطابور", "callback_data": "sc:q:clear"}])
+    rows.append([{"text": "🔄 تحديث", "callback_data": "sc:nav:queue"}, {"text": "🔙 الرئيسية", "callback_data": "sc:nav:home"}])
+    return "\n".join(lines), {"inline_keyboard": rows}
 
 
 def render_inbox_screen(pending_cards: List[Dict[str, Any]]) -> tuple:
@@ -241,6 +300,7 @@ def render_inbox_screen(pending_cards: List[Dict[str, Any]]) -> tuple:
         lines.append(f"• <b>@{esc(handle)}</b> ({stg})\n  <i>{preview}</i>")
         rows.append([{"text": f"📂 فتح @{handle[:18]} (#{fid})", "callback_data": f"sc:open:{fid}"}])
 
+    rows.append([{"text": "⏭️ فتح العميل التالي", "callback_data": "sc:inbox:next"}])
     rows.append([{"text": "🔄 تحديث", "callback_data": "sc:nav:inbox"}, {"text": "🔙 الرئيسية", "callback_data": "sc:nav:home"}])
     return "\n".join(lines), {"inline_keyboard": rows}
 
@@ -433,6 +493,9 @@ def render_settings_screen(
     playbook_version: str,
     owner_ids: List[int],
     kill_switch: bool,
+    grace_sec: int = 60,
+    send_gap_min_sec: int = 60,
+    send_gap_max_sec: int = 180,
 ) -> tuple:
     owners_txt = "\n".join(f"  • <code>{uid}</code>" for uid in owner_ids) or "  • (غير محدد)"
     en_btn = {"text": "⚪ إيقاف المساعد" if enabled else "🟢 تشغيل المساعد", "callback_data": "sc:set:toggle_en"}
@@ -441,11 +504,18 @@ def render_settings_screen(
         if dry_run
         else {"text": "🟡 العودة للوضع التجريبي (DRY_RUN)", "callback_data": "sc:set:dry_on"}
     )
+    grace_mins = max(1, int(grace_sec) // 60)
+    grace_row = [
+        {"text": f"{'✅ ' if grace_sec == s else '⏱️ '}{s // 60} د", "callback_data": f"sc:set:grace:{s}"}
+        for s in (60, 120, 180, 300)
+    ]
     text = (
         "<b>⚙️ إعدادات المساعد والأمان</b>\n"
         "━━━━━━━━━━━━━━━━━━\n"
         f"• التشغيل: <b>{'🟢 مفعّل' if enabled else '⚪ متوقف'}</b>\n"
-        f"• وضع الإرسال: <b>{'🟡 تجريبي آمن (DRY_RUN)' if dry_run else '🟢 إرسال فعلي (LIVE)'}</b>\n"
+        f"• وضع الإرسال: <b>{'🟡 تجريبي آمن (DRY_RUN)' if dry_run else '🟢 إرسال فعلي مجدول (LIVE)'}</b>\n"
+        f"• فترة انتظارك قبل تدخّل AI: <b>{grace_mins} دقيقة</b>\n"
+        f"• فاصل الطابور المجدول: <b>{send_gap_min_sec // 60}–{send_gap_max_sec // 60} دقائق بين كل عميل</b>\n"
         f"• إيقاف الطوارئ (Kill Switch): <b>{'🔴 نشط' if kill_switch else '🟢 سليم'}</b>\n"
         f"• الموديل: <code>{esc(model)}</code>\n"
         f"• نسخة القوالب: <code>{esc(playbook_version)}</code>\n\n"
@@ -455,6 +525,7 @@ def render_settings_screen(
     kb = {"inline_keyboard": [
         [en_btn],
         [mode_btn],
+        grace_row,
         [{"text": "🔄 تحديث القوالب", "callback_data": "sc:learn:reload"}, {"text": "🔙 الرئيسية", "callback_data": "sc:nav:home"}],
     ]}
     return text, kb
