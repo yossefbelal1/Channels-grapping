@@ -39,16 +39,17 @@ OPTION_TITLES = (
 
 # Persistent Bottom App Bar labels -> internal action keys
 MENU_BUTTON_MAP: Dict[str, str] = {
+    "📬 غير المقروءة": "unread",
     "📥 الوارد المعلّق": "inbox",
     "🗓️ الطابور المجدول": "queue",
     "💬 المحادثات": "chats",
     "🎓 مركز التعلّم": "learn",
-    "🧪 اختبار الذكاء": "test",
     "⚙️ الإعدادات": "settings",
 }
 
 BOT_COMMANDS: List[Dict[str, str]] = [
     {"command": "start", "description": "الصفحة الرئيسية للنظام"},
+    {"command": "unread", "description": "فحص ومراجعة رسائل العملاء غير المقروءة بالـ AI"},
     {"command": "inbox", "description": "البطاقات والردود المعلّقة"},
     {"command": "queue", "description": "الطابور المجدول للإرسال الآمن"},
     {"command": "chats", "description": "إدارة المحادثات النشطة"},
@@ -79,8 +80,8 @@ def progress_bar(pct: float, width: int = 10) -> str:
 def build_main_reply_keyboard() -> Dict[str, Any]:
     return {
         "keyboard": [
-            [{"text": "📥 الوارد المعلّق"}, {"text": "🗓️ الطابور المجدول"}, {"text": "💬 المحادثات"}],
-            [{"text": "🎓 مركز التعلّم"}, {"text": "🧪 اختبار الذكاء"}, {"text": "⚙️ الإعدادات"}],
+            [{"text": "📬 غير المقروءة"}, {"text": "📥 الوارد المعلّق"}, {"text": "🗓️ الطابور المجدول"}],
+            [{"text": "💬 المحادثات"}, {"text": "🎓 مركز التعلّم"}, {"text": "⚙️ الإعدادات"}],
         ],
         "resize_keyboard": True,
         "is_persistent": True,
@@ -91,19 +92,20 @@ def build_home_keyboard() -> Dict[str, Any]:
     return {
         "inline_keyboard": [
             [
+                {"text": "📬 غير المقروءة (AI)", "callback_data": "sc:nav:unread"},
                 {"text": "📥 الوارد المعلّق", "callback_data": "sc:nav:inbox"},
+            ],
+            [
                 {"text": "🗓️ الطابور المجدول", "callback_data": "sc:nav:queue"},
-            ],
-            [
                 {"text": "💬 المحادثات", "callback_data": "sc:nav:chats"},
+            ],
+            [
                 {"text": "🎓 مركز التعلّم", "callback_data": "sc:nav:learn"},
-            ],
-            [
                 {"text": "🧪 اختبار الذكاء", "callback_data": "sc:nav:test"},
-                {"text": "📊 الإحصائيات", "callback_data": "sc:nav:stats"},
             ],
             [
-                {"text": "⚙️ الإعدادات والأمان", "callback_data": "sc:nav:settings"},
+                {"text": "📊 الإحصائيات", "callback_data": "sc:nav:stats"},
+                {"text": "⚙️ الإعدادات", "callback_data": "sc:nav:settings"},
             ],
         ]
     }
@@ -170,18 +172,30 @@ def render_suggestion_card(
     channel_username: Optional[str] = None,
     dry_run: bool = True,
     message_type: str = "text",
+    ai_understanding: Optional[str] = None,
+    progress_label: Optional[str] = None,
+    history_preview: Optional[List[Dict[str, Any]]] = None,
 ) -> str:
     mode_badge = "⚡ 0 توكنز" if route_mode == "zero_token" else "🧠 Gemini"
     dry_tag = " · 🟡 تجريبي" if dry_run else " · 🟢 LIVE"
+    prog_part = f" [{esc(progress_label)}]" if progress_label else ""
     ch_part = f" (<code>@{esc(channel_username.lstrip('@'))}</code>)" if channel_username else ""
-    msg_icon = "🎙️ رسالة صوتية مفرّغة" if message_type == "voice" else ("📷 صورة/إيصال" if message_type == "photo" else "📩 رسالة العميل")
+    msg_icon = "🎙️ رسالة صوتية مفرّغة" if message_type == "voice" else ("📷 صورة/إيصال" if message_type == "photo" else "📩 آخر رسالة من العميل")
 
     lines = [
-        f"<b>🎯 {esc(lead_label)}</b>{ch_part}",
+        f"<b>🎯 {esc(lead_label)}{prog_part}</b>{ch_part}",
         f"{stage_label(stage)}  |  {mode_badge}{dry_tag}",
         "━━━━━━━━━━━━━━━━━━",
-        f"<b>{msg_icon}:</b>\n<blockquote>{esc(incoming_text, 450)}</blockquote>",
     ]
+    if ai_understanding:
+        lines.append(f"🧠 <b>فهم الـ AI للمحادثة:</b> <i>{esc(ai_understanding, 240)}</i>")
+    if history_preview:
+        lines.append("<b>📜 سياق آخر 5 رسائل:</b>")
+        for m in history_preview[-5:]:
+            r = "👤" if m.get("sender_role") == "lead" else "🧑‍💼"
+            lines.append(f"  {r} {esc(m.get('content_text', ''), 95)}")
+        lines.append("")
+    lines.append(f"<b>{msg_icon}:</b>\n<blockquote>{esc(incoming_text, 400)}</blockquote>")
     if pinned_text:
         lines.append(f"📌 <b>المثبّت:</b> <i>{esc(pinned_text, 140)}</i>")
     if guardrail_warning:
@@ -214,6 +228,7 @@ def build_suggestion_keyboard(
     stage: str,
     pin_override: bool = False,
     dry_run: bool = False,
+    unread_next_idx: Optional[int] = None,
 ) -> Dict[str, Any]:
     pin_label = "📌 تثبيت: ✅" if pin_override else "📌 تثبيت: ❌"
     lbl = "🧪 تجريب" if dry_run else "🗓️ جدولة"
@@ -238,7 +253,46 @@ def build_suggestion_keyboard(
             {"text": "💰 تأكيد استلام الدفع", "callback_data": f"sc:payok:{feedback_id}"},
             {"text": "🏁 إغلاق كعميل حالي", "callback_data": f"sc:closewon:{feedback_id}"},
         ])
+    if unread_next_idx is not None:
+        rows.append([
+            {"text": "⏭️ تخطي للعميل التالي", "callback_data": f"sc:unread:skip:{unread_next_idx - 1}"},
+        ])
     return {"inline_keyboard": rows}
+
+
+def render_unread_overview_screen(items: List[Dict[str, Any]]) -> tuple:
+    if not items:
+        return (
+            "<b>📬 رسائل العملاء غير المقروءة / بدون رد</b>\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            "✅ مفيش أي عملاء مؤهّلين منتظرين رد حالياً!\n"
+            "<i>(الشاتات الشخصية مستبعدة 100% — الفحص يتم بـ 0 توكنز)</i>",
+            {"inline_keyboard": [
+                [{"text": "🔄 إعادة فحص الآن", "callback_data": "sc:unread:rescan"}],
+                [{"text": "🔙 الرئيسية", "callback_data": "sc:nav:home"}],
+            ]},
+        )
+
+    lines = [
+        f"<b>📬 عملاء منتظرين رد ({len(items)})</b>",
+        "<i>اضغط «ابدأ المراجعة واحد واحد» — هيحلل شات واحد فقط بالـ AI في المرة بأقل توكنز ممكنة</i>",
+        "━━━━━━━━━━━━━━━━━━",
+    ]
+    rows = [
+        [{"text": f"▶️ ابدأ المراجعة واحد واحد (1/{len(items)})", "callback_data": "sc:unread:open:0"}],
+    ]
+    for idx, it in enumerate(items[:8]):
+        uname = it.get("username") or it.get("display_name") or str(it.get("telegram_user_id"))
+        badge = f"({it['unread_count']} جديد)" if int(it.get("unread_count") or 0) > 0 else "(ينتظر ردك)"
+        prev = esc(it.get("last_msg_preview", ""), 42)
+        lines.append(f"<b>{idx + 1}.</b> @{esc(uname)} <i>{badge}</i>\n   ↳ {prev}")
+        rows.append([{"text": f"🧠 مراجعة {idx + 1}: @{str(uname)[:18]}", "callback_data": f"sc:unread:open:{idx}"}])
+
+    rows.append([
+        {"text": "🔄 إعادة فحص", "callback_data": "sc:unread:rescan"},
+        {"text": "🔙 الرئيسية", "callback_data": "sc:nav:home"},
+    ])
+    return "\n".join(lines), {"inline_keyboard": rows}
 
 
 def render_queue_screen(items: List[Dict[str, Any]], dry_run: bool = True) -> tuple:

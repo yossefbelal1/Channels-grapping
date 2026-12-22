@@ -378,8 +378,8 @@ class TestCopilotE2EWorkflow(unittest.IsolatedAsyncioTestCase):
 
     async def test_exact_screenshot_flow_simulate_teach_resimulate(self):
         bot = self.engine.control_bot
-        # 1. Start simulator via bottom keyboard
-        await bot.handle_update({"message": {"from": {"id": 378431580}, "chat": {"id": 378431580}, "text": "🧪 اختبار الذكاء"}})
+        # 1. Start simulator via /test command (also available from Home inline menu)
+        await bot.handle_update({"message": {"from": {"id": 378431580}, "chat": {"id": 378431580}, "text": "/test"}})
         self.assertEqual(bot.get_chat_state(378431580)["mode"], "simulate")
 
         # 2. Simulate "لا شكرا مش مهتم"
@@ -404,7 +404,7 @@ class TestCopilotE2EWorkflow(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.conn.feedback), 1)
 
         # 5. Re-simulate same message -> Option 1 MUST promote Tamer's taught reply!
-        await bot.handle_update({"message": {"from": {"id": 378431580}, "chat": {"id": 378431580}, "text": "🧪 اختبار الذكاء"}})
+        await bot.handle_update({"message": {"from": {"id": 378431580}, "chat": {"id": 378431580}, "text": "/test"}})
         await bot.handle_update({"message": {"from": {"id": 378431580}, "chat": {"id": 378431580}, "text": "لا شكرا مش مهتم"}})
         res_txt = self.sent_msgs[-1]["text"]
         self.assertIn("متعلّم منك", res_txt)
@@ -516,6 +516,67 @@ class TestCopilotE2EWorkflow(unittest.IsolatedAsyncioTestCase):
         src = inspect.getsource(SalesCopilotEngine.lookup_or_create_conversation)
         self.assertIn("INTERVAL '30 seconds'", src)
         self.assertIn("autoreply_in_flight:", src)
+
+    async def test_gemini_force_ai_and_automatic_failover(self):
+        brain = self.engine.brain
+        decision = brain.router.route("تمام")  # Normally zero_token!
+        self.assertEqual(decision.route_mode, "zero_token")
+
+        calls = []
+
+        async def _fake_call(api_key, system_instruction, user_prompt, thinking_level, model_name=None):
+            calls.append(model_name)
+            if model_name == brain.model:
+                raise RuntimeError("503 UNAVAILABLE")
+            return (
+                {
+                    "detected_intent": "TRIAL_ASK",
+                    "suggested_stage": "TRIAL_SETUP",
+                    "updated_summary": "العميل موافق ومستني نبدأ.",
+                    "coach_tip": "اطلب رابط القناة فوراً",
+                    "option_1": {"text": "ابعت رابط قناتك 🤝", "action_tag": "NONE", "should_pin": False},
+                    "option_2": {"text": "مصلحتنا مشتركة يغالي", "action_tag": "NONE", "should_pin": False},
+                    "option_3": {"text": "نبدأ أسبوع مجاني؟", "action_tag": "NONE", "should_pin": False},
+                },
+                120,
+                0,
+                80,
+            )
+
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "AQ.fake"}), patch.object(
+            brain, "_call_gemini", side_effect=_fake_call
+        ):
+            out = await brain.generate(
+                decision=decision,
+                current_stage="INQUIRY",
+                latest_lead_message="تمام",
+                recent_messages=[{"sender_role": "lead", "content_text": "تمام"}],
+                force_ai=True,
+            )
+        self.assertEqual(calls, ["gemini-helium", "gemini-3.5-flash-lite"])
+        self.assertEqual(out.model_used, "gemini-3.5-flash-lite")
+        self.assertEqual(out.route_mode, "llm_ai")
+        self.assertEqual(out.updated_summary, "العميل موافق ومستني نبدأ.")
+
+    async def test_unread_scanner_scope_isolation_and_one_by_one_review(self):
+        from app.sales_copilot.unread_scanner import UnreadLeadScanner
+
+        scanner = UnreadLeadScanner()
+        scanner.load_eligible_leads_map = MagicMock(
+            return_value=(
+                {101: {"lead_id": "u1", "campaign_log_id": "c1", "contact_username": "lead_one", "channel_username": "ch1"}},
+                {"lead_two": {"lead_id": "u2", "campaign_log_id": "c2", "contact_username": "lead_two", "channel_username": "ch2"}},
+                set(),
+            )
+        )
+        fake_dialogs = [
+            SimpleNamespace(is_user=True, unread_count=5, entity=SimpleNamespace(id=999, username="my_friend", bot=False, first_name="Friend"), message=SimpleNamespace(out=False, message="إزيك", voice=None, photo=None, date=None)),
+            SimpleNamespace(is_user=True, unread_count=2, entity=SimpleNamespace(id=101, username="lead_one", bot=False, first_name="One"), message=SimpleNamespace(out=False, message="بكام الخارجي؟", voice=None, photo=None, date=None)),
+            SimpleNamespace(is_user=True, unread_count=0, entity=SimpleNamespace(id=202, username="lead_two", bot=False, first_name="Two"), message=SimpleNamespace(out=False, message="مهتم بالتجربة", voice=None, photo=None, date=None)),
+        ]
+        self.engine.user_client.get_dialogs = AsyncMock(return_value=fake_dialogs)
+        found = await scanner.scan_unread_leads(self.engine.user_client, self.conn)
+        self.assertEqual([f["username"] for f in found], ["lead_one", "lead_two"])
 
 
 if __name__ == "__main__":

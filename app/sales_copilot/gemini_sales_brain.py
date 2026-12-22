@@ -177,6 +177,7 @@ class GeminiSalesBrain:
         self.router = router or IntentRouter(config_store=config_store)
         self.scrubber = PIIScrubber()
         self.model = os.getenv("COPILOT_MODEL", "gemini-helium").strip() or "gemini-helium"
+        self.fallback_model = os.getenv("COPILOT_FALLBACK_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
         self.max_output_tokens = int(os.getenv("COPILOT_MAX_OUTPUT_TOKENS", "650"))
 
     def build_prompt(
@@ -263,7 +264,8 @@ class GeminiSalesBrain:
             "Last 5 Messages:\n" + ("\n".join(history_lines) if history_lines else "(none)") + "\n"
             f"Latest Lead Message:\n{scrubbed_latest}\n\n"
             "Return JSON ONLY with keys: "
-            '{"detected_intent": str, "suggested_stage": str, "updated_summary": str (1-2 short lines), '
+            '{"detected_intent": str, "suggested_stage": str, '
+            '"updated_summary": str (1-2 short Arabic lines explaining what the lead actually wants/means), '
             '"coach_tip": str (1 short Arabic line), '
             '"option_1": {"text": str, "action_tag": str, "should_pin": bool}, '
             '"option_2": {"text": str, "action_tag": str, "should_pin": bool}, '
@@ -283,9 +285,10 @@ class GeminiSalesBrain:
         summary_notes: Optional[str] = None,
         recent_corrections: Optional[List[Dict[str, Any]]] = None,
         lead_meta: Optional[Dict[str, Any]] = None,
+        force_ai: bool = False,
     ) -> BrainOutput:
-        # Zero-Token Layer 0 short-circuit (promotes matching Tamer taught/edited replies to Option 1!)
-        if decision.route_mode == "zero_token":
+        # Zero-Token Layer 0 short-circuit (bypassed when force_ai=True for Unread Chat Review)
+        if decision.route_mode == "zero_token" and not force_ai:
             raw = self.router.build_zero_token_output(decision)
             learned_reply = self._pick_matching_learned_reply(
                 intent=decision.intent,
@@ -322,11 +325,11 @@ class GeminiSalesBrain:
         )
 
         try:
-            parsed, in_tok, cached_tok, out_tok = await self._call_gemini(
+            parsed, in_tok, cached_tok, out_tok, used_model = await self._call_gemini_with_failover(
                 api_key=api_key,
                 system_instruction=sys_inst,
                 user_prompt=user_prompt,
-                thinking_level=decision.thinking_level or "low",
+                thinking_level=decision.thinking_level if decision.thinking_level != "none" else "low",
             )
             options = []
             for key in ("option_1", "option_2", "option_3"):
@@ -344,13 +347,13 @@ class GeminiSalesBrain:
                 updated_summary=self.scrubber.rehydrate(str(parsed.get("updated_summary", "")).strip(), scrub_map)[:300],
                 coach_tip=str(parsed.get("coach_tip", "")).strip()[:240],
                 options=options,
-                route_mode=decision.route_mode,
-                model_used=self.model,
-                thinking_level=decision.thinking_level,
+                route_mode="llm_ai" if force_ai else decision.route_mode,
+                model_used=used_model,
+                thinking_level=decision.thinking_level if decision.thinking_level != "none" else "low",
                 input_tokens=in_tok,
                 cached_tokens=cached_tok,
                 output_tokens=out_tok,
-                estimated_cost_usd=estimate_cost(self.model, in_tok, cached_tok, out_tok),
+                estimated_cost_usd=estimate_cost(used_model, in_tok, cached_tok, out_tok),
             )
         except Exception as exc:
             logger.warning(f"GeminiSalesBrain failed ({exc}); falling back to zero-token templates.")
@@ -359,16 +362,50 @@ class GeminiSalesBrain:
             )
             return self._dict_to_output(raw, current_stage)
 
+    async def _call_gemini_with_failover(
+        self,
+        api_key: str,
+        system_instruction: str,
+        user_prompt: str,
+        thinking_level: str,
+    ) -> Tuple[Dict[str, Any], int, int, int, str]:
+        """Try primary model first; auto-failover once to fallback_model (gemini-3.5-flash-lite)."""
+        candidates = [self.model]
+        if self.fallback_model and self.fallback_model != self.model:
+            candidates.append(self.fallback_model)
+
+        last_exc: Optional[Exception] = None
+        for idx, model_name in enumerate(candidates):
+            try:
+                parsed, in_t, c_t, out_t = await self._call_gemini(
+                    api_key=api_key,
+                    system_instruction=system_instruction,
+                    user_prompt=user_prompt,
+                    thinking_level=thinking_level,
+                    model_name=model_name,
+                )
+                return parsed, in_t, c_t, out_t, model_name
+            except Exception as exc:
+                last_exc = exc
+                if idx + 1 < len(candidates):
+                    logger.warning(
+                        f"GeminiSalesBrain: {model_name} failed ({type(exc).__name__}); "
+                        f"failing over to {candidates[idx + 1]}..."
+                    )
+        raise last_exc or RuntimeError("All Gemini models failed")
+
     async def _call_gemini(
         self,
         api_key: str,
         system_instruction: str,
         user_prompt: str,
         thinking_level: str,
+        model_name: Optional[str] = None,
     ) -> Tuple[Dict[str, Any], int, int, int]:
         from google import genai
         from google.genai import types
 
+        target_model = model_name or self.model
         client = genai.Client(api_key=api_key)
         cfg_kwargs: Dict[str, Any] = {
             "system_instruction": system_instruction,
@@ -383,12 +420,13 @@ class GeminiSalesBrain:
 
         resp = await asyncio.to_thread(
             client.models.generate_content,
-            model=self.model,
+            model=target_model,
             contents=user_prompt,
             config=types.GenerateContentConfig(**cfg_kwargs),
         )
         raw_text = (getattr(resp, "text", "") or "").strip()
-        # Strip accidental markdown fences
+        if not raw_text:
+            raise ValueError(f"Empty response from {target_model}")
         if raw_text.startswith("```"):
             raw_text = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text, flags=re.IGNORECASE).strip()
         parsed = json.loads(raw_text)

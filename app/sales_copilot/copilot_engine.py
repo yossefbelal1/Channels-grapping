@@ -9,6 +9,7 @@ and Global Single-Lane AccountDispatchQueue.
 
 import asyncio
 import io
+import json
 import logging
 import os
 import random
@@ -35,6 +36,7 @@ from app.sales_copilot.bot_ui import (
     render_stats_screen,
     render_suggestion_card,
     render_templates_screen,
+    render_unread_overview_screen,
 )
 from app.sales_copilot.config_store import CopilotConfigStore
 from app.sales_copilot.control_bot import CopilotControlBot
@@ -52,6 +54,7 @@ from app.sales_copilot.scheduled_outbox import (
     get_grace_window_sec,
     get_send_gap_range_sec,
 )
+from app.sales_copilot.unread_scanner import UnreadLeadScanner
 from app.sales_copilot.voice_transcriber import VoiceTranscriber
 
 logger = logging.getLogger(__name__)
@@ -59,6 +62,7 @@ logger = logging.getLogger(__name__)
 MAX_AI_TURNS_PER_CHAT = int(os.getenv("COPILOT_MAX_AI_TURNS", "20"))
 TERMINAL_STAGES = {"CLOSED_WON", "DECLINED"}
 CARD_MSGS_PREFIX = "copilot:card_msgs:"
+UNREAD_QUEUE_KEY = "copilot:unread_queue"
 
 
 class SalesCopilotEngine:
@@ -84,6 +88,7 @@ class SalesCopilotEngine:
         self.brain = GeminiSalesBrain(config_store=self.config_store, router=self.router)
         self.learner = FeedbackLearner(db_helper=db_helper, db_conn=db_conn)
         self.outbox = ScheduledOutboxManager(db_helper=db_helper, db_conn=db_conn, redis_conn=redis_conn)
+        self.unread_scanner = UnreadLeadScanner()
         self.transcriber = VoiceTranscriber()
         self.dispatch_queue = dispatch_queue or AccountDispatchQueue(redis_conn=redis_conn)
         self.debouncer = MessageDebouncer(
@@ -102,6 +107,8 @@ class SalesCopilotEngine:
         self._outbox_task: Optional[asyncio.Task] = None
         self._card_msgs_mem: Dict[int, Dict[int, int]] = {}
         self._last_sim_prompt: Dict[int, Dict[str, str]] = {}
+        self._unread_queue_mem: List[Dict[str, Any]] = []
+        self._unread_fb_idx: Dict[int, int] = {}
 
     def _conn(self):
         if self.db_helper is not None:
@@ -692,9 +699,182 @@ class SalesCopilotEngine:
         )
         return text, build_home_keyboard()
 
+    def _save_unread_queue(self, items: List[Dict[str, Any]]) -> None:
+        self._unread_queue_mem = list(items)
+        if self.redis_conn is not None:
+            try:
+                self.redis_conn.set(UNREAD_QUEUE_KEY, json.dumps(items, ensure_ascii=False), ex=7200)
+            except Exception:
+                pass
+
+    def _load_unread_queue(self) -> List[Dict[str, Any]]:
+        if self._unread_queue_mem:
+            return list(self._unread_queue_mem)
+        if self.redis_conn is not None:
+            try:
+                raw = self.redis_conn.get(UNREAD_QUEUE_KEY)
+                if raw:
+                    s = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
+                    data = json.loads(s)
+                    if isinstance(data, list):
+                        self._unread_queue_mem = data
+                        return data
+            except Exception:
+                pass
+        return []
+
+    def _unread_next_button(self, feedback_id: int) -> Optional[Dict[str, str]]:
+        idx = self._unread_fb_idx.get(int(feedback_id))
+        if idx is None:
+            return None
+        q = self._load_unread_queue()
+        nxt = idx + 1
+        if nxt < len(q):
+            return {"text": f"⏭️ التالي في غير المقروءة ({nxt + 1}/{len(q)})", "callback_data": f"sc:unread:open:{nxt}"}
+        return {"text": "✅ انتهت القائمة — إعادة فحص", "callback_data": "sc:unread:rescan"}
+
+    async def _open_unread_item(self, chat_id: int, idx: int, edit_msg_id: Optional[int] = None) -> None:
+        queue = self._load_unread_queue()
+        if idx < 0 or idx >= len(queue):
+            await self.control_bot.send_message(
+                "✅ <b>خلصت مراجعة كل الرسائل غير المقروءة!</b>",
+                reply_markup={"inline_keyboard": [
+                    [{"text": "🔄 إعادة فحص", "callback_data": "sc:unread:rescan"}, {"text": "🗓️ الطابور المجدول", "callback_data": "sc:nav:queue"}],
+                ]},
+                chat_id=chat_id,
+            )
+            return
+
+        item = queue[idx]
+        tg_id = int(item.get("telegram_user_id") or 0)
+        uname = str(item.get("username") or "").strip().lstrip("@")
+        lead_label = f"@{uname}" if uname else str(tg_id)
+        if edit_msg_id:
+            await self.control_bot.edit_message_text(
+                edit_msg_id,
+                f"🧠 جارٍ تحليل محادثة <b>{esc(lead_label)}</b> ({idx + 1}/{len(queue)}) بـ AI (آخر 5 رسائل فقط)...",
+                chat_id=chat_id,
+            )
+
+        try:
+            ctx = await self.unread_scanner.fetch_single_lead_context(
+                self.user_client, telegram_user_id=tg_id, username=uname, transcriber=self.transcriber
+            )
+        except Exception as exc:
+            await self.control_bot.send_message(
+                f"⚠️ تعذر قراءة محادثة <b>{esc(lead_label)}</b>: <code>{esc(exc)}</code>",
+                reply_markup={"inline_keyboard": [
+                    [{"text": "⏭️ تخطي للعميل التالي", "callback_data": f"sc:unread:skip:{idx}"}],
+                ]},
+                chat_id=chat_id,
+            )
+            return
+
+        conv = self.lookup_or_create_conversation(tg_id, uname)
+        if conv is None:
+            # Ensure manually matched/active lead exists cleanly
+            conn = self._conn()
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute(
+                    """
+                    INSERT INTO lead_conversations (telegram_user_id, contact_username, stage, mode, history_bootstrapped, pinned_message_text)
+                    VALUES (%s, %s, 'INQUIRY', 'copilot', TRUE, %s)
+                    ON CONFLICT DO NOTHING
+                    RETURNING *;
+                    """,
+                    (tg_id, uname, ctx.get("pinned_text")),
+                )
+                row = cur.fetchone()
+                conn.commit()
+            conv = dict(row) if row else self.lookup_or_create_conversation(tg_id, uname)
+        if conv is None:
+            await self.control_bot.send_message(f"⚠️ تعذر فتح سجل المحادثة لـ {esc(lead_label)}", chat_id=chat_id)
+            return
+
+        conv_id = conv["id"]
+        msgs = ctx.get("messages") or []
+        latest_text = ctx.get("latest_lead_text") or item.get("last_msg_preview") or ""
+        msg_type = ctx.get("latest_msg_type") or "text"
+
+        if ctx.get("pinned_text"):
+            self.update_conversation(conv_id, pinned_message_text=ctx["pinned_text"], pinned_message_id=ctx.get("pinned_id"))
+
+        # Real AI analysis (force_ai=True bypasses 0-token script shortcuts!)
+        decision = self.router.route(latest_text)
+        recent_corrections = self.learner.get_recent_corrections(decision.intent, limit=3)
+        brain_out = await self.brain.generate(
+            decision=decision,
+            current_stage=conv.get("stage", "INQUIRY"),
+            latest_lead_message=latest_text,
+            recent_messages=msgs,
+            pinned_message_text=ctx.get("pinned_text") or conv.get("pinned_message_text"),
+            summary_notes=conv.get("summary_notes"),
+            recent_corrections=recent_corrections,
+            lead_meta={"contact_username": uname, "channel_username": item.get("channel_username")},
+            force_ai=True,
+        )
+        opt_dicts = brain_out.to_option_dicts()
+        validation = self.hydrator.validate_options(opt_dicts)
+
+        if brain_out.updated_summary:
+            self.update_conversation(conv_id, summary_notes=brain_out.updated_summary, language=decision.language)
+
+        feedback_id = self.learner.create_pending_card(
+            conversation_id=conv_id,
+            trigger_message_text=latest_text,
+            detected_intent=brain_out.detected_intent,
+            stage=brain_out.suggested_stage,
+            route_mode=brain_out.route_mode,
+            coach_tip=brain_out.coach_tip,
+            options=opt_dicts,
+            guardrail_warning=validation.warning_badge,
+            model_used=brain_out.model_used,
+            thinking_level=brain_out.thinking_level,
+            input_tokens=brain_out.input_tokens,
+            cached_tokens=brain_out.cached_tokens,
+            output_tokens=brain_out.output_tokens,
+            estimated_cost_usd=brain_out.estimated_cost_usd,
+        )
+        self._unread_fb_idx[feedback_id] = idx
+
+        dry_run = is_copilot_dry_run(self.redis_conn)
+        card_text = render_suggestion_card(
+            lead_label=lead_label,
+            stage=brain_out.suggested_stage,
+            route_mode=brain_out.route_mode,
+            incoming_text=latest_text,
+            coach_tip=brain_out.coach_tip,
+            options=opt_dicts,
+            guardrail_warning=validation.warning_badge,
+            pinned_text=ctx.get("pinned_text") or conv.get("pinned_message_text"),
+            channel_username=item.get("channel_username") or conv.get("channel_username"),
+            dry_run=dry_run,
+            message_type=msg_type,
+            ai_understanding=brain_out.updated_summary or None,
+            progress_label=f"{idx + 1}/{len(queue)}",
+            history_preview=msgs,
+        )
+        default_pin = any(o.get("should_pin") for o in opt_dicts)
+        next_idx = idx + 1 if idx + 1 < len(queue) else None
+        kb = build_suggestion_keyboard(
+            feedback_id, brain_out.suggested_stage, pin_override=default_pin, dry_run=dry_run, unread_next_idx=next_idx
+        )
+        sent_map = await self.control_bot.broadcast_message(card_text, reply_markup=kb)
+        if sent_map:
+            self._save_card_msgs(feedback_id, sent_map)
+            first_msg_id = next(iter(sent_map.values()))
+            self.learner.set_control_bot_msg_id(feedback_id, first_msg_id)
+
     async def _show_section(self, chat_id: int, section: str, edit_msg_id: Optional[int] = None) -> None:
         if section == "home":
             text, kb = self._build_home_payload()
+        elif section == "unread":
+            q = self._load_unread_queue()
+            if not q:
+                items = await self.unread_scanner.scan_unread_leads(self.user_client, self._conn())
+                self._save_unread_queue(items)
+                q = items
+            text, kb = render_unread_overview_screen(q)
         elif section == "inbox":
             text, kb = render_inbox_screen(self.learner.get_pending_cards(limit=8))
         elif section == "queue":
@@ -839,6 +1019,24 @@ class SalesCopilotEngine:
 
         if action == "nav" and len(parts) >= 3:
             await self._show_section(chat_id, parts[2], edit_msg_id=bot_msg_id)
+            return
+
+        if action == "unread" and len(parts) >= 3:
+            sub = parts[2]
+            if sub == "rescan":
+                if bot_msg_id:
+                    await self.control_bot.edit_message_text(bot_msg_id, "🔍 جارٍ فحص رسائل العملاء غير المقروءة (0 توكنز)...", chat_id=chat_id)
+                items = await self.unread_scanner.scan_unread_leads(self.user_client, self._conn())
+                self._save_unread_queue(items)
+                t, kb = render_unread_overview_screen(items)
+                if bot_msg_id:
+                    await self.control_bot.edit_message_text(bot_msg_id, t, reply_markup=kb, chat_id=chat_id)
+                else:
+                    await self.control_bot.send_message(t, reply_markup=kb, chat_id=chat_id)
+            elif sub == "open" and len(parts) >= 4:
+                await self._open_unread_item(chat_id, int(parts[3]), edit_msg_id=bot_msg_id)
+            elif sub == "skip" and len(parts) >= 4:
+                await self._open_unread_item(chat_id, int(parts[3]) + 1, edit_msg_id=bot_msg_id)
             return
 
         if action == "inbox" and len(parts) >= 3 and parts[2] == "next":
@@ -1098,12 +1296,13 @@ class SalesCopilotEngine:
             suffix = " · 🟡 DRY_RUN (تجريبي)" if dry_run else " · 🟢 LIVE"
             pin_note = " + 📌 تثبيت" if should_pin else ""
             eta_txt = format_eta(q_info["eta_seconds"])
+            next_btn = self._unread_next_button(feedback_id) or {"text": "⏭️ العميل التالي", "callback_data": "sc:inbox:next"}
             await self.control_bot.sync_card_messages(
                 card_msgs,
                 f"🗓️ <b>تمت الجدولة في الطابور (#{q_info['queue_position']} — خلال {eta_txt})</b>{pin_note}{suffix}\n"
                 f"<blockquote>{esc(text, 300)}</blockquote>",
                 reply_markup={"inline_keyboard": [
-                    [{"text": "❌ إلغاء الجدولة", "callback_data": f"sc:q:cancel:{q_info['id']}"}, {"text": "⏭️ العميل التالي", "callback_data": "sc:inbox:next"}],
+                    [{"text": "❌ إلغاء الجدولة", "callback_data": f"sc:q:cancel:{q_info['id']}"}, next_btn],
                     [{"text": "🗓️ فتح الطابور", "callback_data": "sc:nav:queue"}],
                 ]},
             )
@@ -1120,14 +1319,18 @@ class SalesCopilotEngine:
 
         if action == "reject":
             self.learner.resolve_card(feedback_id, decision="rejected")
-            await self.control_bot.sync_card_messages(card_msgs, "❌ <i>تم رفض الاقتراحات.</i>")
+            nb = self._unread_next_button(feedback_id)
+            kb = {"inline_keyboard": [[nb]]} if nb else None
+            await self.control_bot.sync_card_messages(card_msgs, "❌ <i>تم رفض الاقتراحات.</i>", reply_markup=kb)
             return
 
         if action == "takeover":
             self.update_conversation(conv["id"], mode="paused_human")
             self.debouncer.cancel(conv["id"])
             self.learner.resolve_card(feedback_id, decision="takeover")
-            await self.control_bot.sync_card_messages(card_msgs, "✋ <i>تم تحويل المحادثة للاستلام اليدوي.</i>")
+            nb = self._unread_next_button(feedback_id)
+            kb = {"inline_keyboard": [[nb]]} if nb else None
+            await self.control_bot.sync_card_messages(card_msgs, "✋ <i>تم تحويل المحادثة للاستلام اليدوي.</i>", reply_markup=kb)
             return
 
         if action == "payok":
@@ -1171,12 +1374,13 @@ class SalesCopilotEngine:
         dry_run = is_copilot_dry_run(self.redis_conn)
         suffix = " · 🟡 DRY_RUN" if dry_run else " · 🟢 LIVE"
         eta_txt = format_eta(q_info["eta_seconds"])
+        next_btn = self._unread_next_button(feedback_id) or {"text": "⏭️ العميل التالي", "callback_data": "sc:inbox:next"}
         await self.control_bot.sync_card_messages(
             card_msgs,
             f"🎓🗓️ <b>تم حفظ تصحيحك وجدولته (#{q_info['queue_position']} — خلال {eta_txt})</b>{suffix}\n"
             f"<blockquote>{esc(edited_text, 300)}</blockquote>",
             reply_markup={"inline_keyboard": [
-                [{"text": "❌ إلغاء الجدولة", "callback_data": f"sc:q:cancel:{q_info['id']}"}, {"text": "⏭️ العميل التالي", "callback_data": "sc:inbox:next"}],
+                [{"text": "❌ إلغاء الجدولة", "callback_data": f"sc:q:cancel:{q_info['id']}"}, next_btn],
             ]},
         )
 
@@ -1190,6 +1394,9 @@ class SalesCopilotEngine:
                 chat_id=target,
             )
             await self.control_bot.send_message(text, reply_markup=inline_kb, chat_id=target)
+            return None
+        if cmd == "/unread":
+            await self._show_section(target, "unread")
             return None
         if cmd == "/inbox":
             await self._show_section(target, "inbox")

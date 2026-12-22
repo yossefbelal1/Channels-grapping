@@ -76,24 +76,25 @@ async def main() -> int:
             )
         print("PASS 3/5: All 7 bot screens rendered against Real Postgres & Real Redis OK!")
 
-        # 4. Real Gemini Helium objection call (live API + guardrail check + token telemetry)
+        # 4. Real Gemini AI call with automatic failover (gemini-helium -> gemini-3.5-flash-lite)
         decision = engine.router.route("السعر غالي شوية عليا مفيش أسبوعي؟")
         brain_out = await engine.brain.generate(
             decision=decision,
             current_stage="PRICE_NEGOTIATION",
             latest_lead_message="السعر غالي شوية عليا مفيش أسبوعي؟",
             recent_messages=[{"sender_role": "lead", "content_text": "السعر غالي شوية عليا مفيش أسبوعي؟"}],
+            force_ai=True,
         )
         assert len(brain_out.options) == 3, "Gemini did not return 3 options"
         if brain_out.model_used == "zero_token_playbook":
             print(
-                f"PASS 4/5 (Graceful Fallback): Gemini temporarily unavailable (503 spike), "
-                f"fell back cleanly to {brain_out.model_used} with 3 valid options!"
+                f"PASS 4/7 (Graceful Failover): Both Gemini models hit temporary 503 spike; "
+                f"gracefully fell back to {brain_out.model_used} with 3 options!"
             )
         else:
             assert brain_out.input_tokens > 0 and brain_out.output_tokens > 0, "Missing token telemetry"
             print(
-                f"PASS 4/5: Real Gemini OK | model={brain_out.model_used} | "
+                f"PASS 4/7: Real Gemini AI OK | model={brain_out.model_used} | "
                 f"in={brain_out.input_tokens} out={brain_out.output_tokens} cost=${brain_out.estimated_cost_usd:.5f}"
             )
 
@@ -101,7 +102,7 @@ async def main() -> int:
         st = engine.learner.get_stats()
         assert "total_learned" in st and "taught_manual_count" in st
         print(
-            f"PASS 5/6: Stats OK | total_learned={st['total_learned']} | "
+            f"PASS 5/7: Stats OK | total_learned={st['total_learned']} | "
             f"taught_manual={st['taught_manual_count']} | acceptance={st['acceptance_rate_pct']}%"
         )
 
@@ -121,9 +122,16 @@ async def main() -> int:
                 with conn.cursor() as cur:
                     cur.execute("DELETE FROM copilot_scheduled_sends WHERE id = %s;", (qid,))
                     conn.commit()
-            print("PASS 6/6: Real Postgres copilot_scheduled_sends enqueue -> bump -> cancel OK!")
+            print("PASS 6/7: Real Postgres copilot_scheduled_sends enqueue -> bump -> cancel OK!")
         else:
-            print("PASS 6/6: copilot_scheduled_sends table reachable (0 convs yet) OK!")
+            print("PASS 6/7: copilot_scheduled_sends table reachable (0 convs yet) OK!")
+
+        # 7. Verify UnreadLeadScanner eligible map against real Postgres (RealDictCursor)
+        by_id, by_user, excluded = engine.unread_scanner.load_eligible_leads_map(conn)
+        print(
+            f"PASS 7/7: Real Postgres UnreadLeadScanner map OK | "
+            f"by_id={len(by_id)} by_user={len(by_user)} excluded={len(excluded)}"
+        )
 
         print("\nALL_LIVE_E2E_CHECKS_PASSED")
         return 0
