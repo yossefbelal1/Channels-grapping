@@ -71,3 +71,33 @@ Tamer already naturally uses several high-level negotiation instincts (anchoring
 1. **Label the Fear First:** *"واضح إنك اتضريت قبل كده من معلنين بيجيبوا وهمي..."*
 2. **Mutual-Win Reframe:** *"مصلحتي الأولى إنك تكسب وتشوف نتيجة حقيقية عشان نكمل سوا."*
 3. **Calibrated Low-Friction Question (`كيف` / `إيه` — avoid `ليه`):** *"إيه أكتر حاجة تحب تتأكد منها قبل ما نبدأ أسبوع التبادل التجريبي؟"*
+
+---
+
+## 7. Ultra-Short Psychological Persuasion & Quiet Exclusivity
+- Keep live negotiation replies **ultra-short** (1–2 punchy lines whenever possible, 3 max).
+- Project quiet premium exclusivity (*"مافيش مننا اثنين"*) through calm confidence, real tracking links, and anti-bot standards — **never** by bragging or spamming hype emojis.
+
+---
+
+## 8. Strict Confidentiality Rule (`AutoTele`)
+- **NEVER mention `AutoTele` / `أوتوتيلي` by name** and **never reveal internal automation secrets, bots, or scraping architecture**.
+- When referencing capability, say only *"نظامنا الخاص المنظم"* or *"السيستم عندنا بيعمل لينك تتبع وبيمسح الإعلان أوتوماتيك خلال 15 دقيقة"*.
+
+---
+
+## 9. Confirmed Negotiation & Price-Floor Ladder
+1. **Standard USD Offers (Hard Floor: `\$30` Exchange / `\$50` External):**
+   - تبادل: `\$30` (150–200 عضو) | `\$50` (400–500 عضو)
+   - نشر خارجي: `\$50` (150–200 عضو) | `\$90` (400–500 عضو)
+2. **Multi-Step Fallback Ladder (When Lead Resists):**
+   - **Step A:** Anchor quality vs Meta/TikTok/TON ads (`\$100–\$300`).
+   - **Step B:** Volume flex (`250` عضو بسعر `\$30` — لا تكسر أرضية الـ `\$30`).
+   - **Step C:** Payment split (`50%` مقدم + `50%` بعد اكتمال العدد للعملاء الجادين).
+   - **Step D:** Weekly fallback plan (**minimum `520 EGP / week` — `520 جنيه في الأسبوع` كحد أدنى**).
+
+---
+
+## 10. Auto-Pin Memory Policy (Low-Token Context)
+- When a critical deal milestone is sent (rate card, trial terms, agreed package/price, or admin permission rules), **silently pin it (`notify=False`)** in the Telegram chat.
+- Every future Copilot turn reads **only**: `pinned_message_text` + `summary_notes` (1–2 lines) + **last 5 messages**.

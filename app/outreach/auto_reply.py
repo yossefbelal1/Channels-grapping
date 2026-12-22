@@ -27,7 +27,8 @@ class AutoReplyEngine:
         db_helper=None,
         shutdown_event: Optional[asyncio.Event] = None,
         resolve_media_fn: Optional[Callable[[Optional[str]], List[str]]] = None,
-        db_conn=None
+        db_conn=None,
+        dispatch_queue=None
     ):
         self.user_client = user_client
         self.redis_conn = redis_conn
@@ -36,6 +37,7 @@ class AutoReplyEngine:
         self.shutdown_event = shutdown_event or asyncio.Event()
         self._resolve_media = resolve_media_fn or self._default_resolve_media
         self._registered_handler = None
+        self.dispatch_queue = dispatch_queue
 
     @property
     def is_handler_registered(self) -> bool:
@@ -218,15 +220,22 @@ class AutoReplyEngine:
                         self.redis_conn.delete(f"autoreply_in_flight:{log_id}")
                         return
 
-                    # Send second message
+                    # Send second message (serialized through global AccountDispatchQueue when wired)
                     media_files = self._resolve_media(auto_reply_media)
-                    if media_files:
-                        if len(media_files) == 1:
-                            await client.send_message(event.chat_id, auto_reply_text, file=media_files[0])
+                    async def _do_send_rt():
+                        if media_files:
+                            if len(media_files) == 1:
+                                await client.send_message(event.chat_id, auto_reply_text, file=media_files[0])
+                            else:
+                                await client.send_file(event.chat_id, media_files, caption=auto_reply_text)
                         else:
-                            await client.send_file(event.chat_id, media_files, caption=auto_reply_text)
+                            await client.send_message(event.chat_id, auto_reply_text)
+
+                    if self.dispatch_queue is not None:
+                        async with self.dispatch_queue.chat_slot(source="auto_reply", chat_id=event.chat_id):
+                            await _do_send_rt()
                     else:
-                        await client.send_message(event.chat_id, auto_reply_text)
+                        await _do_send_rt()
 
                     with conn.cursor() as upd_cur:
                         upd_cur.execute("""
@@ -385,13 +394,20 @@ class AutoReplyEngine:
 
                             logging.info(f"Auto-Reply Fallback: Sending 2nd message (with media) to @{contact_username} / {telegram_user_id} (log {log_id})...")
                             media_files = self._resolve_media(auto_media)
-                            if media_files:
-                                if len(media_files) == 1:
-                                    await self.user_client.send_message(peer, auto_text, file=media_files[0])
+                            async def _do_send_fb():
+                                if media_files:
+                                    if len(media_files) == 1:
+                                        await self.user_client.send_message(peer, auto_text, file=media_files[0])
+                                    else:
+                                        await self.user_client.send_file(peer, media_files, caption=auto_text)
                                 else:
-                                    await self.user_client.send_file(peer, media_files, caption=auto_text)
+                                    await self.user_client.send_message(peer, auto_text)
+
+                            if self.dispatch_queue is not None:
+                                async with self.dispatch_queue.chat_slot(source="auto_reply_fallback", chat_id=telegram_user_id):
+                                    await _do_send_fb()
                             else:
-                                await self.user_client.send_message(peer, auto_text)
+                                await _do_send_fb()
 
                             cur.execute("""
                                 UPDATE campaign_logs

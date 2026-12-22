@@ -38,6 +38,8 @@ from app.outreach.constants import OutreachPriority, ServiceNeedType
 from app.outreach.commercial_inference import CommercialInferenceEngine
 from app.outreach.priority_engine import OutreachPriorityEngine
 from app.outreach.auto_reply import AutoReplyEngine
+from app.sales_copilot.dispatch_queue import AccountDispatchQueue
+from app.sales_copilot.copilot_engine import SalesCopilotEngine
 
 # Discovery, Graph, Scoring & Scheduling imports (v5)
 from app.scoring.dimensions import ScoringDimensions, calculate_all_dimensions
@@ -4758,19 +4760,27 @@ class LeadValidator:
                             continue
 
                         media_files = self._resolve_media_list(media_path)
-                        if media_files:
-                            try:
-                                if len(media_files) == 1:
-                                    logging.info(f"Campaign Dispatcher: Sending message with single media: {media_files[0]}")
-                                    await user_client.send_message(peer, dispatch_text, file=media_files[0])
-                                else:
-                                    logging.info(f"Campaign Dispatcher: Sending message with album of {len(media_files)} images...")
-                                    await user_client.send_file(peer, media_files, caption=dispatch_text)
-                            except Exception as media_err:
-                                logging.warning(f"Campaign Dispatcher: Media send failed for @{target_username} ({media_err}). Falling back to text-only pitch...")
+                        async def _do_campaign_send():
+                            if media_files:
+                                try:
+                                    if len(media_files) == 1:
+                                        logging.info(f"Campaign Dispatcher: Sending message with single media: {media_files[0]}")
+                                        await user_client.send_message(peer, dispatch_text, file=media_files[0])
+                                    else:
+                                        logging.info(f"Campaign Dispatcher: Sending message with album of {len(media_files)} images...")
+                                        await user_client.send_file(peer, media_files, caption=dispatch_text)
+                                except Exception as media_err:
+                                    logging.warning(f"Campaign Dispatcher: Media send failed for @{target_username} ({media_err}). Falling back to text-only pitch...")
+                                    await user_client.send_message(peer, dispatch_text)
+                            else:
                                 await user_client.send_message(peer, dispatch_text)
+
+                        _dq = getattr(self, 'account_dispatch_queue', None)
+                        if _dq is not None:
+                            async with _dq.chat_slot(source="campaign", chat_id=getattr(peer, 'id', None)):
+                                await _do_campaign_send()
                         else:
-                            await user_client.send_message(peer, dispatch_text)
+                            await _do_campaign_send()
                         success = True
                     except errors.FloodWaitError as flood_err:
                         wait_seconds = flood_err.seconds + 60
@@ -5056,15 +5066,23 @@ class LeadValidator:
 
                     try:
                         media_files = self._resolve_media_list(followup_media)
-                        if media_files:
-                            if len(media_files) == 1:
-                                logging.info(f"Follow-up Dispatcher: Sending with single media: {media_files[0]}")
-                                await user_client.send_message(peer, followup_text, file=media_files[0])
+                        async def _do_followup_send():
+                            if media_files:
+                                if len(media_files) == 1:
+                                    logging.info(f"Follow-up Dispatcher: Sending with single media: {media_files[0]}")
+                                    await user_client.send_message(peer, followup_text, file=media_files[0])
+                                else:
+                                    logging.info(f"Follow-up Dispatcher: Sending with album of {len(media_files)} images...")
+                                    await user_client.send_file(peer, media_files, caption=followup_text)
                             else:
-                                logging.info(f"Follow-up Dispatcher: Sending with album of {len(media_files)} images...")
-                                await user_client.send_file(peer, media_files, caption=followup_text)
+                                await user_client.send_message(peer, followup_text)
+
+                        _dq_f = getattr(self, 'account_dispatch_queue', None)
+                        if _dq_f is not None:
+                            async with _dq_f.chat_slot(source="followup", chat_id=getattr(peer, 'id', None)):
+                                await _do_followup_send()
                         else:
-                            await user_client.send_message(peer, followup_text)
+                            await _do_followup_send()
                         success = True
                     except errors.FloodWaitError as flood_err:
                         wait_seconds = flood_err.seconds + 60
@@ -5254,7 +5272,7 @@ class LeadValidator:
                 self.redis_conn, self.db_helper.conn
             )
             # Run schema migrations safely
-            for mig_file in ['migrate_channel_edges.sql', 'migrate_outreach_engine.sql', 'migrate_v6_channel_intelligence.sql', 'migrate_v7_production_hardening.sql', 'migrate_v8_outreach_intelligence.sql', 'migrate_v9_auto_reply.sql']:
+            for mig_file in ['migrate_channel_edges.sql', 'migrate_outreach_engine.sql', 'migrate_v6_channel_intelligence.sql', 'migrate_v7_production_hardening.sql', 'migrate_v8_outreach_intelligence.sql', 'migrate_v9_auto_reply.sql', 'migrate_v13_ai_sales_copilot.sql']:
                 try:
                     migration_path = os.path.join(os.path.dirname(__file__), mig_file)
                     if os.path.exists(migration_path):
@@ -5301,13 +5319,16 @@ class LeadValidator:
         has_user_client = await self.init_user_client()
         
         if has_user_client:
+            # Global single-lane dispatch mutex shared across Campaign, AutoReply, and Copilot
+            self.account_dispatch_queue = AccountDispatchQueue(redis_conn=self.redis_conn)
             # Initialize modular AutoReplyEngine
             self.auto_reply_engine = AutoReplyEngine(
                 user_client=self.user_client,
                 redis_conn=self.redis_conn,
                 db_helper=self.db_helper,
                 db_conn=self.db_helper.conn,
-                shutdown_event=self.shutdown_event
+                shutdown_event=self.shutdown_event,
+                dispatch_queue=self.account_dispatch_queue
             )
             # Start the user auto-joiner background loop
             self.user_joiner_task = asyncio.create_task(self.user_joiner_loop())
@@ -5330,6 +5351,17 @@ class LeadValidator:
             self.adaptive_learning_task = asyncio.create_task(self.adaptive_learning_loop())
             # Start read-only Sales Copilot chat miner trigger listener
             self.chat_miner_task = asyncio.create_task(self.chat_miner_trigger_loop())
+            # Initialize AI Sales Copilot (fail-closed: COPILOT_ENABLED=false, COPILOT_DRY_RUN=true defaults)
+            self.sales_copilot_engine = SalesCopilotEngine(
+                user_client=self.user_client,
+                redis_conn=self.redis_conn,
+                db_helper=self.db_helper,
+                db_conn=self.db_helper.conn,
+                shutdown_event=self.shutdown_event,
+                dispatch_queue=self.account_dispatch_queue,
+            )
+            self.sales_copilot_engine.register_handlers()
+            self.copilot_bot_task = asyncio.create_task(self.sales_copilot_engine.run_control_bot_loop())
         else:
             logging.warning("User client not initialized. Auto-joiner, Campaign dispatcher, Follow-up dispatcher and Auto Dialog Scanner are disabled.")
         
@@ -5386,7 +5418,13 @@ class LeadValidator:
                 getattr(self, 'rescan_scheduler_task', None),
                 getattr(self, 'adaptive_learning_task', None),
                 getattr(self, 'chat_miner_task', None),
+                getattr(self, 'copilot_bot_task', None),
             ]
+            if getattr(self, 'sales_copilot_engine', None):
+                try:
+                    self.sales_copilot_engine.shutdown()
+                except Exception:
+                    pass
             valid_tasks = [t for t in tasks_to_cancel if t and not t.done()]
             for t in valid_tasks:
                 t.cancel()

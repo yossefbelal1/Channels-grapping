@@ -1,0 +1,236 @@
+"""
+app/sales_copilot/feedback_learner.py
+Self-learning persistence ledger (`ai_reply_feedback`), correction selector,
+metrics calculator, and `/distill` Markdown reporter.
+"""
+
+import logging
+from typing import Any, Dict, List, Optional
+from psycopg2.extras import RealDictCursor
+
+logger = logging.getLogger(__name__)
+
+
+class FeedbackLearner:
+    def __init__(self, db_helper=None, db_conn=None):
+        self.db_helper = db_helper
+        self._conn = db_conn
+
+    def _get_conn(self):
+        if self.db_helper is not None:
+            self.db_helper.check_connection()
+            return self.db_helper.conn
+        return self._conn
+
+    def supersede_pending_cards(self, conversation_id: int) -> List[int]:
+        """Mark older unresolved cards as superseded; returns their control_bot_msg_id list."""
+        conn = self._get_conn()
+        if conn is None:
+            return []
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE ai_reply_feedback
+                SET decision = 'superseded', resolved_at = NOW()
+                WHERE conversation_id = %s AND decision = 'pending'
+                RETURNING control_bot_msg_id;
+                """,
+                (conversation_id,),
+            )
+            rows = cur.fetchall()
+            conn.commit()
+        return [int(r[0]) for r in rows if r and r[0] is not None]
+
+    def create_pending_card(
+        self,
+        conversation_id: int,
+        trigger_message_text: str,
+        detected_intent: str,
+        stage: str,
+        route_mode: str,
+        coach_tip: str,
+        options: List[Dict[str, Any]],
+        guardrail_warning: str = "",
+        model_used: str = "",
+        thinking_level: str = "",
+        input_tokens: int = 0,
+        cached_tokens: int = 0,
+        output_tokens: int = 0,
+        estimated_cost_usd: float = 0.0,
+    ) -> int:
+        conn = self._get_conn()
+        opt = lambda i: options[i] if i < len(options) else {"text": "", "action_tag": "NONE", "should_pin": False}
+        o1, o2, o3 = opt(0), opt(1), opt(2)
+
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO ai_reply_feedback (
+                    conversation_id, trigger_message_text, detected_intent, stage, route_mode,
+                    coach_tip,
+                    option_1, option_1_action, option_1_pin,
+                    option_2, option_2_action, option_2_pin,
+                    option_3, option_3_action, option_3_pin,
+                    guardrail_warning, decision,
+                    model_used, thinking_level, input_tokens, cached_tokens, output_tokens, estimated_cost_usd
+                )
+                VALUES (
+                    %s, %s, %s, %s, %s,
+                    %s,
+                    %s, %s, %s,
+                    %s, %s, %s,
+                    %s, %s, %s,
+                    %s, 'pending',
+                    %s, %s, %s, %s, %s, %s
+                )
+                RETURNING id;
+                """,
+                (
+                    conversation_id, trigger_message_text, detected_intent, stage, route_mode,
+                    coach_tip,
+                    o1.get("text", ""), o1.get("action_tag", "NONE"), bool(o1.get("should_pin", False)),
+                    o2.get("text", ""), o2.get("action_tag", "NONE"), bool(o2.get("should_pin", False)),
+                    o3.get("text", ""), o3.get("action_tag", "NONE"), bool(o3.get("should_pin", False)),
+                    guardrail_warning or None,
+                    model_used, thinking_level,
+                    int(input_tokens), int(cached_tokens), int(output_tokens), float(estimated_cost_usd),
+                ),
+            )
+            fid = int(cur.fetchone()[0])
+            conn.commit()
+        return fid
+
+    def set_control_bot_msg_id(self, feedback_id: int, msg_id: int) -> None:
+        conn = self._get_conn()
+        if conn is None:
+            return
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE ai_reply_feedback SET control_bot_msg_id = %s WHERE id = %s;",
+                (int(msg_id), int(feedback_id)),
+            )
+            conn.commit()
+
+    def get_card(self, feedback_id: int) -> Optional[Dict[str, Any]]:
+        conn = self._get_conn()
+        if conn is None:
+            return None
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute("SELECT * FROM ai_reply_feedback WHERE id = %s;", (int(feedback_id),))
+            row = cur.fetchone()
+            return dict(row) if row else None
+
+    def resolve_card(
+        self,
+        feedback_id: int,
+        decision: str,
+        final_sent_text: Optional[str] = None,
+        was_edited: bool = False,
+        did_pin: bool = False,
+        rejection_reason: Optional[str] = None,
+    ) -> None:
+        conn = self._get_conn()
+        if conn is None:
+            return
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE ai_reply_feedback
+                SET decision = %s,
+                    final_sent_text = %s,
+                    was_edited = %s,
+                    did_pin = %s,
+                    rejection_reason = %s,
+                    resolved_at = NOW()
+                WHERE id = %s;
+                """,
+                (decision, final_sent_text, bool(was_edited), bool(did_pin), rejection_reason, int(feedback_id)),
+            )
+            conn.commit()
+
+    def get_recent_corrections(self, intent: str, limit: int = 3) -> List[Dict[str, Any]]:
+        """Prioritize matching intent edits, then newest global edits."""
+        conn = self._get_conn()
+        if conn is None or limit <= 0:
+            return []
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(
+                """
+                SELECT id, detected_intent, trigger_message_text, final_sent_text, resolved_at
+                FROM ai_reply_feedback
+                WHERE was_edited = TRUE AND final_sent_text IS NOT NULL AND final_sent_text != ''
+                ORDER BY (CASE WHEN LOWER(detected_intent) = LOWER(%s) THEN 0 ELSE 1 END),
+                         resolved_at DESC NULLS LAST, id DESC
+                LIMIT %s;
+                """,
+                (intent or "", int(limit)),
+            )
+            return [dict(r) for r in cur.fetchall()]
+
+    def get_stats(self) -> Dict[str, Any]:
+        conn = self._get_conn()
+        if conn is None:
+            return {}
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(
+                """
+                SELECT
+                    COUNT(*) AS total_cards,
+                    COUNT(*) FILTER (WHERE decision IN ('sent_opt_1','sent_opt_2','sent_opt_3')) AS unedited_sent,
+                    COUNT(*) FILTER (WHERE decision = 'edited' OR was_edited = TRUE) AS edited_sent,
+                    COUNT(*) FILTER (WHERE decision = 'rejected') AS rejected,
+                    COUNT(*) FILTER (WHERE decision = 'pending') AS pending,
+                    COUNT(*) FILTER (WHERE route_mode = 'zero_token') AS zero_token_cards,
+                    COALESCE(SUM(input_tokens), 0) AS total_input_tokens,
+                    COALESCE(SUM(cached_tokens), 0) AS total_cached_tokens,
+                    COALESCE(SUM(output_tokens), 0) AS total_output_tokens,
+                    COALESCE(SUM(estimated_cost_usd), 0) AS total_cost_usd
+                FROM ai_reply_feedback;
+                """
+            )
+            row = dict(cur.fetchone() or {})
+            cur.execute(
+                """
+                SELECT stage, mode, COUNT(*) AS cnt
+                FROM lead_conversations
+                GROUP BY stage, mode;
+                """
+            )
+            conv_rows = [dict(r) for r in cur.fetchall()]
+
+        resolved = int(row.get("unedited_sent", 0)) + int(row.get("edited_sent", 0)) + int(row.get("rejected", 0))
+        unedited = int(row.get("unedited_sent", 0))
+        acceptance_rate = round((unedited / resolved) * 100, 1) if resolved > 0 else 0.0
+        row["resolved_cards"] = resolved
+        row["acceptance_rate_pct"] = acceptance_rate
+        row["total_cost_usd"] = float(row.get("total_cost_usd") or 0.0)
+        row["conversations_breakdown"] = conv_rows
+        return row
+
+    def generate_distillation_report(self, limit: int = 30) -> str:
+        conn = self._get_conn()
+        if conn is None:
+            return "لا يوجد اتصال بقاعدة البيانات."
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(
+                """
+                SELECT detected_intent, trigger_message_text, final_sent_text, resolved_at
+                FROM ai_reply_feedback
+                WHERE was_edited = TRUE AND final_sent_text IS NOT NULL
+                ORDER BY resolved_at DESC NULLS LAST, id DESC
+                LIMIT %s;
+                """,
+                (int(limit),),
+            )
+            edits = [dict(r) for r in cur.fetchall()]
+
+        if not edits:
+            return "لا توجد تصحيحات يدوية كافية بعد لتحديث أسلوب تامر."
+
+        lines = [f"📊 تقرير /distill — آخر {len(edits)} تصحيح يدوي:"]
+        for i, e in enumerate(edits[:15], start=1):
+            intent = e.get("detected_intent") or "GENERAL"
+            trig = str(e.get("trigger_message_text") or "").replace("\n", " ")[:60]
+            ans = str(e.get("final_sent_text") or "").replace("\n", " ")[:120]
+            lines.append(f"{i}. [{intent}] العميل: {trig} ⇐ تامر: {ans}")
+        return "\n".join(lines)

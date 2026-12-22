@@ -1,0 +1,241 @@
+"""
+app/sales_copilot/dispatch_queue.py
+Global Single-Lane Serialized Account Outbox Mutex shared across:
+  - campaign_dispatcher_loop
+  - followup_dispatcher_loop
+  - AutoReplyEngine
+  - SalesCopilotEngine
+
+Guarantees strictly ONE chat action at a time on `user_session`, decoupled
+COPILOT_ENABLED/COPILOT_DRY_RUN flags, shared hard emergency kill switches,
+realistic human read/typing pacing, inter-chat cooldowns, and silent auto-pinning.
+"""
+
+import asyncio
+import logging
+import os
+import random
+import time
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from typing import Callable, Optional
+
+from app.outreach.emergency import emergency_stop, is_kill_switch_active
+
+logger = logging.getLogger(__name__)
+
+SELF_SENT_REDIS_KEY = "copilot:self_sent_ids"
+OUTBOX_LOCK_KEY = "account_outbox_lock:user_session"
+
+
+def is_copilot_enabled(redis_conn=None) -> bool:
+    if redis_conn is not None:
+        try:
+            ov = redis_conn.get("copilot:enabled")
+            if ov is not None:
+                val = ov.decode() if isinstance(ov, bytes) else str(ov)
+                return val.strip().lower() in ("1", "true", "yes", "on")
+        except Exception:
+            pass
+    return os.getenv("COPILOT_ENABLED", "false").strip().lower() in ("1", "true", "yes", "on")
+
+
+def is_copilot_dry_run(redis_conn=None) -> bool:
+    if redis_conn is not None:
+        try:
+            ov = redis_conn.get("copilot:dry_run")
+            if ov is not None:
+                val = ov.decode() if isinstance(ov, bytes) else str(ov)
+                return val.strip().lower() in ("1", "true", "yes", "on")
+        except Exception:
+            pass
+    return os.getenv("COPILOT_DRY_RUN", "true").strip().lower() in ("1", "true", "yes", "on")
+
+
+@dataclass
+class SendResult:
+    ok: bool
+    dry_run: bool = False
+    primary_msg_id: Optional[int] = None
+    secondary_msg_id: Optional[int] = None
+    pinned: bool = False
+    error: Optional[str] = None
+
+
+class AccountDispatchQueue:
+    def __init__(
+        self,
+        redis_conn=None,
+        min_inter_chat_sec: float = 20.0,
+        max_inter_chat_sec: float = 45.0,
+        min_read_delay_sec: float = 2.0,
+        max_read_delay_sec: float = 5.0,
+        min_typing_sec: float = 3.0,
+        max_typing_sec: float = 8.0,
+        on_emergency_alert: Optional[Callable[[str], None]] = None,
+    ):
+        self.redis_conn = redis_conn
+        self.min_inter_chat_sec = min_inter_chat_sec
+        self.max_inter_chat_sec = max_inter_chat_sec
+        self.min_read_delay_sec = min_read_delay_sec
+        self.max_read_delay_sec = max_read_delay_sec
+        self.min_typing_sec = min_typing_sec
+        self.max_typing_sec = max_typing_sec
+        self.on_emergency_alert = on_emergency_alert
+
+        self._lock = asyncio.Lock()
+        self._last_chat_id: Optional[int] = None
+        self._last_send_ts: float = 0.0
+
+    def is_hard_blocked(self):
+        return is_kill_switch_active(self.redis_conn)
+
+    def _record_self_sent(self, msg_id: Optional[int]) -> None:
+        if not msg_id or self.redis_conn is None:
+            return
+        try:
+            self.redis_conn.sadd(SELF_SENT_REDIS_KEY, str(msg_id))
+            self.redis_conn.expire(SELF_SENT_REDIS_KEY, 86400)
+        except Exception:
+            pass
+
+    def is_self_sent(self, msg_id: Optional[int]) -> bool:
+        if not msg_id or self.redis_conn is None:
+            return False
+        try:
+            return bool(self.redis_conn.sismember(SELF_SENT_REDIS_KEY, str(msg_id)))
+        except Exception:
+            return False
+
+    @asynccontextmanager
+    async def chat_slot(self, source: str = "generic", chat_id: Optional[int] = None):
+        """Async mutex ensuring strictly ONE chat sends/types on user_session at a time."""
+        async with self._lock:
+            token = f"{source}:{chat_id}:{time.time()}"
+            if self.redis_conn is not None:
+                try:
+                    self.redis_conn.set(OUTBOX_LOCK_KEY, token, ex=90)
+                except Exception:
+                    pass
+            try:
+                yield
+            finally:
+                self._last_chat_id = chat_id
+                self._last_send_ts = time.monotonic()
+                if self.redis_conn is not None:
+                    try:
+                        self.redis_conn.delete(OUTBOX_LOCK_KEY)
+                    except Exception:
+                        pass
+
+    async def send_copilot_reply(
+        self,
+        user_client,
+        peer,
+        chat_id: int,
+        text: str,
+        secondary_bubble: Optional[str] = None,
+        should_pin: bool = False,
+    ) -> SendResult:
+        """Send a human-approved Copilot reply safely through the global single-lane queue."""
+        blocked, reason = self.is_hard_blocked()
+        if blocked:
+            logger.warning(f"AccountDispatchQueue: Copilot send blocked by hard kill switch ({reason}).")
+            return SendResult(ok=False, error=f"kill_switch:{reason}")
+
+        if is_copilot_dry_run(self.redis_conn):
+            logger.info(
+                f"[COPILOT DRY_RUN] Would send to chat_id={chat_id} "
+                f"(pin={should_pin}, has_bubble2={bool(secondary_bubble)}): {text[:80]!r}"
+            )
+            return SendResult(ok=True, dry_run=True, pinned=should_pin)
+
+        if user_client is None:
+            return SendResult(ok=False, error="user_client_unavailable")
+
+        async with self.chat_slot(source="copilot", chat_id=chat_id):
+            # Inter-chat cooldown when switching chats
+            if (
+                self._last_send_ts > 0
+                and self._last_chat_id is not None
+                and self._last_chat_id != chat_id
+                and self.max_inter_chat_sec > 0
+            ):
+                elapsed = time.monotonic() - self._last_send_ts
+                target_gap = random.uniform(self.min_inter_chat_sec, self.max_inter_chat_sec)
+                if elapsed < target_gap:
+                    await asyncio.sleep(target_gap - elapsed)
+
+            try:
+                # 1. Mark read
+                try:
+                    await user_client.send_read_acknowledge(peer)
+                except Exception:
+                    pass
+
+                # 2. Human read delay
+                if self.max_read_delay_sec > 0:
+                    await asyncio.sleep(random.uniform(self.min_read_delay_sec, self.max_read_delay_sec))
+
+                # 3. Proportional typing indicator
+                typing_dur = min(
+                    self.max_typing_sec,
+                    max(self.min_typing_sec, len(text or "") * 0.04),
+                )
+                if typing_dur > 0:
+                    try:
+                        async with user_client.action(peer, "typing"):
+                            await asyncio.sleep(typing_dur)
+                    except Exception:
+                        await asyncio.sleep(typing_dur)
+
+                # 4. Primary send
+                sent_primary = await user_client.send_message(peer, text)
+                primary_id = getattr(sent_primary, "id", None)
+                self._record_self_sent(primary_id)
+
+                # 5. Optional 2nd locked template bubble (Binance / Admin)
+                secondary_id = None
+                if secondary_bubble:
+                    if self.max_typing_sec > 0:
+                        b2_delay = min(3.0, self.max_typing_sec)
+                        try:
+                            async with user_client.action(peer, "typing"):
+                                await asyncio.sleep(b2_delay)
+                        except Exception:
+                            await asyncio.sleep(b2_delay)
+                    sent_secondary = await user_client.send_message(peer, secondary_bubble)
+                    secondary_id = getattr(sent_secondary, "id", None)
+                    self._record_self_sent(secondary_id)
+
+                # 6. Optional silent auto-pin for low-token future memory
+                pinned_ok = False
+                if should_pin and primary_id:
+                    try:
+                        await user_client.pin_message(peer, primary_id, notify=False)
+                        pinned_ok = True
+                    except Exception as pin_err:
+                        logger.warning(f"AccountDispatchQueue: Silent pin failed for chat {chat_id}: {pin_err}")
+
+                return SendResult(
+                    ok=True,
+                    dry_run=False,
+                    primary_msg_id=primary_id,
+                    secondary_msg_id=secondary_id,
+                    pinned=pinned_ok,
+                )
+
+            except Exception as exc:
+                cls_name = exc.__class__.__name__
+                if cls_name == "PeerFloodError" or (
+                    cls_name == "FloodWaitError" and int(getattr(exc, "seconds", 0)) > 30
+                ):
+                    emergency_stop(self.redis_conn)
+                    msg = f"🚨 تم تفعيل emergency_stop لحماية الحساب بسبب {cls_name}: {exc}"
+                    logger.error(msg)
+                    if self.on_emergency_alert:
+                        try:
+                            self.on_emergency_alert(msg)
+                        except Exception:
+                            pass
+                return SendResult(ok=False, error=str(exc))

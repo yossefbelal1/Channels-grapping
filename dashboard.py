@@ -4699,6 +4699,33 @@ async def get_outreach_queue():
         return {"error": str(e)}
 
 
+@app.get("/api/copilot/stats", dependencies=[Depends(verify_dashboard_auth)])
+async def get_copilot_stats():
+    """Read-only AI Sales Copilot acceptance rate, token usage, and active stage breakdown."""
+    conn = None
+    try:
+        from app.sales_copilot.feedback_learner import FeedbackLearner
+        from app.sales_copilot.dispatch_queue import is_copilot_enabled, is_copilot_dry_run
+
+        redis_conn = redis.Redis(host=os.getenv('REDIS_HOST', 'localhost'),
+                                 port=int(os.getenv('REDIS_PORT', 6379)),
+                                 db=int(os.getenv('REDIS_DB', 0)),
+                                 decode_responses=True)
+        conn = get_db_connection()
+        stats = FeedbackLearner(db_conn=conn).get_stats()
+        stats["copilot_enabled"] = is_copilot_enabled(redis_conn)
+        stats["copilot_dry_run"] = is_copilot_dry_run(redis_conn)
+        return stats
+    except Exception as e:
+        return {"error": str(e), "total_cards": 0, "acceptance_rate_pct": 0.0}
+    finally:
+        if conn:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
 @app.post("/api/outreach/emergency/stop", dependencies=[Depends(verify_dashboard_auth)])
 async def api_emergency_stop():
     """Trigger emergency outreach stop."""

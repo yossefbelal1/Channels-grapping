@@ -1,0 +1,189 @@
+"""
+app/sales_copilot/intent_router.py
+Zero-Token Layer 0 Classifier & Modular Route Selector.
+Routes unambiguous turns directly to Tamer's pinned templates ($0 / 0 tokens)
+and sends nuanced/objection turns to Gemini Helium ('low' or 'medium').
+"""
+
+import re
+from dataclasses import dataclass
+from typing import Any, Dict, List
+
+from app.sales_copilot.playbooks import get_playbook_snippet, pinned_templates
+from app.sales_copilot.styles import detect_language, get_style_module
+
+_ACK_EXACT = {
+    "تمام", "تم", "اوك", "أوك", "اوكي", "أوكي", "ماشي", "حاضر", "طيب", "حلو",
+    "كويس", "ممتاز", "ok", "okay", "k", "yes", "yep", "sure", "👍", "👌", "❤️", "🤝",
+}
+
+_PAYMENT_CLAIM_PATTERNS = (
+    r"حولت", r"تم\s*التحويل", r"دفعت", r"تم\s*الدفع", r"ارسلت\s*(?:الفلوس|المبلغ|التحويل)",
+    r"بعتلك?\s*(?:الفلوس|المبلغ|التحويل)", r"بايننس\s*بعت", r"paid", r"i\s*sent", r"transfer\s*done",
+    r"txid", r"سكرين\s*التحويل", r"إيصال", r"ايصال",
+)
+
+_DECLINE_FIRM_PATTERNS = (
+    r"مش\s*مهتم", r"لا\s*شكراً?", r"مش\s*عايز", r"مش\s*محتاج", r"متبعتش", r"لا\s*ابحث",
+    r"not\s*interested", r"no\s*thanks?", r"stop\s*messaging", r"ماليش\s*فيها",
+)
+
+_PRICE_OBJECTION_PATTERNS = (
+    r"غالي", r"كتير\s*عليا", r"سعر\s*أقل", r"اقل\s*من\s*كده", r"خصم", r"تخفيض", r"ارخص",
+    r"مفيش\s*عرض", r"too\s*expensive", r"lower\s*price", r"discount", r"cheaper",
+    r"بعشر(?:ة|ه)", r"بـ?\s*10\s*\$", r"بـ?\s*15\s*\$", r"بـ?\s*20\s*\$", r"أسبوعي", r"اسبوعي",
+)
+
+_TRUST_OBJECTION_PATTERNS = (
+    r"رشق", r"وهمي", r"بوتات", r"نصاب", r"ضمان", r"مضمون", r"أعضاء\s*حقيق", r"حقيقيين",
+    r"خايف", r"بعد\s*ما\s*تخلص", r"الدفع\s*بعد", r"هكسب", r"يشتركوا\s*vip", r"fake", r"bots?",
+    r"scam", r"guarantee",
+)
+
+_AD_FREQ_OBJECTION_PATTERNS = (
+    r"الإعلانات\s*كتير", r"الاعلانات\s*كتير", r"بيخرجوا", r"مغادرة", r"زعج", r"يزعج",
+    r"بدون\s*اعلان", r"بدون\s*إعلان", r"مش\s*عايز\s*اعلان", r"too\s*many\s*ads", r"no\s*ads",
+)
+
+_ADMIN_PATTERNS = (
+    r"أدمن", r"ادمن", r"مشرف", r"صلاحيات", r"ارفعك", r"أرفعك", r"admin", r"permissions?",
+)
+
+_RATE_CARD_PATTERNS = (
+    r"بكام", r"السعر", r"الأسعار", r"الاسعار", r"الباقات", r"التكلفة", r"التكلفه", r"الاسعار",
+    r"price", r"pricing", r"rates?", r"how\s*much", r"cost", r"packages?",
+)
+
+_HOW_IT_WORKS_PATTERNS = (
+    r"الفكرة", r"ازاي", r"إزاي", r"تفاصيل", r"طريقة\s*الشغل", r"يعني\s*ايه", r"يعني\s*إيه",
+    r"بتشتغل", r"how\s*it\s*works", r"details", r"explain",
+)
+
+_TRIAL_PATTERNS = (
+    r"تجرب[ةه]", r"مجاني", r"مجانا", r"مجاناً", r"فترة\s*تجريبية", r"تجريبي", r"free\s*trial", r"trial",
+)
+
+_CHANNEL_LINK_PATTERN = r"(?:https?://)?t\.me/[A-Za-z0-9_+/]+"
+
+
+def _matches_any(text: str, patterns: tuple) -> bool:
+    return any(re.search(p, text, flags=re.IGNORECASE) for p in patterns)
+
+
+@dataclass
+class RouteDecision:
+    intent: str
+    language: str
+    route_mode: str          # "zero_token" | "llm_low" | "llm_medium"
+    thinking_level: str      # "none" | "low" | "medium"
+    style_prompt: str
+    playbook_snippet: str
+    reason: str = ""
+
+
+class IntentRouter:
+    """Layer 0 pure-Python router selecting style + playbook + LLM thinking budget."""
+
+    def __init__(self, config_store=None):
+        self.config_store = config_store
+
+    def route(self, text: str, has_photo: bool = False) -> RouteDecision:
+        cleaned = (text or "").strip()
+        lang = detect_language(cleaned)
+        style_mod = get_style_module(lang)
+
+        intent, route_mode, thinking_level, reason = self._classify(cleaned, has_photo=has_photo)
+        snippet = get_playbook_snippet(intent, self.config_store)
+
+        return RouteDecision(
+            intent=intent,
+            language=lang,
+            route_mode=route_mode,
+            thinking_level=thinking_level,
+            style_prompt=style_mod.STYLE_PROMPT,
+            playbook_snippet=snippet,
+            reason=reason,
+        )
+
+    def _classify(self, text: str, has_photo: bool = False):
+        lower = text.lower().strip()
+
+        if _matches_any(lower, _PAYMENT_CLAIM_PATTERNS):
+            return ("PAYMENT_CLAIM", "zero_token", "none", "payment claim detected")
+
+        if has_photo and not text:
+            return ("PAYMENT_CLAIM", "zero_token", "none", "photo relayed directly to owner")
+
+        if _matches_any(lower, _DECLINE_FIRM_PATTERNS):
+            return ("DECLINE_FIRM", "zero_token", "none", "firm decline")
+
+        # Objections always get Gemini Helium with 'medium' thinking
+        if _matches_any(lower, _PRICE_OBJECTION_PATTERNS):
+            return ("PRICE_OBJECTION", "llm_medium", "medium", "price negotiation / objection")
+
+        if _matches_any(lower, _TRUST_OBJECTION_PATTERNS):
+            return ("TRUST_OBJECTION", "llm_medium", "medium", "trust / fake / guarantee objection")
+
+        if _matches_any(lower, _AD_FREQ_OBJECTION_PATTERNS):
+            return ("AD_FREQUENCY_OBJECTION", "llm_medium", "medium", "ad frequency objection")
+
+        # Simple direct asks -> Zero-Token Templates ($0)
+        if _matches_any(lower, _RATE_CARD_PATTERNS) and len(lower.split()) <= 10:
+            return ("RATE_CARD_ASK", "zero_token", "none", "direct rate card ask")
+
+        if _matches_any(lower, _HOW_IT_WORKS_PATTERNS) and len(lower.split()) <= 10:
+            return ("HOW_IT_WORKS", "zero_token", "none", "direct explanation ask")
+
+        if _matches_any(lower, _TRIAL_PATTERNS) and len(lower.split()) <= 10:
+            return ("TRIAL_ASK", "zero_token", "none", "direct trial ask")
+
+        if re.search(_CHANNEL_LINK_PATTERN, text, flags=re.IGNORECASE):
+            return ("CHANNEL_LINK", "llm_low", "low", "lead sent channel link")
+
+        if _matches_any(lower, _ADMIN_PATTERNS):
+            return ("ADMIN_ASK", "llm_low", "low", "admin permission question")
+
+        # Short ack-only messages (1-2 tokens)
+        norm_ack = re.sub(r"[.!؟?,،\s]+", " ", lower).strip()
+        if norm_ack in _ACK_EXACT:
+            return ("ACK_ONLY", "zero_token", "none", "short acknowledgement")
+
+        return ("GENERAL_NEGOTIATION", "llm_low", "low", "nuanced conversation turn")
+
+    def build_zero_token_output(
+        self,
+        decision: RouteDecision,
+        note_prefix: str = "",
+    ) -> Dict[str, Any]:
+        """Build structured BrainOutput-compatible dict without calling Gemini."""
+        bundle = pinned_templates.build_zero_token_bundle(
+            intent=decision.intent,
+            language=decision.language,
+            config_store=self.config_store,
+        )
+        coach_tip = bundle["coach_tip"]
+        if note_prefix:
+            coach_tip = f"{note_prefix} {coach_tip}".strip()
+
+        options: List[Dict[str, Any]] = []
+        for opt in bundle["options"][:3]:
+            options.append({
+                "text": str(opt.get("text", "")).strip(),
+                "action_tag": str(opt.get("action_tag", "NONE")).upper(),
+                "should_pin": bool(opt.get("should_pin", False)),
+            })
+
+        return {
+            "detected_intent": decision.intent,
+            "suggested_stage": bundle["suggested_stage"],
+            "updated_summary": "",
+            "coach_tip": coach_tip,
+            "options": options,
+            "route_mode": "zero_token",
+            "model_used": "zero_token_playbook",
+            "thinking_level": "none",
+            "input_tokens": 0,
+            "cached_tokens": 0,
+            "output_tokens": 0,
+            "estimated_cost_usd": 0.0,
+        }

@@ -1,0 +1,411 @@
+"""
+app/sales_copilot/gemini_sales_brain.py
+Ultra-low-token Gemini Helium sales brain with Free-Tier PII scrubbing/re-hydration,
+single-call structured JSON output (3 options + per-option action_tag + should_pin + coach_tip),
+and graceful zero-token fallback.
+"""
+
+import asyncio
+import json
+import logging
+import os
+import re
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional, Tuple
+
+from app.sales_copilot.intent_router import IntentRouter, RouteDecision
+
+logger = logging.getLogger(__name__)
+
+_ALLOWED_ACTION_TAGS = {
+    "NONE",
+    "SEND_BINANCE_PAYMENT",
+    "REQUEST_ADMIN",
+    "REQUEST_ADMIN_EXCHANGE",
+    "REQUEST_ADMIN_EXTERNAL",
+    "SEND_NETWORK_FOLDER",
+    "ALERT_TAMER_PAYMENT",
+    "MARK_DECLINED",
+}
+
+_ALLOWED_STAGES = {
+    "POST_OFFER",
+    "INQUIRY",
+    "TRIAL_SETUP",
+    "PRICE_NEGOTIATION",
+    "PAYMENT_PENDING",
+    "PAYMENT_VERIFY",
+    "ADMIN_PENDING",
+    "CLOSED_WON",
+    "DECLINED",
+    "HUMAN_HANDOFF",
+}
+
+# Approximate Gemini pricing per 1M tokens (used for telemetry only)
+_PRICING_PER_M = {
+    "gemini-helium": (1.50, 0.075, 7.50),
+    "gemini-3.5-flash-lite": (0.30, 0.03, 2.50),
+}
+
+_HANDLE_RE = re.compile(r"@[A-Za-z0-9_]{3,}")
+_TME_RE = re.compile(r"https?://t\.me/[A-Za-z0-9_+/]+|t\.me/[A-Za-z0-9_+/]+", re.IGNORECASE)
+_PHONE_RE = re.compile(r"\+?\d[\d\s\-]{8,15}\d")
+
+
+class PIIScrubber:
+    """Scrubs lead handles, links, phones & display names before hitting Gemini Free Tier."""
+
+    def scrub(
+        self,
+        text: str,
+        lead_handle: Optional[str] = None,
+        lead_channel: Optional[str] = None,
+        lead_name: Optional[str] = None,
+    ) -> Tuple[str, Dict[str, str]]:
+        mapping: Dict[str, str] = {}
+        out = text or ""
+
+        if lead_channel:
+            clean_ch = lead_channel.strip()
+            if clean_ch:
+                placeholder = "[LEAD_CHANNEL]"
+                mapping[placeholder] = clean_ch
+                out = out.replace(clean_ch, placeholder)
+
+        if lead_name:
+            clean_name = lead_name.strip()
+            if clean_name and len(clean_name) >= 2:
+                placeholder = "[LEAD_NAME]"
+                mapping[placeholder] = clean_name
+                out = out.replace(clean_name, placeholder)
+
+        if lead_handle:
+            h = lead_handle.strip().lstrip("@")
+            if h:
+                for variant in (f"@{h}", h):
+                    if variant in out:
+                        placeholder = "[LEAD_HANDLE]"
+                        mapping[placeholder] = f"@{h}"
+                        out = out.replace(variant, placeholder)
+
+        def _repl_tme(m):
+            val = m.group(0)
+            key = f"[LINK_{len(mapping) + 1}]"
+            mapping[key] = val
+            return key
+
+        out = _TME_RE.sub(_repl_tme, out)
+
+        def _repl_handle(m):
+            val = m.group(0)
+            key = f"[HANDLE_{len(mapping) + 1}]"
+            mapping[key] = val
+            return key
+
+        out = _HANDLE_RE.sub(_repl_handle, out)
+
+        def _repl_phone(m):
+            val = m.group(0)
+            key = f"[PHONE_{len(mapping) + 1}]"
+            mapping[key] = val
+            return key
+
+        out = _PHONE_RE.sub(_repl_phone, out)
+        return out, mapping
+
+    def rehydrate(self, text: str, mapping: Dict[str, str]) -> str:
+        out = text or ""
+        for placeholder, real_val in mapping.items():
+            out = out.replace(placeholder, real_val)
+        return out
+
+
+@dataclass
+class BrainOption:
+    text: str
+    action_tag: str = "NONE"
+    should_pin: bool = False
+
+
+@dataclass
+class BrainOutput:
+    detected_intent: str
+    suggested_stage: str
+    updated_summary: str
+    coach_tip: str
+    options: List[BrainOption] = field(default_factory=list)
+    route_mode: str = "llm"
+    model_used: str = "gemini-helium"
+    thinking_level: str = "low"
+    input_tokens: int = 0
+    cached_tokens: int = 0
+    output_tokens: int = 0
+    estimated_cost_usd: float = 0.0
+
+    def to_option_dicts(self) -> List[Dict[str, Any]]:
+        return [
+            {"text": o.text, "action_tag": o.action_tag, "should_pin": o.should_pin}
+            for o in self.options
+        ]
+
+
+def estimate_cost(model: str, input_toks: int, cached_toks: int, output_toks: int) -> float:
+    in_rate, cache_rate, out_rate = _PRICING_PER_M.get(model, (1.50, 0.075, 7.50))
+    uncached = max(0, input_toks - cached_toks)
+    return round((uncached * in_rate + cached_toks * cache_rate + output_toks * out_rate) / 1_000_000, 6)
+
+
+def clamp_stage(current_stage: str, suggested_stage: str) -> str:
+    """Hard rule: LLM can NEVER advance out of PAYMENT_VERIFY or CLOSED_WON/DECLINED autonomously."""
+    cur = (current_stage or "POST_OFFER").upper()
+    sug = (suggested_stage or cur).upper()
+    if sug not in _ALLOWED_STAGES:
+        sug = cur
+    if cur == "PAYMENT_VERIFY" and sug in ("ADMIN_PENDING", "CLOSED_WON"):
+        return "PAYMENT_VERIFY"
+    if cur in ("CLOSED_WON", "DECLINED"):
+        return cur
+    # Also forbid direct LLM jump to CLOSED_WON from any stage
+    if sug == "CLOSED_WON":
+        return cur
+    return sug
+
+
+class GeminiSalesBrain:
+    def __init__(self, config_store=None, router: Optional[IntentRouter] = None):
+        self.config_store = config_store
+        self.router = router or IntentRouter(config_store=config_store)
+        self.scrubber = PIIScrubber()
+        self.model = os.getenv("COPILOT_MODEL", "gemini-helium").strip() or "gemini-helium"
+        self.max_output_tokens = int(os.getenv("COPILOT_MAX_OUTPUT_TOKENS", "650"))
+
+    def build_prompt(
+        self,
+        decision: RouteDecision,
+        current_stage: str,
+        latest_lead_message: str,
+        recent_messages: List[Dict[str, Any]],
+        pinned_message_text: Optional[str] = None,
+        summary_notes: Optional[str] = None,
+        recent_corrections: Optional[List[Dict[str, Any]]] = None,
+        lead_meta: Optional[Dict[str, Any]] = None,
+    ) -> Tuple[str, str, Dict[str, str]]:
+        """Assemble ultra-compact PII-scrubbed (system_instruction, user_prompt, scrub_map)."""
+        lead_meta = lead_meta or {}
+        lead_handle = lead_meta.get("contact_username")
+        lead_channel = lead_meta.get("channel_username")
+        lead_name = lead_meta.get("lead_name")
+
+        system_instruction = (
+            "أنت مساعد مبيعات تامر (مدير إعلانات وتبادل قنوات فوركس).\n"
+            f"{decision.style_prompt}\n"
+            f"{decision.playbook_snippet}\n"
+            "قواعد صارمة:\n"
+            "- ممنوع كتابة أي عنوان محفظة أو Pay ID (استخدم action_tag فقط).\n"
+            "- ممنوع كسر الأرضية: 30$ للتبادل، 50$ للخارجي، 520 جنيه/أسبوع كحد أدنى للأسبوعي.\n"
+            "- ممنوع ذكر AutoTele أو أوتوتيلي نهائياً.\n"
+            "- أرجع JSON فقط مطابق للمخطط المطلوب مع 3 خيارات مختلفة وقصيرة جداً + نصيحة بيع."
+        )
+
+        # Strictly last 5 messages
+        tail_msgs = list(recent_messages or [])[-5:]
+        history_lines = []
+        scrub_map: Dict[str, str] = {}
+        for m in tail_msgs:
+            role = m.get("sender_role", "lead")
+            label = "Lead" if role == "lead" else "Tamer"
+            raw_content = str(m.get("content_text", "") or "").strip()[:300]
+            scrubbed, mp = self.scrubber.scrub(raw_content, lead_handle, lead_channel, lead_name)
+            scrub_map.update(mp)
+            history_lines.append(f"{label}: {scrubbed}")
+
+        scrubbed_latest, mp_latest = self.scrubber.scrub(
+            latest_lead_message, lead_handle, lead_channel, lead_name
+        )
+        scrub_map.update(mp_latest)
+
+        pin_block = ""
+        if pinned_message_text:
+            sp, mp_pin = self.scrubber.scrub(pinned_message_text[:300], lead_handle, lead_channel, lead_name)
+            scrub_map.update(mp_pin)
+            pin_block = f"Pinned Agreement: {sp}\n"
+
+        summary_block = f"Summary: {summary_notes[:220]}\n" if summary_notes else ""
+
+        corrections_block = ""
+        if recent_corrections:
+            c_lines = []
+            for c in recent_corrections[:3]:
+                trg = str(c.get("trigger_message_text", ""))[:80]
+                ans = str(c.get("final_sent_text", ""))[:140]
+                c_lines.append(f"- Lead: {trg} -> Tamer Edit: {ans}")
+            corrections_block = "Tamer Recent Edits (HIGHEST PRIORITY STYLE):\n" + "\n".join(c_lines) + "\n"
+
+        golden_block = ""
+        if self.config_store:
+            g_examples = self.config_store.get_golden_examples(decision.intent, limit=3)
+            if g_examples:
+                g_lines = []
+                for g in g_examples:
+                    gl = str(g.get("lead", g.get("lead_msg", "")))[:80]
+                    gt = str(g.get("tamer", g.get("tamer_reply", "")))[:140]
+                    if gl and gt:
+                        g_lines.append(f"- {gl} => {gt}")
+                if g_lines:
+                    golden_block = "Golden Examples:\n" + "\n".join(g_lines) + "\n"
+
+        user_prompt = (
+            f"Stage: {current_stage} | Intent: {decision.intent} | Lang: {decision.language}\n"
+            f"{pin_block}"
+            f"{summary_block}"
+            f"{corrections_block}"
+            f"{golden_block}"
+            "Last 5 Messages:\n" + ("\n".join(history_lines) if history_lines else "(none)") + "\n"
+            f"Latest Lead Message:\n{scrubbed_latest}\n\n"
+            "Return JSON ONLY with keys: "
+            '{"detected_intent": str, "suggested_stage": str, "updated_summary": str (1-2 short lines), '
+            '"coach_tip": str (1 short Arabic line), '
+            '"option_1": {"text": str, "action_tag": str, "should_pin": bool}, '
+            '"option_2": {"text": str, "action_tag": str, "should_pin": bool}, '
+            '"option_3": {"text": str, "action_tag": str, "should_pin": bool}}.\n'
+            "Allowed action_tag: NONE, SEND_BINANCE_PAYMENT, REQUEST_ADMIN_EXCHANGE, REQUEST_ADMIN_EXTERNAL, SEND_NETWORK_FOLDER, ALERT_TAMER_PAYMENT, MARK_DECLINED.\n"
+            "Option 1 = Direct & Short, Option 2 = Trust / Win-Win, Option 3 = Negotiation / Closing CTA."
+        )
+        return system_instruction, user_prompt, scrub_map
+
+    async def generate(
+        self,
+        decision: RouteDecision,
+        current_stage: str,
+        latest_lead_message: str,
+        recent_messages: List[Dict[str, Any]],
+        pinned_message_text: Optional[str] = None,
+        summary_notes: Optional[str] = None,
+        recent_corrections: Optional[List[Dict[str, Any]]] = None,
+        lead_meta: Optional[Dict[str, Any]] = None,
+    ) -> BrainOutput:
+        # Zero-Token Layer 0 short-circuit
+        if decision.route_mode == "zero_token":
+            raw = self.router.build_zero_token_output(decision)
+            return self._dict_to_output(raw, current_stage)
+
+        api_key = os.getenv("GEMINI_API_KEY", "").strip()
+        if not api_key:
+            raw = self.router.build_zero_token_output(
+                decision, note_prefix="(بدون GEMINI_API_KEY — قالب جاهز)"
+            )
+            return self._dict_to_output(raw, current_stage)
+
+        sys_inst, user_prompt, scrub_map = self.build_prompt(
+            decision=decision,
+            current_stage=current_stage,
+            latest_lead_message=latest_lead_message,
+            recent_messages=recent_messages,
+            pinned_message_text=pinned_message_text,
+            summary_notes=summary_notes,
+            recent_corrections=recent_corrections,
+            lead_meta=lead_meta,
+        )
+
+        try:
+            parsed, in_tok, cached_tok, out_tok = await self._call_gemini(
+                api_key=api_key,
+                system_instruction=sys_inst,
+                user_prompt=user_prompt,
+                thinking_level=decision.thinking_level or "low",
+            )
+            options = []
+            for key in ("option_1", "option_2", "option_3"):
+                item = parsed.get(key) or {}
+                txt = self.scrubber.rehydrate(str(item.get("text", "")).strip(), scrub_map)
+                tag = str(item.get("action_tag", "NONE")).upper().strip()
+                if tag not in _ALLOWED_ACTION_TAGS:
+                    tag = "NONE"
+                should_pin = bool(item.get("should_pin", False))
+                options.append(BrainOption(text=txt or "تمام يغالي، ابعتلي رابط قناتك ونكمل 🤝", action_tag=tag, should_pin=should_pin))
+
+            return BrainOutput(
+                detected_intent=str(parsed.get("detected_intent") or decision.intent).upper(),
+                suggested_stage=clamp_stage(current_stage, str(parsed.get("suggested_stage") or current_stage)),
+                updated_summary=self.scrubber.rehydrate(str(parsed.get("updated_summary", "")).strip(), scrub_map)[:300],
+                coach_tip=str(parsed.get("coach_tip", "")).strip()[:240],
+                options=options,
+                route_mode=decision.route_mode,
+                model_used=self.model,
+                thinking_level=decision.thinking_level,
+                input_tokens=in_tok,
+                cached_tokens=cached_tok,
+                output_tokens=out_tok,
+                estimated_cost_usd=estimate_cost(self.model, in_tok, cached_tok, out_tok),
+            )
+        except Exception as exc:
+            logger.warning(f"GeminiSalesBrain failed ({exc}); falling back to zero-token templates.")
+            raw = self.router.build_zero_token_output(
+                decision, note_prefix="(تعذر الاتصال بـ Gemini — قالب جاهز)"
+            )
+            return self._dict_to_output(raw, current_stage)
+
+    async def _call_gemini(
+        self,
+        api_key: str,
+        system_instruction: str,
+        user_prompt: str,
+        thinking_level: str,
+    ) -> Tuple[Dict[str, Any], int, int, int]:
+        from google import genai
+        from google.genai import types
+
+        client = genai.Client(api_key=api_key)
+        cfg_kwargs: Dict[str, Any] = {
+            "system_instruction": system_instruction,
+            "response_mime_type": "application/json",
+            "max_output_tokens": self.max_output_tokens,
+            "temperature": 0.4,
+        }
+        try:
+            cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level=thinking_level)
+        except Exception:
+            pass
+
+        resp = await asyncio.to_thread(
+            client.models.generate_content,
+            model=self.model,
+            contents=user_prompt,
+            config=types.GenerateContentConfig(**cfg_kwargs),
+        )
+        raw_text = (getattr(resp, "text", "") or "").strip()
+        # Strip accidental markdown fences
+        if raw_text.startswith("```"):
+            raw_text = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text, flags=re.IGNORECASE).strip()
+        parsed = json.loads(raw_text)
+
+        usage = getattr(resp, "usage_metadata", None)
+        in_tok = int(getattr(usage, "prompt_token_count", 0) or 0)
+        cached_tok = int(getattr(usage, "cached_content_token_count", 0) or 0)
+        out_tok = int(getattr(usage, "candidates_token_count", 0) or 0)
+        return parsed, in_tok, cached_tok, out_tok
+
+    @staticmethod
+    def _dict_to_output(raw: Dict[str, Any], current_stage: str) -> BrainOutput:
+        opts = [
+            BrainOption(
+                text=str(o.get("text", "")),
+                action_tag=str(o.get("action_tag", "NONE")).upper(),
+                should_pin=bool(o.get("should_pin", False)),
+            )
+            for o in raw.get("options", [])
+        ]
+        return BrainOutput(
+            detected_intent=str(raw.get("detected_intent", "GENERAL_NEGOTIATION")),
+            suggested_stage=clamp_stage(current_stage, str(raw.get("suggested_stage", current_stage))),
+            updated_summary=str(raw.get("updated_summary", "")),
+            coach_tip=str(raw.get("coach_tip", "")),
+            options=opts,
+            route_mode=str(raw.get("route_mode", "zero_token")),
+            model_used=str(raw.get("model_used", "zero_token_playbook")),
+            thinking_level=str(raw.get("thinking_level", "none")),
+            input_tokens=int(raw.get("input_tokens", 0)),
+            cached_tokens=int(raw.get("cached_tokens", 0)),
+            output_tokens=int(raw.get("output_tokens", 0)),
+            estimated_cost_usd=float(raw.get("estimated_cost_usd", 0.0)),
+        )
