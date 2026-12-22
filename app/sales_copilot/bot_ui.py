@@ -6,6 +6,7 @@ synchronized suggestion cards, Learning Center, Live Simulator, and 2-step Live 
 """
 
 import html
+import re
 from typing import Any, Dict, List, Optional
 
 STAGE_LABELS: Dict[str, str] = {
@@ -37,15 +38,62 @@ OPTION_TITLES = (
     "3️⃣ تفاوض وإغلاق",
 )
 
-# Persistent Bottom App Bar labels -> internal action keys
+# Persistent Bottom App Bar labels -> internal action keys (current + legacy!)
 MENU_BUTTON_MAP: Dict[str, str] = {
     "📬 غير المقروءة": "unread",
     "📥 الوارد المعلّق": "inbox",
     "🗓️ الطابور المجدول": "queue",
     "💬 المحادثات": "chats",
     "🎓 مركز التعلّم": "learn",
+    "📊 الإحصائيات": "stats",
+    "🧪 اختبار الذكاء": "test",
     "⚙️ الإعدادات": "settings",
 }
+
+_STRIP_EMOJI_MODS_RE = re.compile(r"[\ufe0e\ufe0f\u200d\u200c\u200b\u2060]+")
+
+
+def normalize_button_text(text: str) -> str:
+    """Strip iOS/Android variation selectors (\ufe0f, ZWJ) and collapse spaces."""
+    s = _STRIP_EMOJI_MODS_RE.sub("", str(text or ""))
+    return " ".join(s.split()).strip()
+
+
+_NORMALIZED_MENU_MAP: Dict[str, str] = {
+    normalize_button_text(k): v for k, v in MENU_BUTTON_MAP.items()
+}
+
+
+def resolve_menu_action(text: str) -> Optional[str]:
+    """
+    Robust menu action resolver immune to iOS Telegram emoji stripping
+    and legacy cached bottom keyboards on older client sessions.
+    """
+    norm = normalize_button_text(text)
+    if not norm:
+        return None
+    if norm in _NORMALIZED_MENU_MAP:
+        return _NORMALIZED_MENU_MAP[norm]
+
+    # Keyword fallback (Arabic hamza/tashkeel-tolerant)
+    plain = norm.replace("إ", "ا").replace("أ", "ا").replace("آ", "ا").replace("ّ", "").replace("َ", "").replace("ً", "")
+    if "غير المقرو" in plain:
+        return "unread"
+    if "الوارد المعلق" in plain or "المعلق" in plain:
+        return "inbox"
+    if "الطابور المجدول" in plain or "الطابور" in plain:
+        return "queue"
+    if "المحادثات" in plain:
+        return "chats"
+    if "مركز التعلم" in plain or "التعلم" in plain:
+        return "learn"
+    if "الاحصائيات" in plain:
+        return "stats"
+    if "اختبار الذكاء" in plain:
+        return "test"
+    if "الاعدادات" in plain:
+        return "settings"
+    return None
 
 BOT_COMMANDS: List[Dict[str, str]] = [
     {"command": "start", "description": "الصفحة الرئيسية للنظام"},
@@ -260,33 +308,76 @@ def build_suggestion_keyboard(
     return {"inline_keyboard": rows}
 
 
-def render_unread_overview_screen(items: List[Dict[str, Any]]) -> tuple:
+def render_unread_overview_screen(
+    items: List[Dict[str, Any]],
+    filter_mode: str = "non_contacts",
+    page: int = 0,
+    page_size: int = 6,
+) -> tuple:
+    is_nc = filter_mode != "campaign_only"
+    toggle_row = [
+        {
+            "text": f"{'✅ ' if is_nc else ''}غير المسجّلين (Non-Contacts)",
+            "callback_data": "sc:unread:mode:non_contacts",
+        },
+        {
+            "text": f"{'✅ ' if not is_nc else ''}عملاء الحملات فقط",
+            "callback_data": "sc:unread:mode:campaign_only",
+        },
+    ]
+
     if not items:
+        mode_lbl = "غير المسجّلين (Non-Contacts)" if is_nc else "عملاء الحملات فقط"
         return (
-            "<b>📬 رسائل العملاء غير المقروءة / بدون رد</b>\n"
+            f"<b>📬 رسائل العملاء غير المقروءة</b>\n"
+            f"🔎 الفلتر الحالي: <b>{mode_lbl}</b>\n"
             "━━━━━━━━━━━━━━━━━━\n"
-            "✅ مفيش أي عملاء مؤهّلين منتظرين رد حالياً!\n"
-            "<i>(الشاتات الشخصية مستبعدة 100% — الفحص يتم بـ 0 توكنز)</i>",
+            "✅ مفيش رسائل غير مقروءة مطابقة للفلتر ده حالياً.\n"
+            "<i>(جرّب التبديل للفلتر التاني أو اضغط «إعادة فحص الآن» — 0 توكنز)</i>",
             {"inline_keyboard": [
+                toggle_row,
                 [{"text": "🔄 إعادة فحص الآن", "callback_data": "sc:unread:rescan"}],
                 [{"text": "🔙 الرئيسية", "callback_data": "sc:nav:home"}],
             ]},
         )
 
+    total = len(items)
+    total_pages = max(1, (total + page_size - 1) // page_size)
+    cur_page = max(0, min(int(page), total_pages - 1))
+    start = cur_page * page_size
+    end = min(total, start + page_size)
+
+    mode_lbl = "غير المسجّلين (Non-Contacts)" if is_nc else "عملاء الحملات فقط"
     lines = [
-        f"<b>📬 عملاء منتظرين رد ({len(items)})</b>",
-        "<i>اضغط «ابدأ المراجعة واحد واحد» — هيحلل شات واحد فقط بالـ AI في المرة بأقل توكنز ممكنة</i>",
+        f"<b>📬 رسائل غير مقروءة / بدون رد ({total})</b>",
+        f"🔎 الفلتر: <b>{mode_lbl}</b> | صفحة <b>{cur_page + 1}/{total_pages}</b>",
+        "<i>يستبعد أصحابك وجهات الاتصال الشخصية 100% — الفحص يتم بـ 0 توكنز</i>",
         "━━━━━━━━━━━━━━━━━━",
     ]
     rows = [
-        [{"text": f"▶️ ابدأ المراجعة واحد واحد (1/{len(items)})", "callback_data": "sc:unread:open:0"}],
+        toggle_row,
+        [{"text": f"▶️ ابدأ المراجعة واحد واحد ({start + 1}/{total})", "callback_data": f"sc:unread:open:{start}"}],
     ]
-    for idx, it in enumerate(items[:8]):
-        uname = it.get("username") or it.get("display_name") or str(it.get("telegram_user_id"))
-        badge = f"({it['unread_count']} جديد)" if int(it.get("unread_count") or 0) > 0 else "(ينتظر ردك)"
+    for idx in range(start, end):
+        it = items[idx]
+        name = it.get("display_name") or it.get("username") or str(it.get("telegram_user_id"))
+        uname = it.get("username") or ""
+        src_badge = "🎯 حملة" if it.get("source_tag") == "campaign" else "📩"
+        u_cnt = int(it.get("unread_count") or 0)
+        badge = f"({u_cnt} غير مقروء)" if u_cnt > 0 else "(ينتظر ردك)"
         prev = esc(it.get("last_msg_preview", ""), 42)
-        lines.append(f"<b>{idx + 1}.</b> @{esc(uname)} <i>{badge}</i>\n   ↳ {prev}")
-        rows.append([{"text": f"🧠 مراجعة {idx + 1}: @{str(uname)[:18]}", "callback_data": f"sc:unread:open:{idx}"}])
+        u_str = f" @{esc(uname)}" if uname else ""
+        lines.append(f"<b>{idx + 1}.</b> {src_badge} <b>{esc(name, 26)}</b>{u_str} <i>{badge}</i>\n   ↳ {prev}")
+        btn_label = f"🧠 {idx + 1}: {name[:20]}" + (f" ({u_cnt})" if u_cnt > 0 else "")
+        rows.append([{"text": btn_label, "callback_data": f"sc:unread:open:{idx}"}])
+
+    nav_row = []
+    if cur_page > 0:
+        nav_row.append({"text": "⬅️ السابق", "callback_data": f"sc:unread:page:{cur_page - 1}"})
+    if cur_page + 1 < total_pages:
+        nav_row.append({"text": "التالي ➡️", "callback_data": f"sc:unread:page:{cur_page + 1}"})
+    if nav_row:
+        rows.append(nav_row)
 
     rows.append([
         {"text": "🔄 إعادة فحص", "callback_data": "sc:unread:rescan"},

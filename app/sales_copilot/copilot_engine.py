@@ -101,13 +101,16 @@ class SalesCopilotEngine:
             on_edit_text=self._handle_bot_edit_text,
             on_menu_action=self._handle_menu_action,
             on_text_input=self._handle_wizard_text,
+            on_unmatched_text=self._handle_unmatched_text,
         )
 
         self._handlers = []
         self._outbox_task: Optional[asyncio.Task] = None
+        self._scan_trigger_task: Optional[asyncio.Task] = None
         self._card_msgs_mem: Dict[int, Dict[int, int]] = {}
         self._last_sim_prompt: Dict[int, Dict[str, str]] = {}
-        self._unread_queue_mem: List[Dict[str, Any]] = []
+        self._unread_queues_mem: Dict[str, List[Dict[str, Any]]] = {}
+        self._unread_mode_by_chat: Dict[int, str] = {}
         self._unread_fb_idx: Dict[int, int] = {}
 
     def _conn(self):
@@ -185,18 +188,48 @@ class SalesCopilotEngine:
                 pass
         self._handlers = []
 
+    async def _unread_scan_trigger_loop(self) -> None:
+        """Optional Redis trigger (`copilot:unread_scan:trigger`) for live read-only diagnostics."""
+        while not self.shutdown_event.is_set():
+            try:
+                if self.redis_conn is not None and self.redis_conn.get("copilot:unread_scan:trigger"):
+                    self.redis_conn.delete("copilot:unread_scan:trigger")
+                    items_nc = await self.unread_scanner.scan_unread_leads(
+                        self.user_client, self._conn(), filter_mode="non_contacts"
+                    )
+                    self._save_unread_queue(items_nc, mode="non_contacts")
+                    items_cp = [x for x in items_nc if x.get("source_tag") == "campaign"]
+                    self._save_unread_queue(items_cp, mode="campaign_only")
+                    self.redis_conn.set(
+                        "copilot:unread_scan:result",
+                        json.dumps({"non_contacts": len(items_nc), "campaign_only": len(items_cp)}),
+                        ex=3600,
+                    )
+                    logger.info(
+                        f"UnreadLeadScanner live trigger complete: non_contacts={len(items_nc)}, campaign_only={len(items_cp)}"
+                    )
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                logger.warning(f"UnreadLeadScanner trigger error: {type(exc).__name__}: {exc}")
+            await asyncio.sleep(3)
+
     async def run_control_bot_loop(self) -> None:
         await self._ensure_main_account_authorized()
         if self._outbox_task is None or self._outbox_task.done():
             self._outbox_task = asyncio.create_task(
                 self.outbox.run_worker_loop(self.shutdown_event, self._execute_scheduled_send)
             )
+        if self._scan_trigger_task is None or self._scan_trigger_task.done():
+            self._scan_trigger_task = asyncio.create_task(self._unread_scan_trigger_loop())
         await self.control_bot.run_polling_loop(self.shutdown_event)
 
     def shutdown(self) -> None:
         self.debouncer.cancel_all()
         if self._outbox_task and not self._outbox_task.done():
             self._outbox_task.cancel()
+        if self._scan_trigger_task and not self._scan_trigger_task.done():
+            self._scan_trigger_task.cancel()
         self.unregister_handlers()
 
     # ── Scope Gate & DB Helpers ─────────────────────────────────────────────
@@ -699,42 +732,46 @@ class SalesCopilotEngine:
         )
         return text, build_home_keyboard()
 
-    def _save_unread_queue(self, items: List[Dict[str, Any]]) -> None:
-        self._unread_queue_mem = list(items)
+    def _save_unread_queue(self, items: List[Dict[str, Any]], mode: str = "non_contacts") -> None:
+        key_mode = "campaign_only" if mode == "campaign_only" else "non_contacts"
+        self._unread_queues_mem[key_mode] = list(items)
         if self.redis_conn is not None:
             try:
-                self.redis_conn.set(UNREAD_QUEUE_KEY, json.dumps(items, ensure_ascii=False), ex=7200)
+                self.redis_conn.set(f"{UNREAD_QUEUE_KEY}:{key_mode}", json.dumps(items, ensure_ascii=False), ex=1800)
             except Exception:
                 pass
 
-    def _load_unread_queue(self) -> List[Dict[str, Any]]:
-        if self._unread_queue_mem:
-            return list(self._unread_queue_mem)
+    def _load_unread_queue(self, mode: Optional[str] = None) -> List[Dict[str, Any]]:
+        key_mode = "campaign_only" if mode == "campaign_only" else "non_contacts"
+        if key_mode in self._unread_queues_mem:
+            return list(self._unread_queues_mem[key_mode])
         if self.redis_conn is not None:
             try:
-                raw = self.redis_conn.get(UNREAD_QUEUE_KEY)
+                raw = self.redis_conn.get(f"{UNREAD_QUEUE_KEY}:{key_mode}")
                 if raw:
                     s = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
                     data = json.loads(s)
                     if isinstance(data, list):
-                        self._unread_queue_mem = data
+                        self._unread_queues_mem[key_mode] = data
                         return data
             except Exception:
                 pass
         return []
 
-    def _unread_next_button(self, feedback_id: int) -> Optional[Dict[str, str]]:
+    def _unread_next_button(self, feedback_id: int, chat_id: Optional[int] = None) -> Optional[Dict[str, str]]:
         idx = self._unread_fb_idx.get(int(feedback_id))
         if idx is None:
             return None
-        q = self._load_unread_queue()
+        mode = self._unread_mode_by_chat.get(int(chat_id or 0), "non_contacts")
+        q = self._load_unread_queue(mode)
         nxt = idx + 1
         if nxt < len(q):
             return {"text": f"⏭️ التالي في غير المقروءة ({nxt + 1}/{len(q)})", "callback_data": f"sc:unread:open:{nxt}"}
         return {"text": "✅ انتهت القائمة — إعادة فحص", "callback_data": "sc:unread:rescan"}
 
     async def _open_unread_item(self, chat_id: int, idx: int, edit_msg_id: Optional[int] = None) -> None:
-        queue = self._load_unread_queue()
+        mode = self._unread_mode_by_chat.get(int(chat_id), "non_contacts")
+        queue = self._load_unread_queue(mode)
         if idx < 0 or idx >= len(queue):
             await self.control_bot.send_message(
                 "✅ <b>خلصت مراجعة كل الرسائل غير المقروءة!</b>",
@@ -869,12 +906,17 @@ class SalesCopilotEngine:
         if section == "home":
             text, kb = self._build_home_payload()
         elif section == "unread":
-            q = self._load_unread_queue()
+            mode = self._unread_mode_by_chat.get(int(chat_id), "non_contacts")
+            q = self._load_unread_queue(mode)
             if not q:
-                items = await self.unread_scanner.scan_unread_leads(self.user_client, self._conn())
-                self._save_unread_queue(items)
-                q = items
-            text, kb = render_unread_overview_screen(q)
+                items_nc = await self.unread_scanner.scan_unread_leads(
+                    self.user_client, self._conn(), filter_mode="non_contacts"
+                )
+                self._save_unread_queue(items_nc, mode="non_contacts")
+                items_cp = [x for x in items_nc if x.get("source_tag") == "campaign"]
+                self._save_unread_queue(items_cp, mode="campaign_only")
+                q = items_cp if mode == "campaign_only" else items_nc
+            text, kb = render_unread_overview_screen(q, filter_mode=mode, page=0)
         elif section == "inbox":
             text, kb = render_inbox_screen(self.learner.get_pending_cards(limit=8))
         elif section == "queue":
@@ -948,6 +990,18 @@ class SalesCopilotEngine:
     # ── Menu / Wizard / Command Handlers ────────────────────────────────────
     async def _handle_menu_action(self, chat_id: int, action_key: str) -> None:
         await self._show_section(chat_id, action_key)
+
+    async def _handle_unmatched_text(self, chat_id: int, text: str) -> None:
+        self._last_sim_prompt[chat_id] = {"text": text, "intent": self.router.route(text).intent}
+        await self.control_bot.send_message(
+            f"💬 وصلت رسالتك:\n<blockquote>{esc(text, 220)}</blockquote>\n"
+            "اختر من القائمة تحت أو جرّبها فوراً في المحاكي:",
+            reply_markup={"inline_keyboard": [
+                [{"text": "🧪 اختبرها في محاكي الذكاء", "callback_data": "sc:sim:run_last"}],
+                [{"text": "📬 غير المقروءة", "callback_data": "sc:nav:unread"}, {"text": "🏠 الرئيسية", "callback_data": "sc:nav:home"}],
+            ]},
+            chat_id=chat_id,
+        )
 
     async def _handle_wizard_text(self, chat_id: int, state: Dict[str, Any], text: str) -> None:
         mode = state.get("mode")
@@ -1023,16 +1077,32 @@ class SalesCopilotEngine:
 
         if action == "unread" and len(parts) >= 3:
             sub = parts[2]
+            mode = self._unread_mode_by_chat.get(chat_id, "non_contacts")
             if sub == "rescan":
                 if bot_msg_id:
-                    await self.control_bot.edit_message_text(bot_msg_id, "🔍 جارٍ فحص رسائل العملاء غير المقروءة (0 توكنز)...", chat_id=chat_id)
-                items = await self.unread_scanner.scan_unread_leads(self.user_client, self._conn())
-                self._save_unread_queue(items)
-                t, kb = render_unread_overview_screen(items)
+                    await self.control_bot.edit_message_text(bot_msg_id, "🔍 جارٍ فحص كل الرسائل غير المقروءة (0 توكنز — يستبعد أصحابك 100%)...", chat_id=chat_id)
+                items_nc = await self.unread_scanner.scan_unread_leads(
+                    self.user_client, self._conn(), filter_mode="non_contacts"
+                )
+                self._save_unread_queue(items_nc, mode="non_contacts")
+                items_cp = [x for x in items_nc if x.get("source_tag") == "campaign"]
+                self._save_unread_queue(items_cp, mode="campaign_only")
+                active_list = items_cp if mode == "campaign_only" else items_nc
+                t, kb = render_unread_overview_screen(active_list, filter_mode=mode, page=0)
                 if bot_msg_id:
                     await self.control_bot.edit_message_text(bot_msg_id, t, reply_markup=kb, chat_id=chat_id)
                 else:
                     await self.control_bot.send_message(t, reply_markup=kb, chat_id=chat_id)
+            elif sub == "mode" and len(parts) >= 4:
+                new_mode = "campaign_only" if parts[3] == "campaign_only" else "non_contacts"
+                self._unread_mode_by_chat[chat_id] = new_mode
+                q = self._load_unread_queue(new_mode)
+                t, kb = render_unread_overview_screen(q, filter_mode=new_mode, page=0)
+                await self.control_bot.edit_message_text(bot_msg_id, t, reply_markup=kb, chat_id=chat_id)
+            elif sub == "page" and len(parts) >= 4:
+                q = self._load_unread_queue(mode)
+                t, kb = render_unread_overview_screen(q, filter_mode=mode, page=int(parts[3]))
+                await self.control_bot.edit_message_text(bot_msg_id, t, reply_markup=kb, chat_id=chat_id)
             elif sub == "open" and len(parts) >= 4:
                 await self._open_unread_item(chat_id, int(parts[3]), edit_msg_id=bot_msg_id)
             elif sub == "skip" and len(parts) >= 4:
@@ -1075,19 +1145,25 @@ class SalesCopilotEngine:
             )
             return
 
-        if action == "sim" and len(parts) >= 3 and parts[2] == "teach":
-            sim = self._last_sim_prompt.get(chat_id)
-            if not sim:
-                self.control_bot.set_chat_state(chat_id, {"mode": "teach_q"})
-                await self.control_bot.send_message("✍️ اكتب رسالة العميل الأول:", chat_id=chat_id)
+        if action == "sim" and len(parts) >= 3:
+            if parts[2] == "run_last":
+                sim = self._last_sim_prompt.get(chat_id)
+                if sim and sim.get("text"):
+                    await self._run_simulator(chat_id, sim["text"])
                 return
-            self.control_bot.set_chat_state(chat_id, {"mode": "teach_a", "trigger_text": sim["text"], "intent": sim["intent"]})
-            await self.control_bot.send_message(
-                f"✍️ اكتب ردك المثالي للرسالة:\n<blockquote>{esc(sim['text'], 250)}</blockquote>",
-                reply_markup={"inline_keyboard": [[{"text": "❌ إلغاء", "callback_data": "sc:cancel"}]]},
-                chat_id=chat_id,
-            )
-            return
+            if parts[2] == "teach":
+                sim = self._last_sim_prompt.get(chat_id)
+                if not sim:
+                    self.control_bot.set_chat_state(chat_id, {"mode": "teach_q"})
+                    await self.control_bot.send_message("✍️ اكتب رسالة العميل الأول:", chat_id=chat_id)
+                    return
+                self.control_bot.set_chat_state(chat_id, {"mode": "teach_a", "trigger_text": sim["text"], "intent": sim["intent"]})
+                await self.control_bot.send_message(
+                    f"✍️ اكتب ردك المثالي للرسالة:\n<blockquote>{esc(sim['text'], 250)}</blockquote>",
+                    reply_markup={"inline_keyboard": [[{"text": "❌ إلغاء", "callback_data": "sc:cancel"}]]},
+                    chat_id=chat_id,
+                )
+                return
 
         # Learning Center actions
         if action == "learn" and len(parts) >= 3:
@@ -1296,7 +1372,7 @@ class SalesCopilotEngine:
             suffix = " · 🟡 DRY_RUN (تجريبي)" if dry_run else " · 🟢 LIVE"
             pin_note = " + 📌 تثبيت" if should_pin else ""
             eta_txt = format_eta(q_info["eta_seconds"])
-            next_btn = self._unread_next_button(feedback_id) or {"text": "⏭️ العميل التالي", "callback_data": "sc:inbox:next"}
+            next_btn = self._unread_next_button(feedback_id, chat_id) or {"text": "⏭️ العميل التالي", "callback_data": "sc:inbox:next"}
             await self.control_bot.sync_card_messages(
                 card_msgs,
                 f"🗓️ <b>تمت الجدولة في الطابور (#{q_info['queue_position']} — خلال {eta_txt})</b>{pin_note}{suffix}\n"
@@ -1319,7 +1395,7 @@ class SalesCopilotEngine:
 
         if action == "reject":
             self.learner.resolve_card(feedback_id, decision="rejected")
-            nb = self._unread_next_button(feedback_id)
+            nb = self._unread_next_button(feedback_id, chat_id)
             kb = {"inline_keyboard": [[nb]]} if nb else None
             await self.control_bot.sync_card_messages(card_msgs, "❌ <i>تم رفض الاقتراحات.</i>", reply_markup=kb)
             return
@@ -1328,7 +1404,7 @@ class SalesCopilotEngine:
             self.update_conversation(conv["id"], mode="paused_human")
             self.debouncer.cancel(conv["id"])
             self.learner.resolve_card(feedback_id, decision="takeover")
-            nb = self._unread_next_button(feedback_id)
+            nb = self._unread_next_button(feedback_id, chat_id)
             kb = {"inline_keyboard": [[nb]]} if nb else None
             await self.control_bot.sync_card_messages(card_msgs, "✋ <i>تم تحويل المحادثة للاستلام اليدوي.</i>", reply_markup=kb)
             return
@@ -1374,7 +1450,7 @@ class SalesCopilotEngine:
         dry_run = is_copilot_dry_run(self.redis_conn)
         suffix = " · 🟡 DRY_RUN" if dry_run else " · 🟢 LIVE"
         eta_txt = format_eta(q_info["eta_seconds"])
-        next_btn = self._unread_next_button(feedback_id) or {"text": "⏭️ العميل التالي", "callback_data": "sc:inbox:next"}
+        next_btn = self._unread_next_button(feedback_id, chat_id) or {"text": "⏭️ العميل التالي", "callback_data": "sc:inbox:next"}
         await self.control_bot.sync_card_messages(
             card_msgs,
             f"🎓🗓️ <b>تم حفظ تصحيحك وجدولته (#{q_info['queue_position']} — خلال {eta_txt})</b>{suffix}\n"

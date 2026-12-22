@@ -1,9 +1,13 @@
 """
 app/sales_copilot/unread_scanner.py
-Strictly read-only Unread / Unreplied Lead Dialog Scanner.
-- Filters ONLY verified campaign_logs / lead_conversations leads (100% ignores personal chats).
+Strictly read-only Unread / Unreplied Business Chat Scanner.
+- Scans ALL non-archived dialogs cleanly via iter_dialogs(archived=False) (never truncated at 200!).
+- Default filter_mode='non_contacts' matches Tamer's exact Non-Contacts (~73) unread folder while
+  100% EXCLUDING personal saved Contacts (unless explicitly in campaign_logs/lead_conversations),
+  bots, self, deleted accounts, and Telegram service notifications (777000).
+- filter_mode='campaign_only' limits strictly to verified campaign_logs/lead_conversations leads.
 - NEVER marks messages read, NEVER calls GetHistory during list scanning (0 LLM tokens!).
-- Fetches strictly last 5 messages + pinned message lazily when Tamer opens 1 lead.
+- Fetches strictly last 5 messages + pinned message lazily when Tamer opens 1 specific lead.
 """
 
 import logging
@@ -30,8 +34,8 @@ class UnreadLeadScanner:
         db_conn,
     ) -> Tuple[Dict[int, Dict[str, Any]], Dict[str, Dict[str, Any]], Set[int]]:
         """
-        Return (by_tg_id, by_username_lower, excluded_conv_ids).
-        Excludes CLOSED_WON, DECLINED, and conversations with already-queued scheduled sends.
+        Return (by_tg_id, by_username_lower, excluded_ids).
+        Excludes CLOSED_WON, DECLINED, and chats with already-queued scheduled sends.
         """
         by_id: Dict[int, Dict[str, Any]] = {}
         by_user: Dict[str, Dict[str, Any]] = {}
@@ -48,8 +52,7 @@ class UnreadLeadScanner:
                 FROM campaign_logs cl
                 JOIN leads l ON cl.lead_id = l.id
                 WHERE cl.status = 'sent'
-                  AND cl.auto_reply_sent = TRUE
-                  AND (cl.auto_reply_sent_at IS NULL OR cl.auto_reply_sent_at <= NOW() - INTERVAL '30 seconds');
+                  AND cl.auto_reply_sent = TRUE;
                 """
             )
             for r in cur.fetchall():
@@ -61,7 +64,7 @@ class UnreadLeadScanner:
                 if uname:
                     by_user[uname] = d
 
-            # 2. Existing lead_conversations (includes /enroll + tracks terminal/paused exclusions)
+            # 2. Existing lead_conversations (includes /enroll + terminal exclusions)
             cur.execute(
                 """
                 SELECT lc.id AS conv_id, lc.lead_id, lc.telegram_user_id,
@@ -111,17 +114,35 @@ class UnreadLeadScanner:
         self,
         user_client,
         db_conn,
-        limit_dialogs: int = 200,
+        filter_mode: str = "non_contacts",
+        limit_dialogs: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
-        """Scan Telegram dialogs read-only (1–2 RPC calls, 0 LLM tokens) and return unreplied leads."""
+        """
+        Scan non-archived dialogs read-only (0 LLM tokens).
+        - filter_mode='non_contacts': ALL unread private Non-Contacts + unread/unreplied campaign leads
+          (100% excludes personal saved Contacts unless they are campaign leads!).
+        - filter_mode='campaign_only': ONLY verified campaign_logs/lead_conversations leads.
+        """
         if not user_client or db_conn is None:
             return []
 
         by_id, by_user, excluded_ids = self.load_eligible_leads_map(db_conn)
-        if not by_id and not by_user:
+        if filter_mode == "campaign_only" and not by_id and not by_user:
             return []
 
-        dialogs = await user_client.get_dialogs(limit=limit_dialogs)
+        # Use iter_dialogs(archived=False) when available (real Telethon paginates ALL dialogs!).
+        # Fallback to get_dialogs() for simple unit test fakes.
+        dialogs: List[Any] = []
+        if hasattr(user_client, "iter_dialogs"):
+            try:
+                async for dlg in user_client.iter_dialogs(limit=limit_dialogs, archived=False):
+                    dialogs.append(dlg)
+            except TypeError:
+                async for dlg in user_client.iter_dialogs(limit=limit_dialogs):
+                    dialogs.append(dlg)
+        else:
+            dialogs = await user_client.get_dialogs(limit=limit_dialogs or 500)
+
         results: List[Dict[str, Any]] = []
         seen_ids: Set[int] = set()
 
@@ -129,22 +150,36 @@ class UnreadLeadScanner:
             if not getattr(dlg, "is_user", False):
                 continue
             entity = getattr(dlg, "entity", None)
-            if not entity or getattr(entity, "bot", False):
+            if not entity:
                 continue
+            if getattr(entity, "bot", False) or getattr(entity, "is_self", False) or getattr(entity, "deleted", False):
+                continue
+
             tg_id = int(getattr(entity, "id", 0) or 0)
-            if not tg_id or tg_id in seen_ids or tg_id in excluded_ids:
+            if not tg_id or tg_id == 777000 or tg_id in seen_ids or tg_id in excluded_ids:
                 continue
 
             uname = str(getattr(entity, "username", "") or "").strip().lstrip("@").lower()
             meta = by_id.get(tg_id) or (by_user.get(uname) if uname else None)
-            if meta is None:
-                continue  # Strict scope gate: personal chat skipped 100%
+            is_campaign_lead = meta is not None
+            is_saved_contact = bool(getattr(entity, "contact", False))
 
             unread_cnt = int(getattr(dlg, "unread_count", 0) or 0)
             top_msg = getattr(dlg, "message", None)
             is_incoming_last = top_msg is not None and not getattr(top_msg, "out", False)
-            if unread_cnt <= 0 and not is_incoming_last:
-                continue
+
+            if filter_mode == "campaign_only":
+                if not is_campaign_lead:
+                    continue
+                if unread_cnt <= 0 and not is_incoming_last:
+                    continue
+            else:
+                # non_contacts default: NEVER touch saved personal Contacts unless they are a campaign lead!
+                if is_saved_contact and not is_campaign_lead:
+                    continue
+                # Include ALL truly unread Non-Contacts OR campaign leads waiting for reply
+                if unread_cnt <= 0 and not (is_campaign_lead and is_incoming_last):
+                    continue
 
             preview = str(getattr(top_msg, "message", "") or "").strip().replace("\n", " ")[:90]
             if not preview and getattr(top_msg, "voice", None):
@@ -153,6 +188,9 @@ class UnreadLeadScanner:
                 preview = "📷 صورة"
 
             dt = getattr(top_msg, "date", None)
+            ts_iso = dt.isoformat() if dt is not None and hasattr(dt, "isoformat") else ""
+            ts_epoch = float(dt.timestamp()) if dt is not None and hasattr(dt, "timestamp") else 0.0
+
             display_name = " ".join(
                 p for p in [getattr(entity, "first_name", "") or "", getattr(entity, "last_name", "") or ""] if p
             ).strip()
@@ -160,16 +198,20 @@ class UnreadLeadScanner:
             seen_ids.add(tg_id)
             results.append({
                 "telegram_user_id": tg_id,
-                "username": getattr(entity, "username", "") or meta.get("contact_username") or "",
-                "display_name": display_name or (meta.get("contact_username") or str(tg_id)),
+                "username": getattr(entity, "username", "") or (meta.get("contact_username") if meta else "") or "",
+                "display_name": display_name or (meta.get("contact_username") if meta else "") or str(tg_id),
                 "unread_count": unread_cnt,
                 "last_msg_preview": preview or "(رسالة غير نصية)",
-                "last_msg_ts": dt.isoformat() if dt is not None and hasattr(dt, "isoformat") else "",
-                "lead_id": str(meta.get("lead_id")) if meta.get("lead_id") else None,
-                "campaign_log_id": str(meta.get("campaign_log_id")) if meta.get("campaign_log_id") else None,
-                "channel_username": meta.get("channel_username") or "",
+                "last_msg_ts": ts_iso,
+                "last_msg_epoch": ts_epoch,
+                "source_tag": "campaign" if is_campaign_lead else "non_contact",
+                "lead_id": str(meta.get("lead_id")) if meta and meta.get("lead_id") else None,
+                "campaign_log_id": str(meta.get("campaign_log_id")) if meta and meta.get("campaign_log_id") else None,
+                "channel_username": (meta.get("channel_username") if meta else "") or "",
             })
 
+        # Sort newest truly-unread chats first!
+        results.sort(key=lambda r: (1 if int(r.get("unread_count") or 0) > 0 else 0, float(r.get("last_msg_epoch") or 0.0)), reverse=True)
         return results
 
     async def fetch_single_lead_context(

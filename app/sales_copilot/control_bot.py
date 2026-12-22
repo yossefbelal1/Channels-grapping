@@ -18,6 +18,7 @@ from app.sales_copilot.bot_ui import (
     MENU_BUTTON_MAP,
     build_suggestion_keyboard,
     render_suggestion_card,
+    resolve_menu_action,
 )
 
 # Prevent Telegram Bot API token URLs from leaking into Docker logs
@@ -113,6 +114,7 @@ class CopilotControlBot:
         on_edit_text: Optional[Callable[[int, str], Awaitable[None]]] = None,
         on_menu_action: Optional[Callable[[int, str], Awaitable[None]]] = None,
         on_text_input: Optional[Callable[[int, Dict[str, Any], str], Awaitable[None]]] = None,
+        on_unmatched_text: Optional[Callable[[int, str], Awaitable[None]]] = None,
     ):
         self.token = (token if token is not None else os.getenv("COPILOT_BOT_TOKEN", "")).strip()
         self.owner_ids: List[int] = _parse_owner_ids(owner_id=owner_id, owner_ids=owner_ids)
@@ -122,6 +124,7 @@ class CopilotControlBot:
         self.on_edit_text = on_edit_text
         self.on_menu_action = on_menu_action
         self.on_text_input = on_text_input
+        self.on_unmatched_text = on_unmatched_text
 
         self._api_base = f"https://api.telegram.org/bot{self.token}" if self.token else ""
         self._offset = 0
@@ -221,11 +224,13 @@ class CopilotControlBot:
             if not text:
                 return True
 
-            # 1. Persistent bottom Reply Keyboard buttons
-            if text in MENU_BUTTON_MAP:
+            # 1. Persistent bottom Reply Keyboard buttons (iOS variation-selector & legacy safe!)
+            menu_action = resolve_menu_action(text)
+            if menu_action:
+                logger.info(f"[BOT] chat={chat_id} menu={menu_action}")
                 self.set_chat_state(chat_id, None)
                 if self.on_menu_action:
-                    await self.on_menu_action(chat_id, MENU_BUTTON_MAP[text])
+                    await self.on_menu_action(chat_id, menu_action)
                 return True
 
             # 2. Slash commands
@@ -234,6 +239,7 @@ class CopilotControlBot:
                 parts = text.split(maxsplit=1)
                 cmd = parts[0].lower().split("@")[0]
                 arg = parts[1].strip() if len(parts) > 1 else ""
+                logger.info(f"[BOT] chat={chat_id} cmd={cmd}")
                 if self.on_command:
                     try:
                         reply = await self.on_command(cmd, arg, chat_id)
@@ -246,6 +252,7 @@ class CopilotControlBot:
             # 3. Per-chat interactive wizard state (teach, simulate, edit, enroll, pin)
             state = self._chat_states.pop(chat_id, None)
             if state is not None:
+                logger.info(f"[BOT] chat={chat_id} wizard={state.get('mode')}")
                 if state.get("mode") == "edit_card" and self.on_edit_text and not self.on_text_input:
                     await self.on_edit_text(int(state["feedback_id"]), text)
                     return True
@@ -263,6 +270,10 @@ class CopilotControlBot:
                 await self.on_edit_text(fid, text)
                 return True
 
+            # 5. Zero-silence fallback for unmatched plain text
+            logger.info(f"[BOT] chat={chat_id} unmatched_text_len={len(text)}")
+            if self.on_unmatched_text:
+                await self.on_unmatched_text(chat_id, text)
             return True
 
         return False

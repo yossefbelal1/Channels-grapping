@@ -574,9 +574,62 @@ class TestCopilotE2EWorkflow(unittest.IsolatedAsyncioTestCase):
             SimpleNamespace(is_user=True, unread_count=2, entity=SimpleNamespace(id=101, username="lead_one", bot=False, first_name="One"), message=SimpleNamespace(out=False, message="بكام الخارجي؟", voice=None, photo=None, date=None)),
             SimpleNamespace(is_user=True, unread_count=0, entity=SimpleNamespace(id=202, username="lead_two", bot=False, first_name="Two"), message=SimpleNamespace(out=False, message="مهتم بالتجربة", voice=None, photo=None, date=None)),
         ]
-        self.engine.user_client.get_dialogs = AsyncMock(return_value=fake_dialogs)
-        found = await scanner.scan_unread_leads(self.engine.user_client, self.conn)
+        self.engine.user_client = SimpleNamespace(get_dialogs=AsyncMock(return_value=fake_dialogs))
+        found = await scanner.scan_unread_leads(self.engine.user_client, self.conn, filter_mode="campaign_only")
         self.assertEqual([f["username"] for f in found], ["lead_one", "lead_two"])
+
+    async def test_ios_emoji_stripped_buttons_and_unmatched_text_fallback(self):
+        from app.sales_copilot.bot_ui import resolve_menu_action
+
+        # iPhone strips \ufe0f from emojis
+        self.assertEqual(resolve_menu_action("⚙ الإعدادات"), "settings")
+        self.assertEqual(resolve_menu_action("🗓 الطابور المجدول"), "queue")
+        self.assertEqual(resolve_menu_action("📊 الإحصائيات"), "stats")
+        self.assertEqual(resolve_menu_action("🧪 اختبار الذكاء"), "test")
+        self.assertEqual(resolve_menu_action("📬 غير المقروءة"), "unread")
+        self.assertEqual(resolve_menu_action("الاعدادات"), "settings")
+        self.assertIsNone(resolve_menu_action("مرحبا كيف حالك"))
+
+        # Plain text outside wizard MUST produce a visible reply (never silent!)
+        self.sent_msgs.clear()
+        await self.engine.control_bot.handle_update(
+            {"message": {"from": {"id": 5626871252}, "chat": {"id": 5626871252}, "text": "السعر كام؟"}}
+        )
+        self.assertEqual(len(self.sent_msgs), 1)
+        self.assertIn("وصلت رسالتك", self.sent_msgs[0]["text"])
+        self.assertIn("اختبرها في محاكي الذكاء", str(self.sent_msgs[0]["kb"]))
+
+    async def test_non_contacts_unread_excludes_saved_contacts_and_sorts_newest(self):
+        import datetime
+        from app.sales_copilot.unread_scanner import UnreadLeadScanner
+
+        scanner = UnreadLeadScanner()
+        scanner.load_eligible_leads_map = MagicMock(return_value=({}, {}, set()))
+        t_old = datetime.datetime(2026, 12, 20, 10, 0)
+        t_new = datetime.datetime(2026, 12, 22, 15, 0)
+
+        fake_dialogs = [
+            # Saved personal contact -> MUST BE EXCLUDED 100%!
+            SimpleNamespace(is_user=True, unread_count=9, entity=SimpleNamespace(id=1, username="brother", bot=False, is_self=False, deleted=False, contact=True, first_name="My", last_name="Brother"), message=SimpleNamespace(out=False, message="تعالى", voice=None, photo=None, date=t_new)),
+            # Bot -> EXCLUDED
+            SimpleNamespace(is_user=True, unread_count=1, entity=SimpleNamespace(id=2, username="somebot", bot=True, is_self=False, deleted=False, contact=False, first_name="Bot", last_name=""), message=SimpleNamespace(out=False, message="hi", voice=None, photo=None, date=t_new)),
+            # Telegram 777000 -> EXCLUDED
+            SimpleNamespace(is_user=True, unread_count=1, entity=SimpleNamespace(id=777000, username="tg", bot=False, is_self=False, deleted=False, contact=False, first_name="Telegram", last_name=""), message=SimpleNamespace(out=False, message="code", voice=None, photo=None, date=t_new)),
+            # Non-contact older
+            SimpleNamespace(is_user=True, unread_count=1, entity=SimpleNamespace(id=10, username="old_lead", bot=False, is_self=False, deleted=False, contact=False, first_name="Mode", last_name=""), message=SimpleNamespace(out=False, message="المجموع 623", voice=None, photo=None, date=t_old)),
+            # Non-contact newest
+            SimpleNamespace(is_user=True, unread_count=2, entity=SimpleNamespace(id=20, username="farouk_a", bot=False, is_self=False, deleted=False, contact=False, first_name="Farouk", last_name="a"), message=SimpleNamespace(out=False, message="معايا قناتين", voice=None, photo=None, date=t_new)),
+        ]
+
+        async def _iter(limit=None, archived=False):
+            for d in fake_dialogs:
+                yield d
+
+        client = MagicMock()
+        client.iter_dialogs = _iter
+        found = await scanner.scan_unread_leads(client, self.conn, filter_mode="non_contacts")
+        self.assertEqual([x["username"] for x in found], ["farouk_a", "old_lead"])
+        self.assertTrue(all(x["source_tag"] == "non_contact" for x in found))
 
 
 if __name__ == "__main__":
