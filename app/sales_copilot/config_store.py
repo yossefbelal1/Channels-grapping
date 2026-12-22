@@ -20,6 +20,7 @@ class CopilotConfigStore:
         self.config_dir = Path(config_dir) if config_dir else _DEFAULT_CONFIG_DIR
         self.playbook: Dict[str, Any] = {}
         self.persona_md: str = ""
+        self.skill_md: str = ""
         self.golden_examples: List[Dict[str, Any]] = []
         self.reload()
 
@@ -27,6 +28,7 @@ class CopilotConfigStore:
         """Reload JSON/Markdown files + .env template references safely."""
         playbook_path = self.config_dir / "sales_playbook.json"
         persona_path = self.config_dir / "persona_style_guide.md"
+        skill_path = self.config_dir / "tamer_sales_skill.md"
         golden_path = self.config_dir / "golden_examples.json"
 
         if playbook_path.exists():
@@ -46,6 +48,15 @@ class CopilotConfigStore:
                 self.persona_md = ""
         else:
             self.persona_md = ""
+
+        if skill_path.exists():
+            try:
+                self.skill_md = skill_path.read_text(encoding="utf-8")
+            except Exception as exc:
+                logger.warning(f"CopilotConfigStore: Failed to load tamer_sales_skill.md: {exc}")
+                self.skill_md = self.persona_md
+        else:
+            self.skill_md = self.persona_md
 
         if golden_path.exists():
             try:
@@ -67,6 +78,7 @@ class CopilotConfigStore:
             "templates_count": len(self.playbook.get("verbatim_pinned_templates", {})),
             "golden_count": len(self.golden_examples),
             "persona_chars": len(self.persona_md),
+            "skill_chars": len(self.skill_md),
         }
 
     def get_template(self, key: str) -> str:

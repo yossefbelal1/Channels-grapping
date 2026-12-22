@@ -239,10 +239,14 @@ class GeminiSalesBrain:
         lead_channel = lead_meta.get("channel_username")
         lead_name = lead_meta.get("lead_name")
 
+        skill_md = (getattr(self.config_store, "skill_md", "") or "").strip() if self.config_store else ""
+        skill_block = f"\n\n--- ملف مهارة تامر (Skill MD) ---\n{skill_md}\n" if skill_md else ""
         system_instruction = (
             "أنت مساعد مبيعات تامر (مدير إعلانات وتبادل قنوات فوركس).\n"
+            "اكتب ردوداً بشرية طبيعية قصيرة (1–3 سطور) مخصّصة لسياق المحادثة — ممنوع نسخ القوالب حرفياً بشكل آلي.\n"
             f"{decision.style_prompt}\n"
-            f"{decision.playbook_snippet}\n"
+            f"{decision.playbook_snippet}"
+            f"{skill_block}\n"
             "قواعد صارمة:\n"
             "- ممنوع كتابة أي عنوان محفظة أو Pay ID (استخدم action_tag فقط).\n"
             "- ممنوع كسر الأرضية: 30$ للتبادل، 50$ للخارجي، 520 جنيه/أسبوع كحد أدنى للأسبوعي.\n"
@@ -346,29 +350,12 @@ class GeminiSalesBrain:
         saved_instructions: Optional[List[str]] = None,
         turn_instruction: Optional[str] = None,
     ) -> BrainOutput:
-        # Zero-Token Layer 0 short-circuit (bypassed when force_ai=True or turn_instruction is provided)
-        if decision.route_mode == "zero_token" and not force_ai and not turn_instruction:
-            raw = self.router.build_zero_token_output(decision)
-            learned_reply = self._pick_matching_learned_reply(
-                intent=decision.intent,
-                latest_lead_message=latest_lead_message,
-                recent_corrections=recent_corrections,
-            )
-            if learned_reply:
-                opts = [{"text": learned_reply, "action_tag": "NONE", "should_pin": False}]
-                for existing in raw.get("options", []):
-                    if existing.get("text", "").strip() != learned_reply.strip():
-                        opts.append(existing)
-                    if len(opts) >= 3:
-                        break
-                raw["options"] = opts[:3]
-                raw["coach_tip"] = f"🎓 (متعلّم منك) {raw.get('coach_tip', '')}".strip()
-            return self._dict_to_output(raw, current_stage)
-
+        # 100% AI-First: always call Gemini when API key is configured.
+        # Canned templates are strictly an emergency offline fallback.
         api_key = os.getenv("GEMINI_API_KEY", "").strip()
         if not api_key:
             raw = self.router.build_zero_token_output(
-                decision, note_prefix="(بدون GEMINI_API_KEY — قالب جاهز)"
+                decision, note_prefix="(بدون GEMINI_API_KEY — رد طوارئ)"
             )
             return self._dict_to_output(raw, current_stage)
 
@@ -417,9 +404,9 @@ class GeminiSalesBrain:
                 estimated_cost_usd=estimate_cost(used_model, in_tok, cached_tok, out_tok),
             )
         except Exception as exc:
-            logger.warning(f"GeminiSalesBrain failed ({exc}); falling back to zero-token templates.")
+            logger.warning(f"GeminiSalesBrain failed ({exc}); falling back to emergency offline reply.")
             raw = self.router.build_zero_token_output(
-                decision, note_prefix="(تعذر الاتصال بـ Gemini — قالب جاهز)"
+                decision, note_prefix="(تعذر الاتصال بـ Gemini — رد طوارئ)"
             )
             return self._dict_to_output(raw, current_stage)
 

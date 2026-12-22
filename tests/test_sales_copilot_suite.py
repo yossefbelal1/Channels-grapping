@@ -74,6 +74,11 @@ class TestConfigAndPlaybook(unittest.TestCase):
 
         info = store.reload()
         self.assertGreaterEqual(info["templates_count"], 5)
+        self.assertGreater(len(store.skill_md), 400)
+        self.assertIn("520", store.skill_md)
+        self.assertIn("30$", store.skill_md)
+        self.assertIn("AutoTele", store.skill_md)
+        self.assertGreater(info["skill_chars"], 400)
 
 
 class TestLanguageAndIntentRouter(unittest.TestCase):
@@ -97,7 +102,9 @@ class TestLanguageAndIntentRouter(unittest.TestCase):
         ]:
             d = self.router.route(msg)
             self.assertEqual(d.intent, expected_intent)
-            self.assertEqual(d.route_mode, "zero_token")
+            self.assertEqual(d.route_mode, "llm_low")
+            self.assertEqual(d.thinking_level, "low")
+            # Emergency offline fallback remains intact
             out = self.router.build_zero_token_output(d)
             self.assertEqual(len(out["options"]), 3)
             self.assertEqual(out["input_tokens"], 0)
@@ -191,7 +198,7 @@ class TestPIIScrubberAndBrain(unittest.IsolatedAsyncioTestCase):
         brain = GeminiSalesBrain(config_store=store)
         decision = brain.router.route("السعر غالي عليا")
         msgs = [{"sender_role": "lead", "content_text": f"msg_{i}"} for i in range(1, 10)]
-        _, prompt, _ = brain.build_prompt(
+        sys_inst, prompt, _ = brain.build_prompt(
             decision=decision,
             current_stage="PRICE_NEGOTIATION",
             latest_lead_message="السعر غالي",
@@ -200,6 +207,8 @@ class TestPIIScrubberAndBrain(unittest.IsolatedAsyncioTestCase):
             summary_notes="عميل فوركس مهتم بالتبادل.",
             recent_corrections=[{"trigger_message_text": "غالي", "final_sent_text": "ممكن أسبوع 520 جنيه"}],
         )
+        self.assertIn("Skill MD", sys_inst)
+        self.assertIn("ممنوع نسخ القوالب", sys_inst)
         self.assertNotIn("msg_1", prompt)
         self.assertNotIn("msg_4", prompt)
         self.assertIn("msg_5", prompt)

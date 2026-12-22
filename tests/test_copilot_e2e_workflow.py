@@ -378,37 +378,59 @@ class TestCopilotE2EWorkflow(unittest.IsolatedAsyncioTestCase):
 
     async def test_exact_screenshot_flow_simulate_teach_resimulate(self):
         bot = self.engine.control_bot
-        # 1. Start simulator via /test command (also available from Home inline menu)
-        await bot.handle_update({"message": {"from": {"id": 378431580}, "chat": {"id": 378431580}, "text": "/test"}})
-        self.assertEqual(bot.get_chat_state(378431580)["mode"], "simulate")
+        captured_prompts = []
 
-        # 2. Simulate "لا شكرا مش مهتم"
-        await bot.handle_update({"message": {"from": {"id": 378431580}, "chat": {"id": 378431580}, "text": "لا شكرا مش مهتم"}})
-        self.assertIn("DECLINE_FIRM", self.sent_msgs[-1]["text"])
+        async def _fake_gemini(api_key, system_instruction, user_prompt, thinking_level, model_name=None):
+            captured_prompts.append(user_prompt)
+            return (
+                {
+                    "detected_intent": "DECLINE_FIRM",
+                    "suggested_stage": "DECLINED",
+                    "updated_summary": "العميل غير مهتم حالياً",
+                    "coach_tip": "افتح باب تجربة سريعة بلطف",
+                    "option_1": {"text": "طيب حضرتك اتعاملت مع تبادل قبل كدة؟ عندنا تجربة مجانية أسبوع 🤝", "action_tag": "NONE", "should_pin": False},
+                    "option_2": {"text": "ولا يهمك يغالي، تحت أمرك في أي وقت ❤️", "action_tag": "MARK_DECLINED", "should_pin": False},
+                    "option_3": {"text": "بالتوفيق لقناتك ولو احتجتني أنا موجود 🤝", "action_tag": "MARK_DECLINED", "should_pin": False},
+                },
+                900,
+                0,
+                180,
+            )
 
-        # 3. Tap [✏️ علّمه رد أحسن]
-        await bot.handle_update({
-            "callback_query": {
-                "id": "c1",
-                "from": {"id": 378431580},
-                "data": "sc:sim:teach",
-                "message": {"message_id": 1, "chat": {"id": 378431580}},
-            }
-        })
-        self.assertEqual(bot.get_chat_state(378431580)["mode"], "teach_a")
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "AQ.fake"}), patch.object(
+            self.engine.brain, "_call_gemini", side_effect=_fake_gemini
+        ):
+            # 1. Start simulator via /test command
+            await bot.handle_update({"message": {"from": {"id": 378431580}, "chat": {"id": 378431580}, "text": "/test"}})
+            self.assertEqual(bot.get_chat_state(378431580)["mode"], "simulate")
 
-        # 4. Submit ideal reply -> MUST save cleanly & confirm in Telegram!
-        ideal = "طيب حضرتك اتعاملت مع تبادل قبل كدة؟ لو حابب تاخد فكرة عندنا عرض مجاني للتجربة"
-        await bot.handle_update({"message": {"from": {"id": 378431580}, "chat": {"id": 378431580}, "text": ideal}})
-        self.assertIn("تم الحفظ بنجاح", self.sent_msgs[-1]["text"])
-        self.assertEqual(len(self.conn.feedback), 1)
+            # 2. Simulate "لا شكرا مش مهتم" -> MUST call real AI (not canned template)
+            await bot.handle_update({"message": {"from": {"id": 378431580}, "chat": {"id": 378431580}, "text": "لا شكرا مش مهتم"}})
+            self.assertIn("DECLINE_FIRM", self.sent_msgs[-1]["text"])
+            self.assertIn("gemini-3.5-flash-lite", self.sent_msgs[-1]["text"])
 
-        # 5. Re-simulate same message -> Option 1 MUST promote Tamer's taught reply!
-        await bot.handle_update({"message": {"from": {"id": 378431580}, "chat": {"id": 378431580}, "text": "/test"}})
-        await bot.handle_update({"message": {"from": {"id": 378431580}, "chat": {"id": 378431580}, "text": "لا شكرا مش مهتم"}})
-        res_txt = self.sent_msgs[-1]["text"]
-        self.assertIn("متعلّم منك", res_txt)
-        self.assertIn("طيب حضرتك اتعاملت مع تبادل قبل كدة", res_txt)
+            # 3. Tap [✏️ علّمه رد أحسن]
+            await bot.handle_update({
+                "callback_query": {
+                    "id": "c1",
+                    "from": {"id": 378431580},
+                    "data": "sc:sim:teach",
+                    "message": {"message_id": 1, "chat": {"id": 378431580}},
+                }
+            })
+            self.assertEqual(bot.get_chat_state(378431580)["mode"], "teach_a")
+
+            # 4. Submit ideal reply -> MUST save cleanly & confirm in Telegram!
+            ideal = "طيب حضرتك اتعاملت مع تبادل قبل كدة؟ لو حابب تاخد فكرة عندنا عرض مجاني للتجربة"
+            await bot.handle_update({"message": {"from": {"id": 378431580}, "chat": {"id": 378431580}, "text": ideal}})
+            self.assertIn("تم الحفظ بنجاح", self.sent_msgs[-1]["text"])
+            self.assertEqual(len(self.conn.feedback), 1)
+
+            # 5. Re-simulate same message -> Gemini prompt MUST receive Tamer's taught edit!
+            await bot.handle_update({"message": {"from": {"id": 378431580}, "chat": {"id": 378431580}, "text": "/test"}})
+            await bot.handle_update({"message": {"from": {"id": 378431580}, "chat": {"id": 378431580}, "text": "لا شكرا مش مهتم"}})
+            self.assertIn("طيب حضرتك اتعاملت مع تبادل قبل كدة", captured_prompts[-1])
+            self.assertIn("طيب حضرتك اتعاملت مع تبادل قبل كدة", self.sent_msgs[-1]["text"])
 
     async def test_all_commands_menus_and_chat_management(self):
         bot = self.engine.control_bot
@@ -519,8 +541,8 @@ class TestCopilotE2EWorkflow(unittest.IsolatedAsyncioTestCase):
 
     async def test_gemini_force_ai_and_automatic_failover(self):
         brain = self.engine.brain
-        decision = brain.router.route("تمام")  # Normally zero_token!
-        self.assertEqual(decision.route_mode, "zero_token")
+        decision = brain.router.route("تمام")  # 100% AI mode: routes to llm_low!
+        self.assertEqual(decision.route_mode, "llm_low")
 
         calls = []
 

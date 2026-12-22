@@ -202,7 +202,7 @@ def render_home_screen(
         f"• <b>الموديل:</b> <code>{esc(model)}</code>\n"
         "━━━━━━━━━━━━━━━━━━\n"
         f"📥 معلّق: <b>{pending}</b>  |  🗓️ مجدول: <b>{queued_count}</b>  |  💬 محادثات: <b>{active_chats}</b>\n"
-        f"🎓 متعلَّم: <b>{edits}</b>  |  ⚡ 0-توكن: <b>{zero_tok}/{total_cards}</b>\n"
+        f"🎓 متعلَّم: <b>{edits}</b>  |  🧠 وضع الرد: <b>100% AI</b> ({total_cards} بطاقة)\n"
         f"🎯 نسبة القبول: <code>{progress_bar(acc)}</code> <b>{acc:.1f}%</b>\n"
         "\nاختار القسم من القائمة تحت أو من الأزرار:"
     )
@@ -534,7 +534,7 @@ def render_learning_center_screen(stats: Dict[str, Any], recent_edits: List[Dict
         f"🎯 <b>دقة أسلوبك:</b> <code>{progress_bar(acc)}</code> <b>{acc:.1f}%</b>",
         f"📌 <b>الحالة:</b> {ready}",
         f"📚 <b>إجمالي التصحيحات والأمثلة المتعلَّمة:</b> {total_edits_db}",
-        f"⚡ <b>ردود 0-توكن:</b> {zero_tok} من {total_cards}",
+        f"🧠 <b>وضع التوليد:</b> <b>100% AI عبر Skill MD</b> ({total_cards} بطاقة)",
     ]
     if recent_edits:
         lines.append("\n<b>آخر ما تعلّمه منك:</b>")
@@ -550,7 +550,7 @@ def render_learning_center_screen(stats: Dict[str, Any], recent_edits: List[Dict
         ],
         [
             {"text": f"📚 التوجيهات والتصحيحات ({total_edits_db})", "callback_data": "sc:learn:edits"},
-            {"text": "📋 قوالبي الـ 5", "callback_data": "sc:learn:templates"},
+            {"text": "📄 ملف مهارة الـ AI", "callback_data": "sc:learn:templates"},
         ],
         [
             {"text": "🧠 تقرير التحليل", "callback_data": "sc:learn:distill"},
@@ -591,20 +591,16 @@ def render_edits_list_screen(edits: List[Dict[str, Any]]) -> tuple:
 
 
 def render_templates_screen(config_store) -> tuple:
-    templates = (config_store.playbook.get("verbatim_pinned_templates") or {}) if config_store else {}
-    names = {
-        "template_1_rate_card_full": "1️⃣ قائمة الأسعار + شرح التبادل",
-        "template_2_trial_yield_and_rates": "2️⃣ نتيجة التجربة (20-50) + الأسعار",
-        "template_3_simple_value_pitch": "3️⃣ الفكرة ببساطة",
-        "template_5_win_win_followup": "4️⃣ بنكمل بعض (Win-Win)",
-        "template_6_free_channel_audit": "5️⃣ نصيحة تحسين محتوى القناة",
-    }
-    lines = ["<b>📋 قوالبك الـ 5 الرسمية (0 توكنز)</b>", "━━━━━━━━━━━━━━━━━━"]
-    for key, title in names.items():
-        body = templates.get(key, "")
-        lines.append(f"<b>{title}</b>\n<blockquote>{esc(body, 220)}</blockquote>")
+    skill_md = (getattr(config_store, "skill_md", "") or "") if config_store else ""
+    lines = [
+        "<b>📄 ملف مهارة الـ AI (tamer_sales_skill.md)</b>",
+        "━━━━━━━━━━━━━━━━━━",
+        "<i>الذكاء يقرأ هذا الملف كمرجع أسلوب وعروض ليصيغ ردوداً بشرية طبيعية (بدون نسخ قوالب جامدة).</i>",
+        "",
+        f"<blockquote>{esc(skill_md, 3400)}</blockquote>",
+    ]
     kb = {"inline_keyboard": [
-        [{"text": "🔄 إعادة تحميل القوالب", "callback_data": "sc:learn:reload"}],
+        [{"text": "🔄 إعادة تحميل ملف المهارة", "callback_data": "sc:learn:reload"}],
         [{"text": "🔙 مركز التعلّم", "callback_data": "sc:nav:learn"}, {"text": "🏠 الرئيسية", "callback_data": "sc:nav:home"}],
     ]}
     return "\n".join(lines), kb
@@ -686,7 +682,7 @@ def render_settings_screen(
         f"• فاصل الطابور المجدول: <b>{send_gap_min_sec // 60}–{send_gap_max_sec // 60} دقائق بين كل عميل</b>\n"
         f"• إيقاف الطوارئ (Kill Switch): <b>{'🔴 نشط' if kill_switch else '🟢 سليم'}</b>\n"
         f"• الموديل: <code>{esc(model)}</code> <i>{model_tier}</i>\n"
-        f"• نسخة القوالب: <code>{esc(playbook_version)}</code>\n\n"
+        f"• ملف المهارة (Skill MD): <code>{esc(playbook_version)}</code>\n\n"
         f"<b>👥 الحسابات المصرّح لها بالتحكم ({len(owner_ids)}):</b>\n{owners_txt}\n"
         "<i>ملاحظة: لو الحساب الثاني لسه مستلمش إشعارات، افتح البوت منه واضغط /start مرة واحدة.</i>"
     )
@@ -695,7 +691,7 @@ def render_settings_screen(
         [mode_btn],
         grace_row,
         model_row,
-        [{"text": "🔄 تحديث القوالب", "callback_data": "sc:learn:reload"}, {"text": "🔙 الرئيسية", "callback_data": "sc:nav:home"}],
+        [{"text": "🔄 تحديث ملف المهارة", "callback_data": "sc:learn:reload"}, {"text": "🔙 الرئيسية", "callback_data": "sc:nav:home"}],
     ]}
     return text, kb
 

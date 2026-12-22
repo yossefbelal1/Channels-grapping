@@ -106,18 +106,19 @@ class IntentRouter:
         )
 
     def _classify(self, text: str, has_photo: bool = False):
+        """100% AI routing: every intent goes to Gemini using tamer_sales_skill.md."""
         lower = text.lower().strip()
 
         if _matches_any(lower, _PAYMENT_CLAIM_PATTERNS):
-            return ("PAYMENT_CLAIM", "zero_token", "none", "payment claim detected")
+            return ("PAYMENT_CLAIM", "llm_low", "low", "payment claim detected")
 
         if has_photo and not text:
-            return ("PAYMENT_CLAIM", "zero_token", "none", "photo relayed directly to owner")
+            return ("PAYMENT_CLAIM", "llm_low", "low", "photo relayed directly to owner")
 
         if _matches_any(lower, _DECLINE_FIRM_PATTERNS):
-            return ("DECLINE_FIRM", "zero_token", "none", "firm decline")
+            return ("DECLINE_FIRM", "llm_low", "low", "firm decline")
 
-        # Objections always get Gemini Helium with 'medium' thinking
+        # Objections get 'medium' thinking budget
         if _matches_any(lower, _PRICE_OBJECTION_PATTERNS):
             return ("PRICE_OBJECTION", "llm_medium", "medium", "price negotiation / objection")
 
@@ -127,15 +128,15 @@ class IntentRouter:
         if _matches_any(lower, _AD_FREQ_OBJECTION_PATTERNS):
             return ("AD_FREQUENCY_OBJECTION", "llm_medium", "medium", "ad frequency objection")
 
-        # Simple direct asks -> Zero-Token Templates ($0)
+        # Direct asks now also go through Gemini AI for natural human replies
         if _matches_any(lower, _RATE_CARD_PATTERNS) and len(lower.split()) <= 10:
-            return ("RATE_CARD_ASK", "zero_token", "none", "direct rate card ask")
+            return ("RATE_CARD_ASK", "llm_low", "low", "direct rate card ask")
 
         if _matches_any(lower, _HOW_IT_WORKS_PATTERNS) and len(lower.split()) <= 10:
-            return ("HOW_IT_WORKS", "zero_token", "none", "direct explanation ask")
+            return ("HOW_IT_WORKS", "llm_low", "low", "direct explanation ask")
 
         if _matches_any(lower, _TRIAL_PATTERNS) and len(lower.split()) <= 10:
-            return ("TRIAL_ASK", "zero_token", "none", "direct trial ask")
+            return ("TRIAL_ASK", "llm_low", "low", "direct trial ask")
 
         if re.search(_CHANNEL_LINK_PATTERN, text, flags=re.IGNORECASE):
             return ("CHANNEL_LINK", "llm_low", "low", "lead sent channel link")
@@ -146,7 +147,7 @@ class IntentRouter:
         # Short ack-only messages (1-2 tokens)
         norm_ack = re.sub(r"[.!؟?,،\s]+", " ", lower).strip()
         if norm_ack in _ACK_EXACT:
-            return ("ACK_ONLY", "zero_token", "none", "short acknowledgement")
+            return ("ACK_ONLY", "llm_low", "low", "short acknowledgement")
 
         return ("GENERAL_NEGOTIATION", "llm_low", "low", "nuanced conversation turn")
 
