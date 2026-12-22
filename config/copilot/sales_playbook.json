@@ -1,5 +1,5 @@
 {
-  "version": "2026-12-22.v2-confirmed",
+  "version": "2026-12-22.v3-confirmed",
   "source_evidence": "AI-read directly from 463 real substantive Telegram chats (474 matched, 6,173 msgs, 2026-07-12 to 2026-12-19) + Tamer's 5 verbatim pinned templates and final commercial rules.",
   "status": "CONFIRMED_BY_TAMER",
   "currency": "USD",
@@ -58,13 +58,15 @@
     },
     "free_trial": {
       "duration_days": 7,
-      "label_ar": "فترة تجريبية مجانية لمدة أسبوع (تبادل فقط)",
-      "expected_yield_members": "20-50 عضو",
+      "big_channel_exchange_trial_days": 30,
+      "label_ar": "فحص القناة أولاً: كبيرة/فعالة = شهر مجاناً تبادل | غير ذلك = دفع مقدم (أو أسبوع تجربة بعد فصال)",
+      "expected_yield_members": "20-50 عضو في الأسبوع",
       "applies_only_to": "exchange_internal",
       "eligibility_rules": [
-        "قناة فوركس / ذهب / تداول / إدارة حسابات حقيقية ونشطة (ليست فارغة تماماً).",
-        "حجم القناة مناسب (القنوات الصغيرة جداً ~300–450 عضو تُحوّل غالباً لدفع مقدم أو تجربة قصيرة جداً 1–2 يوم).",
-        "القناة غير محظورة من الإعلانات وتقبل فكرة التبادل (لو صاحبها رافض أي إعلان داخل قناته -> وجّهه للنشر الخارجي المدفوع).",
+        "اطلب رابط القناة أولاً دائماً ('يبعتلي قناته الأول').",
+        "لو القناة فعالة أو كبيرة -> نشتغل شهر مجاناً تبادل (exchange_internal فقط).",
+        "لو القناة صغيرة أو غير فعالة -> الدفع مقدم (أو بالكتير بعد فصال شديد تجربة أسبوع لو فعلاً هيدفع).",
+        "لو صاحبها رافض أي إعلان داخل قناته -> وجّهه للنشر الخارجي المدفوع (مفيش تجربة مجانية).",
         "الأولوية في طابور النشر دائماً للمشتركين المدفوعين، ثم القنوات التجريبية بنظام جدول."
       ]
     }
@@ -79,18 +81,13 @@
   "deprecated_legacy_offers_DO_NOT_PITCH": [
     {
       "period": "2026-07-11 to 2026-08-07",
-      "offer": "أول شهر مجاناً بالكامل 0.00$ ثم 30$ شهرياً شامل كل حاجة",
-      "reason": "Deprecated — replaced by 1-week free Exchange trial + target-based packages."
+      "offer": "0.00$ شامل كل حاجة لكل القنوات بدون شرط",
+      "reason": "Deprecated — 1 month free exchange is ONLY for big/active channels after checking the channel link."
     },
     {
       "period": "2026-08-16 to 2026-10-18",
       "offer": "نشر خارجي: 30$ لـ 150 عضو / 80$ لـ 350-500 عضو",
       "reason": "Superseded on 2026-11-18 by External: $50 (150-200) and $90 (400-500)."
-    },
-    {
-      "period": "2026-09-18 to 2026-10-24",
-      "offer": "تجربة مجانية لمدة أسبوعين أو شهر",
-      "reason": "Shortened to 1 week (أسبوع واحد فقط) by Nov 2026."
     }
   ],
   "hard_price_floor": {
@@ -198,6 +195,10 @@
     {
       "objection": "مش مهتم / لا شكراً",
       "winning_angle": "Zero pressure: optional single polite Win-Win check if soft ('مش دلوقتي'), immediate respectful exit if firm ('بالتوفيق يغالي 🤝')."
+    },
+    {
+      "objection": "اشتغلت معاك قبل كده وما دخلش حد / تجربة سابقة سيئة",
+      "winning_angle": "Honest comeback: 'لا قبل كده كنت موقف شغل والله عشان حصل ظروف، المرة دي راجع بقوة ومشترك في كذا برنامج يساعدني في النشر وبظبط الشغل جداً — جرب أسبوع وإن شاء الله مش هنختلف.' (NEVER mention AutoTele by name)."
     }
   ]
 }

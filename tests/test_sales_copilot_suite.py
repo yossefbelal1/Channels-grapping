@@ -151,7 +151,11 @@ class TestActionHydratorGuardrails(unittest.TestCase):
         r_trc = self.hydrator.validate_text("ابعت هنا TJYx123456789ABCDEFGHJKLMNPQRSTUVW")
         self.assertFalse(r_trc.is_safe_for_autopilot)
 
-        r_dep = self.hydrator.validate_text("عندنا أول شهر مجاني بالكامل 0.00$")
+        # Big/active channels can now get 1-month free exchange; 0.00$ & external $30 stay blocked
+        r_month_ok = self.hydrator.validate_text("لو قناتك كبيرة وفعالة نشتغل شهر مجاناً تبادل")
+        self.assertTrue(r_month_ok.is_safe_for_autopilot)
+
+        r_dep = self.hydrator.validate_text("نشر خارجي بـ 30$ وعرض 0.00$")
         self.assertFalse(r_dep.is_safe_for_autopilot)
 
         r_secret = self.hydrator.validate_text("إحنا شغالين ببرنامج AutoTele أو أوتوتيلي")

@@ -602,6 +602,7 @@ class SalesCopilotEngine:
         decision = self.router.route(combined_text, has_photo=has_photo)
         recent_msgs = self.get_last_5_messages(conversation_id)
         recent_corrections = self.learner.get_recent_corrections(decision.intent, limit=3)
+        saved_instructions = self.learner.get_active_instructions(limit=8)
 
         brain_out = await self.brain.generate(
             decision=decision,
@@ -615,6 +616,7 @@ class SalesCopilotEngine:
                 "contact_username": conv.get("contact_username"),
                 "channel_username": conv.get("channel_username"),
             },
+            saved_instructions=saved_instructions,
         )
 
         opt_dicts = brain_out.to_option_dicts()
@@ -839,6 +841,7 @@ class SalesCopilotEngine:
         # Real AI analysis (force_ai=True bypasses 0-token script shortcuts!)
         decision = self.router.route(latest_text)
         recent_corrections = self.learner.get_recent_corrections(decision.intent, limit=3)
+        saved_instructions = self.learner.get_active_instructions(limit=8)
         brain_out = await self.brain.generate(
             decision=decision,
             current_stage=conv.get("stage", "INQUIRY"),
@@ -849,6 +852,7 @@ class SalesCopilotEngine:
             recent_corrections=recent_corrections,
             lead_meta={"contact_username": uname, "channel_username": item.get("channel_username")},
             force_ai=True,
+            saved_instructions=saved_instructions,
         )
         opt_dicts = brain_out.to_option_dicts()
         validation = self.hydrator.validate_options(opt_dicts)
@@ -967,12 +971,14 @@ class SalesCopilotEngine:
     async def _run_simulator(self, chat_id: int, sample_msg: str) -> None:
         decision = self.router.route(sample_msg)
         recent_edits = self.learner.get_recent_corrections(decision.intent, limit=3)
+        saved_instructions = self.learner.get_active_instructions(limit=8)
         brain_out = await self.brain.generate(
             decision=decision,
             current_stage="PRICE_NEGOTIATION" if "PRICE" in decision.intent else "INQUIRY",
             latest_lead_message=sample_msg,
             recent_messages=[{"sender_role": "lead", "content_text": sample_msg}],
             recent_corrections=recent_edits,
+            saved_instructions=saved_instructions,
         )
         opt_dicts = brain_out.to_option_dicts()
         validation = self.hydrator.validate_options(opt_dicts)
@@ -1003,10 +1009,128 @@ class SalesCopilotEngine:
             chat_id=chat_id,
         )
 
+    async def _regenerate_with_instruction(self, chat_id: int, feedback_id: int, instruction_text: str) -> None:
+        """
+        Save Tamer's Instructions for Gemini permanently AND immediately regenerate
+        3 fresh AI reply options strictly following that instruction for this card!
+        """
+        card = self.learner.get_card(feedback_id)
+        if not card:
+            await self.control_bot.send_message("⚠️ تعذر العثور على البطاقة.", chat_id=chat_id)
+            return
+        conv = self.get_conversation_by_id(card["conversation_id"]) if card.get("conversation_id") else None
+        if not conv:
+            await self.control_bot.send_message("⚠️ تعذر العثور على المحادثة.", chat_id=chat_id)
+            return
+
+        # 1. Persist permanently so Gemini learns this instruction for ALL future chats
+        inst_id = self.learner.add_gemini_instruction(
+            instruction_text=instruction_text,
+            trigger_context=str(card.get("trigger_message_text") or ""),
+            intent=str(card.get("detected_intent") or "GLOBAL_RULE"),
+        )
+
+        await self.control_bot.send_message(
+            f"🧠 <b>تم حفظ توجيهك لـ Gemini (#{inst_id})!</b>\n"
+            "جارٍ توليد 3 ردود جديدة مبنية على توجيهك الآن...",
+            chat_id=chat_id,
+        )
+
+        # 2. Immediately call REAL Gemini AI with this exact instruction at highest priority
+        trigger_msg = str(card.get("trigger_message_text") or "")
+        conv_id = conv["id"]
+        recent_msgs = self.get_last_5_messages(conv_id)
+        decision = self.router.route(trigger_msg)
+        recent_corrections = self.learner.get_recent_corrections(decision.intent, limit=3)
+        saved_instructions = self.learner.get_active_instructions(limit=8)
+
+        brain_out = await self.brain.generate(
+            decision=decision,
+            current_stage=conv.get("stage", card.get("stage", "INQUIRY")),
+            latest_lead_message=trigger_msg,
+            recent_messages=recent_msgs,
+            pinned_message_text=conv.get("pinned_message_text"),
+            summary_notes=conv.get("summary_notes"),
+            recent_corrections=recent_corrections,
+            lead_meta={
+                "contact_username": conv.get("contact_username"),
+                "channel_username": conv.get("channel_username"),
+            },
+            force_ai=True,
+            saved_instructions=saved_instructions,
+            turn_instruction=instruction_text,
+        )
+        opt_dicts = brain_out.to_option_dicts()
+        validation = self.hydrator.validate_options(opt_dicts)
+
+        # Supersede old card and create a brand-new pending card
+        old_msgs = self._get_card_msgs(feedback_id, chat_id, card.get("control_bot_msg_id"))
+        self.learner.resolve_card(feedback_id, decision="superseded")
+        if old_msgs:
+            await self.control_bot.sync_card_messages(old_msgs, "🔄 <i>تم التحديث بـ 3 ردود جديدة بناءً على توجيهك لـ Gemini.</i>")
+
+        new_fid = self.learner.create_pending_card(
+            conversation_id=conv_id,
+            trigger_message_text=trigger_msg,
+            detected_intent=brain_out.detected_intent,
+            stage=brain_out.suggested_stage,
+            route_mode=brain_out.route_mode,
+            coach_tip=brain_out.coach_tip,
+            options=opt_dicts,
+            guardrail_warning=validation.warning_badge,
+            model_used=brain_out.model_used,
+            thinking_level=brain_out.thinking_level,
+            input_tokens=brain_out.input_tokens,
+            cached_tokens=brain_out.cached_tokens,
+            output_tokens=brain_out.output_tokens,
+            estimated_cost_usd=brain_out.estimated_cost_usd,
+        )
+        if feedback_id in self._unread_fb_idx:
+            self._unread_fb_idx[new_fid] = self._unread_fb_idx[feedback_id]
+
+        lead_label = f"@{conv.get('contact_username')}" if conv.get("contact_username") else str(conv.get("telegram_user_id"))
+        dry_run = is_copilot_dry_run(self.redis_conn)
+        card_text = render_suggestion_card(
+            lead_label=lead_label,
+            stage=brain_out.suggested_stage,
+            route_mode=brain_out.route_mode,
+            incoming_text=trigger_msg,
+            coach_tip=brain_out.coach_tip,
+            options=opt_dicts,
+            guardrail_warning=validation.warning_badge,
+            pinned_text=conv.get("pinned_message_text"),
+            channel_username=conv.get("channel_username"),
+            dry_run=dry_run,
+            ai_understanding=brain_out.updated_summary or None,
+        )
+        default_pin = any(o.get("should_pin") for o in opt_dicts)
+        unread_idx = self._unread_fb_idx.get(new_fid)
+        next_idx = unread_idx + 1 if unread_idx is not None else None
+        kb = build_suggestion_keyboard(new_fid, brain_out.suggested_stage, pin_override=default_pin, dry_run=dry_run, unread_next_idx=next_idx)
+        sent_map = await self.control_bot.broadcast_message(card_text, reply_markup=kb)
+        if sent_map:
+            self._save_card_msgs(new_fid, sent_map)
+            self.learner.set_control_bot_msg_id(new_fid, next(iter(sent_map.values())))
+
     async def _handle_wizard_text(self, chat_id: int, state: Dict[str, Any], text: str) -> None:
         mode = state.get("mode")
         if mode == "edit_card":
             await self._handle_bot_edit_text(int(state["feedback_id"]), text, chat_id=chat_id)
+            return
+        if mode == "edit_instruction":
+            await self._regenerate_with_instruction(chat_id, int(state["feedback_id"]), text)
+            return
+        if mode == "global_instruction":
+            inst_id = self.learner.add_gemini_instruction(instruction_text=text, trigger_context="قاعدة دائمة من مركز التعلّم", intent="GLOBAL_RULE")
+            await self.control_bot.send_message(
+                f"🧠 <b>تم حفظ التوجيه الدائم لـ Gemini (#{inst_id})!</b>\n"
+                f"<blockquote>{esc(text, 300)}</blockquote>\n"
+                "المساعد هيلتزم بيه في كل الردود الجاية تلقائياً.",
+                reply_markup={"inline_keyboard": [
+                    [{"text": "🧠 توجيه جديد", "callback_data": "sc:learn:inst_add"}, {"text": "🎓 مركز التعلّم", "callback_data": "sc:nav:learn"}],
+                ]},
+                chat_id=chat_id,
+            )
             return
         if mode == "simulate":
             await self._run_simulator(chat_id, text)
@@ -1168,7 +1292,15 @@ class SalesCopilotEngine:
         # Learning Center actions
         if action == "learn" and len(parts) >= 3:
             sub = parts[2]
-            if sub == "teach":
+            if sub == "inst_add":
+                self.control_bot.set_chat_state(chat_id, {"mode": "global_instruction"})
+                await self.control_bot.send_message(
+                    "🧠 <b>توجيه دائم لـ Gemini (Instructions for Gemini)</b>\n"
+                    "اكتب أي قاعدة أو أسلوب عايز الذكاء يلتزم بيه دايماً (مثال: <i>«اطلب رابط القناة الأول، لو كبيرة اشتغل شهر مجاني تبادل، لو صغيرة دفع مقدم»</i>):",
+                    reply_markup={"inline_keyboard": [[{"text": "❌ إلغاء", "callback_data": "sc:cancel"}]]},
+                    chat_id=chat_id,
+                )
+            elif sub == "teach":
                 self.control_bot.set_chat_state(chat_id, {"mode": "teach_q"})
                 await self.control_bot.send_message(
                     "🎓 <b>إضافة مثال تدريبي (خطوة 1/2)</b>\n"
@@ -1385,9 +1517,34 @@ class SalesCopilotEngine:
             return
 
         if action == "edit":
+            await self.control_bot.send_message(
+                "✏️ <b>اختر طريقة التصحيح والتعلّم:</b>\n"
+                "1️⃣ <b>Instructions for Gemini:</b> اكتب توجيهك للموديل — هيتعلّمه للأبد ويقترح لك <b>3 ردود جديدة</b> تختار منها.\n"
+                "2️⃣ <b>رد يدوي مباشر:</b> اكتب الرد النهائي بنفسك ليتجدوَل فوراً للعميل.",
+                reply_markup={"inline_keyboard": [
+                    [{"text": "🧠 Instructions for Gemini (يقترح 3 ردود)", "callback_data": f"sc:edit_inst:{feedback_id}"}],
+                    [{"text": "✍️ اكتب الرد النهائي بنفسي", "callback_data": f"sc:edit_raw:{feedback_id}"}],
+                    [{"text": "❌ إلغاء", "callback_data": "sc:cancel"}],
+                ]},
+                chat_id=chat_id,
+            )
+            return
+
+        if action == "edit_inst":
+            self.control_bot.set_chat_state(chat_id, {"mode": "edit_instruction", "feedback_id": feedback_id})
+            await self.control_bot.send_message(
+                "🧠 <b>اكتب توجيهك لـ Gemini الآن</b>\n"
+                "<i>(مثال: قوله يبعتلي قناته الأول عشان لو كبيرة نشتغل شهر مجاناً، أو قوله كنت موقف شغل لظروف وراجع بقوة)</i>\n"
+                "المساعد هيحفظ التوجيه ويتعلّمه، ويولّد لك فوراً <b>3 ردود جديدة</b> تختار منهم.",
+                reply_markup={"inline_keyboard": [[{"text": "❌ إلغاء", "callback_data": "sc:cancel"}]]},
+                chat_id=chat_id,
+            )
+            return
+
+        if action == "edit_raw":
             self.control_bot.set_pending_edit(feedback_id, chat_id=chat_id)
             await self.control_bot.send_message(
-                "✏️ اكتب الرد الصحيح الآن (هيتبعت للعميل ويتعلّم منه المساعد فوراً):",
+                "✍️ اكتب الرد النهائي الصحيح الآن (هيتجدول للعميل ويتعلّم منه المساعد فوراً):",
                 reply_markup={"inline_keyboard": [[{"text": "❌ إلغاء", "callback_data": "sc:cancel"}]]},
                 chat_id=chat_id,
             )

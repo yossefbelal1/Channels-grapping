@@ -539,15 +539,18 @@ def render_learning_center_screen(stats: Dict[str, Any], recent_edits: List[Dict
 
     kb = {"inline_keyboard": [
         [
-            {"text": "➕ علّمني مثال جديد", "callback_data": "sc:learn:teach"},
-            {"text": f"📚 التصحيحات ({total_edits_db})", "callback_data": "sc:learn:edits"},
+            {"text": "🧠 توجيه جديد للذكاء", "callback_data": "sc:learn:inst_add"},
+            {"text": "➕ علّمني مثال رد", "callback_data": "sc:learn:teach"},
         ],
         [
+            {"text": f"📚 التوجيهات والتصحيحات ({total_edits_db})", "callback_data": "sc:learn:edits"},
             {"text": "📋 قوالبي الـ 5", "callback_data": "sc:learn:templates"},
-            {"text": "🧠 تقرير التحليل", "callback_data": "sc:learn:distill"},
         ],
         [
+            {"text": "🧠 تقرير التحليل", "callback_data": "sc:learn:distill"},
             {"text": "🔄 تحديث الملفات", "callback_data": "sc:learn:reload"},
+        ],
+        [
             {"text": "🔙 الرئيسية", "callback_data": "sc:nav:home"},
         ],
     ]}
@@ -572,8 +575,9 @@ def render_edits_list_screen(edits: List[Dict[str, Any]]) -> tuple:
         intent = esc(e.get("detected_intent") or "GENERAL")
         trig = esc(e.get("trigger_message_text", ""), 45)
         ans = esc(e.get("final_sent_text", ""), 80)
-        tag = "✍️ يدوي" if e.get("decision") == "taught_manual" else "✏️ تصحيح"
-        lines.append(f"<b>#{eid}</b> [{tag} · {intent}]\n• العميل: <i>{trig}</i>\n• تامر: <blockquote>{ans}</blockquote>")
+        dec = e.get("decision")
+        tag = "🧠 توجيه AI" if dec == "gemini_instruction" else ("✍️ مثال يدوي" if dec == "taught_manual" else "✏️ تصحيح")
+        lines.append(f"<b>#{eid}</b> [{tag} · {intent}]\n• السياق: <i>{trig}</i>\n• المطلوب/الرد: <blockquote>{ans}</blockquote>")
         rows.append([{"text": f"🗑️ حذف مثال #{eid}", "callback_data": f"sc:learn:del:{eid}"}])
 
     rows.append([{"text": "➕ علّمني مثال جديد", "callback_data": "sc:learn:teach"}, {"text": "🔙 مركز التعلّم", "callback_data": "sc:nav:learn"}])

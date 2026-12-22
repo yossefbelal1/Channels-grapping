@@ -25,9 +25,7 @@ _USD_AMOUNT_RE = re.compile(r"(?:\$\s*(\d+(?:\.\d+)?))|(\d+(?:\.\d+)?)\s*(?:\$|u
 _EGP_AMOUNT_RE = re.compile(r"(\d{2,5})\s*(?:جنيه|جنية|egp|ج\.?م\.?|ج(?=\s|$|[.,!،]))", re.IGNORECASE)
 
 _DEPRECATED_PATTERNS = (
-    (re.compile(r"أول\s*شهر\s*مجان|اول\s*شهر\s*مجان|شهر\s*مجاني", re.IGNORECASE), "عرض قديم ملغى: شهر مجاني"),
     (re.compile(r"\b0\.00\s*\$|\$\s*0\.00\b", re.IGNORECASE), "عرض قديم ملغى: 0.00$"),
-    (re.compile(r"تجرب[ةه]\s*(?:لمدة\s*)?(?:أسبوعين|اسبوعين)", re.IGNORECASE), "عرض قديم ملغى: تجربة أسبوعين"),
     (re.compile(r"(?:نشر\s*خارجي|خارجي).{0,20}(?:30\s*\$|\$\s*30|30\s*دولار)", re.IGNORECASE), "سعر خارجي قديم ملغى ($30)"),
 )
 

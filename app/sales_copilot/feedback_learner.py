@@ -199,6 +199,7 @@ class FeedbackLearner:
                     COUNT(*) FILTER (WHERE decision IN ('sent_opt_1','sent_opt_2','sent_opt_3')) AS unedited_sent,
                     COUNT(*) FILTER (WHERE decision = 'edited') AS edited_sent,
                     COUNT(*) FILTER (WHERE decision = 'taught_manual') AS taught_manual_count,
+                    COUNT(*) FILTER (WHERE decision = 'gemini_instruction') AS instruction_count,
                     COUNT(*) FILTER (WHERE decision = 'rejected') AS rejected,
                     COUNT(*) FILTER (WHERE decision = 'pending') AS pending,
                     COUNT(*) FILTER (WHERE route_mode = 'zero_token') AS zero_token_cards,
@@ -222,12 +223,13 @@ class FeedbackLearner:
         unedited = int(row.get("unedited_sent", 0) or 0)
         edited = int(row.get("edited_sent", 0) or 0)
         taught = int(row.get("taught_manual_count", 0) or 0)
+        inst_cnt = int(row.get("instruction_count", 0) or 0)
         rejected = int(row.get("rejected", 0) or 0)
         resolved = unedited + edited + rejected
         acceptance_rate = round((unedited / resolved) * 100, 1) if resolved > 0 else 0.0
         row["resolved_cards"] = resolved
         row["acceptance_rate_pct"] = acceptance_rate
-        row["total_learned"] = edited + taught
+        row["total_learned"] = edited + taught + inst_cnt
         row["total_cost_usd"] = float(row.get("total_cost_usd") or 0.0)
         row["conversations_breakdown"] = conv_rows
         return row
@@ -322,6 +324,53 @@ class FeedbackLearner:
             conn.commit()
         return fid
 
+    def add_gemini_instruction(
+        self,
+        instruction_text: str,
+        trigger_context: str = "",
+        intent: str = "GLOBAL_RULE",
+    ) -> int:
+        """Persist a permanent natural-language instruction for Gemini to obey on future turns."""
+        conn = self._get_conn()
+        if conn is None:
+            return 0
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(
+                """
+                INSERT INTO ai_reply_feedback (
+                    conversation_id, trigger_message_text, detected_intent, stage, route_mode,
+                    decision, final_sent_text, was_edited, resolved_at
+                )
+                VALUES (NULL, %s, %s, 'INSTRUCTION', 'gemini_instruction', 'gemini_instruction', %s, TRUE, NOW())
+                RETURNING id;
+                """,
+                ((trigger_context or "توجيه دائم لـ Gemini").strip()[:300], (intent or "GLOBAL_RULE").upper(), instruction_text.strip()),
+            )
+            fid = int(_col(cur.fetchone(), "id"))
+            conn.commit()
+        return fid
+
+    def get_active_instructions(self, limit: int = 8) -> List[str]:
+        """Return newest permanent Instructions for Gemini as plain strings."""
+        conn = self._get_conn()
+        if conn is None or limit <= 0:
+            return []
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(
+                """
+                SELECT final_sent_text
+                FROM ai_reply_feedback
+                WHERE decision = 'gemini_instruction'
+                  AND was_edited = TRUE
+                  AND final_sent_text IS NOT NULL
+                  AND final_sent_text != ''
+                ORDER BY resolved_at DESC NULLS LAST, id DESC
+                LIMIT %s;
+                """,
+                (int(limit),),
+            )
+            return [str(_col(r, "final_sent_text", "")).strip() for r in cur.fetchall() if _col(r, "final_sent_text")]
+
     def delete_correction(self, feedback_id: int) -> bool:
         conn = self._get_conn()
         if conn is None:
@@ -334,7 +383,7 @@ class FeedbackLearner:
             row = cur.fetchone()
             if not row:
                 return False
-            if _col(row, "decision") == "taught_manual":
+            if _col(row, "decision") in ("taught_manual", "gemini_instruction"):
                 cur.execute("DELETE FROM ai_reply_feedback WHERE id = %s;", (int(feedback_id),))
             else:
                 cur.execute(

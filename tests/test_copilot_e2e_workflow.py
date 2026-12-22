@@ -631,6 +631,77 @@ class TestCopilotE2EWorkflow(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([x["username"] for x in found], ["farouk_a", "old_lead"])
         self.assertTrue(all(x["source_tag"] == "non_contact" for x in found))
 
+    async def test_instructions_for_gemini_menu_persists_and_regenerates_3_options(self):
+        self.conn.convs[1] = {
+            "id": 1, "contact_username": "SUPPOR_T7", "telegram_user_id": 8736044173,
+            "stage": "INQUIRY", "mode": "copilot", "ai_turn_count": 0,
+            "pinned_message_text": None, "summary_notes": None, "channel_username": "emprator_el_gold",
+        }
+        fid = self.engine.learner.create_pending_card(
+            conversation_id=1,
+            trigger_message_text="انا اشتغلت معاك قبل كده ومتخلش حد",
+            detected_intent="TRUST_OBJECTION",
+            stage="INQUIRY",
+            route_mode="zero_token",
+            coach_tip="old",
+            options=[{"text": "قالب قديم", "action_tag": "NONE", "should_pin": False}],
+        )
+        # 1. Tapping [✏️ تصحيح وتعليم] MUST show Option #1 Instructions for Gemini!
+        self.sent_msgs.clear()
+        await self.engine.control_bot.handle_update(
+            {"callback_query": {"id": "e1", "from": {"id": 378431580}, "data": f"sc:edit:{fid}", "message": {"message_id": 1, "chat": {"id": 378431580}}}}
+        )
+        self.assertIn("Instructions for Gemini", self.sent_msgs[-1]["text"])
+        self.assertIn(f"sc:edit_inst:{fid}", str(self.sent_msgs[-1]["kb"]))
+        self.assertIn(f"sc:edit_raw:{fid}", str(self.sent_msgs[-1]["kb"]))
+
+        # 2. Pick Option #1 (Instructions for Gemini)
+        await self.engine.control_bot.handle_update(
+            {"callback_query": {"id": "e2", "from": {"id": 378431580}, "data": f"sc:edit_inst:{fid}", "message": {"message_id": 2, "chat": {"id": 378431580}}}}
+        )
+        self.assertEqual(self.engine.control_bot.get_chat_state(378431580)["mode"], "edit_instruction")
+
+        # 3. Mock Gemini & submit instruction -> saves permanently AND regenerates 3 new AI replies!
+        captured = {}
+
+        async def _fake_gen(**kwargs):
+            captured["turn_instruction"] = kwargs.get("turn_instruction")
+            captured["force_ai"] = kwargs.get("force_ai")
+            from app.sales_copilot.gemini_sales_brain import BrainOption, BrainOutput
+            return BrainOutput(
+                detected_intent="TRUST_OBJECTION",
+                suggested_stage="TRIAL_SETUP",
+                updated_summary="عميل قديم عايز تجربة جديدة",
+                coach_tip="اعتذر بهدوء وأكد العودة بقوة",
+                options=[
+                    BrainOption("كنت موقف شغل لظروف، المرة دي راجع بقوة ببرامج منظمة — جرب أسبوع 🤝"),
+                    BrainOption("ابعتلي قناتك الأول لو كبيرة نشتغل شهر مجاناً تبادل"),
+                    BrainOption("جرب أسبوع وإن شاء الله مش هنختلف ❤️"),
+                ],
+                route_mode="llm_ai",
+                model_used="gemini-helium",
+                thinking_level="low",
+                input_tokens=150,
+                output_tokens=120,
+            )
+
+        self.engine.learner.add_gemini_instruction = MagicMock(return_value=42)
+        self.engine.learner.get_active_instructions = MagicMock(return_value=["ابعتلي قناتك الأول"])
+        self.engine.brain.generate = AsyncMock(side_effect=_fake_gen)
+        self.sent_msgs.clear()
+
+        await self.engine.control_bot.handle_update(
+            {"message": {"from": {"id": 378431580}, "chat": {"id": 378431580}, "text": "قوله كنت موقف شغل لظروف وراجع بقوة ببرامج منظمة"}}
+        )
+        self.engine.learner.add_gemini_instruction.assert_called_once()
+        self.assertTrue(captured["force_ai"])
+        self.assertIn("موقف شغل", captured["turn_instruction"])
+        self.assertEqual(self.conn.feedback[fid]["decision"], "superseded")
+        # Brand new card with 3 options rendered!
+        self.assertIn("موقف شغل", self.sent_msgs[-1]["text"])
+        self.assertIn("شهر مجاناً", self.sent_msgs[-1]["text"])
+        self.assertEqual(self.engine.brain.max_output_tokens, 2048)
+
 
 if __name__ == "__main__":
     unittest.main()

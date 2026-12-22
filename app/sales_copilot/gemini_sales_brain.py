@@ -45,6 +45,8 @@ _ALLOWED_STAGES = {
 _PRICING_PER_M = {
     "gemini-helium": (1.50, 0.075, 7.50),
     "gemini-3.5-flash-lite": (0.30, 0.03, 2.50),
+    "gemini-3.5-flash": (0.50, 0.05, 3.00),
+    "gemini-3.8-flash": (0.50, 0.05, 3.00),
 }
 
 _HANDLE_RE = re.compile(r"@[A-Za-z0-9_]{3,}")
@@ -178,7 +180,10 @@ class GeminiSalesBrain:
         self.scrubber = PIIScrubber()
         self.model = os.getenv("COPILOT_MODEL", "gemini-helium").strip() or "gemini-helium"
         self.fallback_model = os.getenv("COPILOT_FALLBACK_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
-        self.max_output_tokens = int(os.getenv("COPILOT_MAX_OUTPUT_TOKENS", "650"))
+        self.extra_fallbacks = ["gemini-3.5-flash", "gemini-3.8-flash"]
+        # IMPORTANT: Thinking tokens count toward max_output_tokens in Gemini!
+        # 2048 prevents thinking truncation while actual billed output stays ~200 tokens.
+        self.max_output_tokens = int(os.getenv("COPILOT_MAX_OUTPUT_TOKENS", "2048"))
 
     def build_prompt(
         self,
@@ -190,6 +195,8 @@ class GeminiSalesBrain:
         summary_notes: Optional[str] = None,
         recent_corrections: Optional[List[Dict[str, Any]]] = None,
         lead_meta: Optional[Dict[str, Any]] = None,
+        saved_instructions: Optional[List[str]] = None,
+        turn_instruction: Optional[str] = None,
     ) -> Tuple[str, str, Dict[str, str]]:
         """Assemble ultra-compact PII-scrubbed (system_instruction, user_prompt, scrub_map)."""
         lead_meta = lead_meta or {}
@@ -238,9 +245,22 @@ class GeminiSalesBrain:
             c_lines = []
             for c in recent_corrections[:3]:
                 trg = str(c.get("trigger_message_text", ""))[:80]
-                ans = str(c.get("final_sent_text", ""))[:140]
+                ans = str(c.get("final_sent_text", ""))[:160]
                 c_lines.append(f"- Lead: {trg} -> Tamer Edit: {ans}")
             corrections_block = "Tamer Recent Edits (HIGHEST PRIORITY STYLE):\n" + "\n".join(c_lines) + "\n"
+
+        instructions_block = ""
+        if saved_instructions:
+            i_lines = [f"- {str(x).strip()[:260]}" for x in saved_instructions[:8] if str(x).strip()]
+            if i_lines:
+                instructions_block = "Tamer Permanent Instructions for Gemini (ALWAYS OBEY):\n" + "\n".join(i_lines) + "\n"
+
+        direct_inst_block = ""
+        if turn_instruction and str(turn_instruction).strip():
+            direct_inst_block = (
+                "DIRECT INSTRUCTION FROM TAMER FOR THIS REPLY NOW (OBEY 100% — generate 3 distinct Arabic options following this exact guidance):\n"
+                f">>> {str(turn_instruction).strip()[:500]}\n"
+            )
 
         golden_block = ""
         if self.config_store:
@@ -257,6 +277,8 @@ class GeminiSalesBrain:
 
         user_prompt = (
             f"Stage: {current_stage} | Intent: {decision.intent} | Lang: {decision.language}\n"
+            f"{direct_inst_block}"
+            f"{instructions_block}"
             f"{pin_block}"
             f"{summary_block}"
             f"{corrections_block}"
@@ -286,9 +308,11 @@ class GeminiSalesBrain:
         recent_corrections: Optional[List[Dict[str, Any]]] = None,
         lead_meta: Optional[Dict[str, Any]] = None,
         force_ai: bool = False,
+        saved_instructions: Optional[List[str]] = None,
+        turn_instruction: Optional[str] = None,
     ) -> BrainOutput:
-        # Zero-Token Layer 0 short-circuit (bypassed when force_ai=True for Unread Chat Review)
-        if decision.route_mode == "zero_token" and not force_ai:
+        # Zero-Token Layer 0 short-circuit (bypassed when force_ai=True or turn_instruction is provided)
+        if decision.route_mode == "zero_token" and not force_ai and not turn_instruction:
             raw = self.router.build_zero_token_output(decision)
             learned_reply = self._pick_matching_learned_reply(
                 intent=decision.intent,
@@ -322,6 +346,8 @@ class GeminiSalesBrain:
             summary_notes=summary_notes,
             recent_corrections=recent_corrections,
             lead_meta=lead_meta,
+            saved_instructions=saved_instructions,
+            turn_instruction=turn_instruction,
         )
 
         try:
@@ -369,10 +395,11 @@ class GeminiSalesBrain:
         user_prompt: str,
         thinking_level: str,
     ) -> Tuple[Dict[str, Any], int, int, int, str]:
-        """Try primary model first; auto-failover once to fallback_model (gemini-3.5-flash-lite)."""
-        candidates = [self.model]
-        if self.fallback_model and self.fallback_model != self.model:
-            candidates.append(self.fallback_model)
+        """4-model resilient cascade: primary -> fallback -> extra flash models."""
+        candidates: List[str] = []
+        for m in [self.model, self.fallback_model] + list(self.extra_fallbacks):
+            if m and m not in candidates:
+                candidates.append(m)
 
         last_exc: Optional[Exception] = None
         for idx, model_name in enumerate(candidates):
@@ -392,6 +419,7 @@ class GeminiSalesBrain:
                         f"GeminiSalesBrain: {model_name} failed ({type(exc).__name__}); "
                         f"failing over to {candidates[idx + 1]}..."
                     )
+                    await asyncio.sleep(0.8)
         raise last_exc or RuntimeError("All Gemini models failed")
 
     async def _call_gemini(
@@ -413,10 +441,12 @@ class GeminiSalesBrain:
             "max_output_tokens": self.max_output_tokens,
             "temperature": 0.4,
         }
-        try:
-            cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level=thinking_level)
-        except Exception:
-            pass
+        # Only pass ThinkingConfig to thinking-capable models (helium / 4-helium)
+        if "helium" in target_model.lower():
+            try:
+                cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level=thinking_level)
+            except Exception:
+                pass
 
         resp = await asyncio.to_thread(
             client.models.generate_content,
