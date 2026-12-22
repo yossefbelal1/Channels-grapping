@@ -199,6 +199,10 @@ if env_path.exists():
 tmp = env_path.with_name(".env.tmp_copilot")
 tmp.write_text("\n".join(out) + "\n", encoding="utf-8")
 os.chmod(tmp, 0o600)
+try:
+    os.chown(tmp, 1000, 1000)
+except Exception:
+    pass
 os.replace(tmp, env_path)
 print("REMOTE_ENV_UPDATED_KEYS:" + ",".join(clean.keys()))
 '''
