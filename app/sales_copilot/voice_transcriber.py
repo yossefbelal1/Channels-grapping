@@ -15,19 +15,29 @@ from typing import Optional, Tuple
 logger = logging.getLogger(__name__)
 
 
+def is_gemini_audio_fallback_allowed() -> bool:
+    """Privacy gate: do NOT upload raw client voice notes to Gemini Audio unless explicitly enabled."""
+    return os.getenv("ALLOW_GEMINI_AUDIO_FALLBACK", "false").strip().lower() in ("1", "true", "yes", "on")
+
+
 class VoiceTranscriber:
     def __init__(self, timeout_sec: float = 10.0, gemini_model: Optional[str] = None):
         self.timeout_sec = timeout_sec
         self.gemini_model = gemini_model or os.getenv("COPILOT_LIGHT_MODEL", "gemini-3.5-flash-lite")
 
     async def transcribe(self, user_client, event) -> Tuple[str, str]:
-        """Return (transcribed_text, source) where source is telegram_premium | gemini_audio | failed."""
+        """Return (transcribed_text, source): telegram_premium | gemini_audio | manual_review_needed | failed."""
         # 1. Try Telegram Premium native transcription first
         tg_text = await self._try_telegram_premium(user_client, event)
         if tg_text:
             return tg_text, "telegram_premium"
 
-        # 2. Fallback to Gemini native multimodal audio on .ogg bytes
+        # 2. Privacy gate: block external Gemini Audio upload by default
+        if not is_gemini_audio_fallback_allowed():
+            logger.info("VoiceTranscriber: Telegram Premium unavailable; Gemini audio fallback disabled by privacy policy.")
+            return "[رسالة صوتية — يرجى الاستماع لها والرد يدوياً]", "manual_review_needed"
+
+        # 3. Optional fallback to Gemini native multimodal audio on .ogg bytes (only when explicitly enabled)
         gm_text = await self._try_gemini_audio(user_client, event)
         if gm_text:
             return gm_text, "gemini_audio"

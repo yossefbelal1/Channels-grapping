@@ -63,7 +63,7 @@ from app.sales_copilot.voice_transcriber import VoiceTranscriber
 logger = logging.getLogger(__name__)
 
 MAX_AI_TURNS_PER_CHAT = int(os.getenv("COPILOT_MAX_AI_TURNS", "20"))
-TERMINAL_STAGES = {"CLOSED_WON", "DECLINED"}
+TERMINAL_STAGES = {"CLOSED_WON", "DECLINED", "DO_NOT_CONTACT"}
 CARD_MSGS_PREFIX = "copilot:card_msgs:"
 UNREAD_QUEUE_KEY = "copilot:unread_queue"
 
@@ -395,6 +395,18 @@ class SalesCopilotEngine:
         sent_count = 0
         for conv in rows:
             cid = int(conv["id"])
+            if str(conv.get("stage") or "").upper() in TERMINAL_STAGES:
+                continue
+            if self.redis_conn is not None:
+                try:
+                    uname = str(conv.get("contact_username") or "").strip().lstrip("@").lower()
+                    tg_id = conv.get("telegram_user_id")
+                    if (uname and self.redis_conn.sismember("outreach:dnc_contacts", uname)) or (
+                        tg_id and self.redis_conn.sismember("outreach:dnc_contacts", str(tg_id))
+                    ):
+                        continue
+                except Exception:
+                    pass
             nudge_key = f"copilot:admin_nudge_sent:{cid}"
             if self.redis_conn is not None:
                 try:
@@ -753,6 +765,19 @@ class SalesCopilotEngine:
                 )
                 return
 
+            # Phase 2 Stale-Reply Protection: cancel any queued scheduled reply when a newer inbound arrives
+            if conv.get("stage") not in TERMINAL_STAGES:
+                cancelled_stale = self.outbox.cancel_for_conversation(conv_id, reason="stale_new_inbound_message")
+                if cancelled_stale:
+                    logger.info(f"SalesCopilotEngine: Cancelled {cancelled_stale} stale queued send(s) for conv {conv_id} due to new inbound msg.")
+
+            if msg_type == "voice" and transcription_source == "manual_review_needed":
+                label = f"@{esc(conv.get('contact_username') or sender_id)}"
+                await self.control_bot.broadcast_message(
+                    f"🎙️ <b>رسالة صوتية من {label} تتطلب مراجعة يدوية</b>\n"
+                    "<i>(لم يُرفع الصوت إلى Gemini التزاماً بسياسة الخصوصية — استمع لها في تيليجرام ورد يدوياً.)</i>"
+                )
+
             stale_ids = self.learner.supersede_pending_cards(conv_id)
             for mid in stale_ids:
                 await self.control_bot.edit_message_text(mid, "🔄 <i>تم استبدال هذه البطاقة برسالة أحدث من العميل.</i>")
@@ -834,6 +859,35 @@ class SalesCopilotEngine:
         finally:
             buf.close()
 
+    def mark_do_not_contact(self, conv: Dict[str, Any], reason: str = "explicit_rejection") -> None:
+        """Deterministically block all future outreach/follow-ups for a firmly rejecting lead."""
+        conv_id = int(conv["id"])
+        self.update_conversation(conv_id, stage="DO_NOT_CONTACT", mode="paused_human")
+        self.debouncer.cancel(conv_id)
+        self.outbox.cancel_for_conversation(conv_id, reason=reason)
+        if self.redis_conn is not None:
+            try:
+                uname = str(conv.get("contact_username") or "").strip().lstrip("@").lower()
+                tg_id = conv.get("telegram_user_id")
+                if uname:
+                    self.redis_conn.sadd("outreach:dnc_contacts", uname)
+                if tg_id:
+                    self.redis_conn.sadd("outreach:dnc_contacts", str(tg_id))
+            except Exception:
+                pass
+        lead_id = conv.get("lead_id")
+        conn = self._conn()
+        if lead_id and conn is not None:
+            try:
+                with conn.cursor() as cur:
+                    cur.execute("UPDATE leads SET status = 'rejected' WHERE id = %s;", (lead_id,))
+                    conn.commit()
+            except Exception:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+
     # ── Debounced Turn Processing ───────────────────────────────────────────
     async def _process_debounced_turn(self, conversation_id: int, batch: List[BufferedMessage]) -> None:
         conv = self.get_conversation_by_id(conversation_id)
@@ -847,6 +901,18 @@ class SalesCopilotEngine:
             return
 
         decision = self.router.route(combined_text, has_photo=has_photo)
+
+        # Phase 2 Zero-Token Explicit Rejection Fast-Path (0 LLM calls, immediate DNC!)
+        if decision.route_mode == "zero_token_reject":
+            self.mark_do_not_contact(conv, reason="explicit_rejection_fast_path")
+            lead_label = f"@{esc(conv.get('contact_username'))}" if conv.get("contact_username") else str(conv.get("telegram_user_id"))
+            await self.control_bot.broadcast_message(
+                f"⛔ <b>رفض صريح من {lead_label} (0 توكنز)</b>\n"
+                f"<blockquote>{esc(combined_text, 240)}</blockquote>\n"
+                "تم تحويل المحادثة إلى <code>DO_NOT_CONTACT</code> وإلغاء أي رسائل مجدولة ومتابعات مستقبلية."
+            )
+            return
+
         recent_msgs = self.get_last_5_messages(conversation_id)
         recent_corrections = self.learner.get_recent_corrections(decision.intent, limit=3)
         saved_instructions = self.learner.get_active_instructions(limit=8)
@@ -1762,13 +1828,6 @@ class SalesCopilotEngine:
             return
 
         if action == "send" and len(parts) >= 4:
-            # Double-send protection across both owner accounts
-            if card.get("decision") != "pending":
-                await self.control_bot.edit_message_text(
-                    bot_msg_id, f"✅ <i>تم التعامل مع هذه البطاقة بالفعل ({esc(card.get('decision'))}).</i>", chat_id=chat_id
-                )
-                return
-
             idx = int(parts[3])
             text = str(card.get(f"option_{idx}", "") or "").strip()
             opt_action = str(card.get(f"option_{idx}_action", "NONE") or "NONE")
@@ -1776,7 +1835,17 @@ class SalesCopilotEngine:
             should_pin = pin_ov if pin_ov is not None else bool(card.get(f"option_{idx}_pin", False))
             secondary = self.hydrator.hydrate_action_bubble(opt_action)
 
-            # Enqueue into persistent staggered anti-ban outbox (1–3 min apart)
+            # Atomic double-click protection across both owner accounts
+            claimed = self.learner.claim_card_atomic(
+                feedback_id, decision=f"sent_opt_{idx}", final_sent_text=text, was_edited=False, did_pin=should_pin
+            )
+            if not claimed:
+                await self.control_bot.edit_message_text(
+                    bot_msg_id, f"✅ <i>تم التعامل مع هذه البطاقة بالفعل ({esc(card.get('decision'))}).</i>", chat_id=chat_id
+                )
+                return
+
+            # Enqueue into persistent staggered anti-ban outbox with atomic idempotency key
             q_info = self.outbox.enqueue(
                 conversation_id=conv["id"],
                 feedback_id=feedback_id,
@@ -1787,10 +1856,13 @@ class SalesCopilotEngine:
                 should_pin=should_pin,
                 opt_action=opt_action,
                 was_edited=False,
+                idempotency_key=f"fb:{feedback_id}",
             )
-            self.learner.resolve_card(
-                feedback_id, decision=f"sent_opt_{idx}", final_sent_text=text, was_edited=False, did_pin=should_pin
-            )
+            if q_info.get("duplicate"):
+                await self.control_bot.edit_message_text(
+                    bot_msg_id, "✅ <i>تمت جدولة هذه البطاقة بالفعل (منع التكرار).</i>", chat_id=chat_id
+                )
+                return
             dry_run = is_copilot_dry_run(self.redis_conn)
             suffix = " · 🟡 DRY_RUN (تجريبي)" if dry_run else " · 🟢 LIVE"
             pin_note = " + 📌 تثبيت" if should_pin else ""

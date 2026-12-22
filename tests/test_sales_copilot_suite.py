@@ -102,8 +102,12 @@ class TestLanguageAndIntentRouter(unittest.TestCase):
         ]:
             d = self.router.route(msg)
             self.assertEqual(d.intent, expected_intent)
-            self.assertEqual(d.route_mode, "llm_low")
-            self.assertEqual(d.thinking_level, "low")
+            if expected_intent == "DECLINE_FIRM":
+                self.assertEqual(d.route_mode, "zero_token_reject")
+                self.assertEqual(d.thinking_level, "none")
+            else:
+                self.assertEqual(d.route_mode, "llm_low")
+                self.assertEqual(d.thinking_level, "low")
             # Emergency offline fallback remains intact
             out = self.router.build_zero_token_output(d)
             self.assertEqual(len(out["options"]), 3)
@@ -240,12 +244,13 @@ class TestDebouncerAndVoice(unittest.IsolatedAsyncioTestCase):
 
     async def test_voice_transcriber_fallback_when_premium_fails(self):
         vt = VoiceTranscriber(timeout_sec=0.1)
-        with patch.object(vt, "_try_telegram_premium", new=AsyncMock(return_value=None)), patch.object(
-            vt, "_try_gemini_audio", new=AsyncMock(return_value="عايز اعرف تفاصيل التجربة")
-        ):
-            text, src = await vt.transcribe(MagicMock(), MagicMock())
-            self.assertEqual(text, "عايز اعرف تفاصيل التجربة")
-            self.assertEqual(src, "gemini_audio")
+        with patch.dict(os.environ, {"ALLOW_GEMINI_AUDIO_FALLBACK": "true"}):
+            with patch.object(vt, "_try_telegram_premium", new=AsyncMock(return_value=None)), patch.object(
+                vt, "_try_gemini_audio", new=AsyncMock(return_value="عايز اعرف تفاصيل التجربة")
+            ):
+                text, src = await vt.transcribe(MagicMock(), MagicMock())
+                self.assertEqual(text, "عايز اعرف تفاصيل التجربة")
+                self.assertEqual(src, "gemini_audio")
 
 
 class TestDispatchQueueAndAutoPin(unittest.IsolatedAsyncioTestCase):
@@ -303,7 +308,7 @@ class TestDispatchQueueAndAutoPin(unittest.IsolatedAsyncioTestCase):
             )
             self.assertTrue(res_live.ok and not res_live.dry_run and res_live.pinned)
             self.assertEqual(client.send_message.await_count, 2)
-            client.pin_message.assert_awaited_once_with(111, 777, notify=False)
+            client.pin_message.assert_awaited_once_with(111, 777, notify=False, pm_oneside=True)
             self.assertTrue(dq.is_self_sent(777))
 
         # Hard emergency stop blocks Copilot even when enabled

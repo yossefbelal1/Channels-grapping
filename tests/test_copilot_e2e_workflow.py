@@ -141,6 +141,17 @@ class _RealDictFakeCursor:
             mid, fid = params
             if fid in self.db.feedback:
                 self.db.feedback[fid]["control_bot_msg_id"] = mid
+        elif "update ai_reply_feedback set decision = %s" in s and "and decision = 'pending'" in s:
+            dec, final_txt, was_ed, did_pin, fid = params
+            r = self.db.feedback.get(fid)
+            if r and r.get("decision") == "pending":
+                r["decision"] = dec
+                r["final_sent_text"] = final_txt
+                r["was_edited"] = was_ed
+                r["did_pin"] = did_pin
+                self._last_one = {"id": fid}
+            else:
+                self._last_one = None
         elif "update ai_reply_feedback set decision = %s" in s:
             dec, final_txt, was_ed, did_pin, rej_reason, fid = params
             if fid in self.db.feedback:
@@ -404,8 +415,8 @@ class TestCopilotE2EWorkflow(unittest.IsolatedAsyncioTestCase):
             await bot.handle_update({"message": {"from": {"id": 378431580}, "chat": {"id": 378431580}, "text": "/test"}})
             self.assertEqual(bot.get_chat_state(378431580)["mode"], "simulate")
 
-            # 2. Simulate "لا شكرا مش مهتم" -> MUST call real AI (not canned template)
-            await bot.handle_update({"message": {"from": {"id": 378431580}, "chat": {"id": 378431580}, "text": "لا شكرا مش مهتم"}})
+            # 2. Simulate nuanced objection -> MUST call real AI (explicit rejections are 0-token DNC fast-path!)
+            await bot.handle_update({"message": {"from": {"id": 378431580}, "chat": {"id": 378431580}, "text": "محتاج أفكر شوية الأول"}})
             self.assertIn("DECLINE_FIRM", self.sent_msgs[-1]["text"])
             self.assertIn("gemini-3.5-flash-lite", self.sent_msgs[-1]["text"])
 
@@ -428,7 +439,7 @@ class TestCopilotE2EWorkflow(unittest.IsolatedAsyncioTestCase):
 
             # 5. Re-simulate same message -> Gemini prompt MUST receive Tamer's taught edit!
             await bot.handle_update({"message": {"from": {"id": 378431580}, "chat": {"id": 378431580}, "text": "/test"}})
-            await bot.handle_update({"message": {"from": {"id": 378431580}, "chat": {"id": 378431580}, "text": "لا شكرا مش مهتم"}})
+            await bot.handle_update({"message": {"from": {"id": 378431580}, "chat": {"id": 378431580}, "text": "محتاج أفكر شوية الأول"}})
             self.assertIn("طيب حضرتك اتعاملت مع تبادل قبل كدة", captured_prompts[-1])
             self.assertIn("طيب حضرتك اتعاملت مع تبادل قبل كدة", self.sent_msgs[-1]["text"])
 

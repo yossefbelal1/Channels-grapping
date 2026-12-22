@@ -106,11 +106,14 @@ class ScheduledOutboxManager:
         opt_action: str = "NONE",
         was_edited: bool = False,
         initial_delay_range: Tuple[int, int] = (45, 75),
+        idempotency_key: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Enqueue a reply with automatic anti-ban staggering after the last queued item."""
+        """Enqueue a reply with automatic anti-ban staggering and atomic idempotency."""
         conn = self._get_conn()
         now = datetime.datetime.utcnow()
         gap_min, gap_max = get_send_gap_range_sec(self.redis_conn)
+        if idempotency_key is None and feedback_id is not None:
+            idempotency_key = f"fb:{int(feedback_id)}"
 
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
             cur.execute(
@@ -135,30 +138,75 @@ class ScheduledOutboxManager:
                 scheduled_for = base + datetime.timedelta(seconds=delay)
                 pos = cnt + 1
 
-            cur.execute(
-                """
-                INSERT INTO copilot_scheduled_sends (
-                    conversation_id, feedback_id, telegram_user_id, contact_username,
-                    message_text, secondary_bubble, should_pin, opt_action, was_edited,
-                    scheduled_for, status
+            if idempotency_key:
+                cur.execute(
+                    """
+                    INSERT INTO copilot_scheduled_sends (
+                        conversation_id, feedback_id, telegram_user_id, contact_username,
+                        message_text, secondary_bubble, should_pin, opt_action, was_edited,
+                        scheduled_for, status, idempotency_key
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'queued', %s)
+                    ON CONFLICT (idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING
+                    RETURNING id;
+                    """,
+                    (
+                        conversation_id,
+                        feedback_id,
+                        telegram_user_id,
+                        contact_username,
+                        message_text,
+                        secondary_bubble,
+                        bool(should_pin),
+                        str(opt_action or "NONE").upper(),
+                        bool(was_edited),
+                        scheduled_for,
+                        str(idempotency_key)[:128],
+                    ),
                 )
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'queued')
-                RETURNING id;
-                """,
-                (
-                    conversation_id,
-                    feedback_id,
-                    telegram_user_id,
-                    contact_username,
-                    message_text,
-                    secondary_bubble,
-                    bool(should_pin),
-                    str(opt_action or "NONE").upper(),
-                    bool(was_edited),
-                    scheduled_for,
-                ),
-            )
-            item_id = int(_col(cur.fetchone(), "id"))
+                ins_row = cur.fetchone()
+                if ins_row is None:
+                    cur.execute(
+                        "SELECT id, scheduled_for FROM copilot_scheduled_sends WHERE idempotency_key = %s LIMIT 1;",
+                        (str(idempotency_key)[:128],),
+                    )
+                    existing = cur.fetchone() or {}
+                    conn.commit()
+                    ex_ts = _col(existing, "scheduled_for", scheduled_for)
+                    eta_ex = max(0, int((ex_ts - now).total_seconds())) if isinstance(ex_ts, datetime.datetime) else 0
+                    return {
+                        "id": int(_col(existing, "id", 0) or 0),
+                        "scheduled_for": ex_ts,
+                        "queue_position": pos,
+                        "eta_seconds": eta_ex,
+                        "duplicate": True,
+                    }
+                item_id = int(_col(ins_row, "id"))
+            else:
+                cur.execute(
+                    """
+                    INSERT INTO copilot_scheduled_sends (
+                        conversation_id, feedback_id, telegram_user_id, contact_username,
+                        message_text, secondary_bubble, should_pin, opt_action, was_edited,
+                        scheduled_for, status
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'queued')
+                    RETURNING id;
+                    """,
+                    (
+                        conversation_id,
+                        feedback_id,
+                        telegram_user_id,
+                        contact_username,
+                        message_text,
+                        secondary_bubble,
+                        bool(should_pin),
+                        str(opt_action or "NONE").upper(),
+                        bool(was_edited),
+                        scheduled_for,
+                    ),
+                )
+                item_id = int(_col(cur.fetchone(), "id"))
             conn.commit()
         self._sync_queued_gauge()
 
@@ -168,6 +216,7 @@ class ScheduledOutboxManager:
             "scheduled_for": scheduled_for,
             "queue_position": pos,
             "eta_seconds": eta_sec,
+            "duplicate": False,
         }
 
     def list_queued(self, limit: int = 15) -> List[Dict[str, Any]]:

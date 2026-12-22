@@ -168,6 +168,36 @@ class FeedbackLearner:
             )
             conn.commit()
 
+    def claim_card_atomic(
+        self,
+        feedback_id: int,
+        decision: str,
+        final_sent_text: Optional[str] = None,
+        was_edited: bool = False,
+        did_pin: bool = False,
+    ) -> bool:
+        """Atomic double-click guard: transitions pending -> decision exactly once."""
+        conn = self._get_conn()
+        if conn is None:
+            return False
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(
+                """
+                UPDATE ai_reply_feedback
+                SET decision = %s,
+                    final_sent_text = %s,
+                    was_edited = %s,
+                    did_pin = %s,
+                    resolved_at = NOW()
+                WHERE id = %s AND decision = 'pending'
+                RETURNING id;
+                """,
+                (decision, final_sent_text, bool(was_edited), bool(did_pin), int(feedback_id)),
+            )
+            row = cur.fetchone()
+            conn.commit()
+        return row is not None
+
     def get_recent_corrections(self, intent: str, limit: int = 3) -> List[Dict[str, Any]]:
         """Prioritize matching intent edits, then newest global edits."""
         conn = self._get_conn()
@@ -232,6 +262,28 @@ class FeedbackLearner:
         row["total_learned"] = edited + taught + inst_cnt
         row["total_cost_usd"] = float(row.get("total_cost_usd") or 0.0)
         row["conversations_breakdown"] = conv_rows
+
+        # Admin & Revenue Funnel KPIs
+        stage_counts: Dict[str, int] = {}
+        for cr in conv_rows:
+            st = str(cr.get("stage") or "").upper()
+            stage_counts[st] = stage_counts.get(st, 0) + int(cr.get("cnt") or 0)
+        qualified_replies = sum(stage_counts.values())
+        trial_agreed = sum(
+            stage_counts.get(s, 0) for s in ("AGREED_TO_TRIAL", "AWAITING_ADMIN", "ADMIN_PENDING", "ADMIN_GRANTED", "CLOSED_WON")
+        )
+        admin_granted = stage_counts.get("ADMIN_GRANTED", 0) + stage_counts.get("CLOSED_WON", 0)
+        paid_closed = stage_counts.get("CLOSED_WON", 0)
+        rejected_dnc = stage_counts.get("DECLINED", 0) + stage_counts.get("DO_NOT_CONTACT", 0)
+        ai_cost_per_admin = round(row["total_cost_usd"] / admin_granted, 4) if admin_granted > 0 else row["total_cost_usd"]
+        row["funnel"] = {
+            "qualified_replies": qualified_replies,
+            "trial_agreed": trial_agreed,
+            "admin_granted": admin_granted,
+            "paid_closed": paid_closed,
+            "rejected_dnc": rejected_dnc,
+            "ai_cost_per_admin": ai_cost_per_admin,
+        }
         return row
 
     def generate_distillation_report(self, limit: int = 30) -> str:
@@ -329,46 +381,74 @@ class FeedbackLearner:
         instruction_text: str,
         trigger_context: str = "",
         intent: str = "GLOBAL_RULE",
+        instruction_scope: str = "global_policy",
+        expires_at: Optional[Any] = None,
     ) -> int:
-        """Persist a permanent natural-language instruction for Gemini to obey on future turns."""
+        """Persist a scoped natural-language instruction for Gemini to obey on future turns."""
         conn = self._get_conn()
         if conn is None:
             return 0
+        allowed_scopes = {"global_policy", "style_rule", "customer_only", "temporary_with_expiry"}
+        scope = instruction_scope if instruction_scope in allowed_scopes else "global_policy"
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
             cur.execute(
                 """
                 INSERT INTO ai_reply_feedback (
                     conversation_id, trigger_message_text, detected_intent, stage, route_mode,
-                    decision, final_sent_text, was_edited, resolved_at
+                    decision, final_sent_text, was_edited, resolved_at, instruction_scope, expires_at
                 )
-                VALUES (NULL, %s, %s, 'INSTRUCTION', 'gemini_instruction', 'gemini_instruction', %s, TRUE, NOW())
+                VALUES (NULL, %s, %s, 'INSTRUCTION', 'gemini_instruction', 'gemini_instruction', %s, TRUE, NOW(), %s, %s)
                 RETURNING id;
                 """,
-                ((trigger_context or "توجيه دائم لـ Gemini").strip()[:300], (intent or "GLOBAL_RULE").upper(), instruction_text.strip()),
+                (
+                    (trigger_context or "توجيه دائم لـ Gemini").strip()[:300],
+                    (intent or "GLOBAL_RULE").upper(),
+                    instruction_text.strip(),
+                    scope,
+                    expires_at,
+                ),
             )
             fid = int(_col(cur.fetchone(), "id"))
             conn.commit()
         return fid
 
-    def get_active_instructions(self, limit: int = 8) -> List[str]:
-        """Return newest permanent Instructions for Gemini as plain strings."""
+    def get_active_instructions(self, limit: int = 8, scope: Optional[str] = None) -> List[str]:
+        """Return newest non-expired permanent Instructions for Gemini as plain strings."""
         conn = self._get_conn()
         if conn is None or limit <= 0:
             return []
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
-            cur.execute(
-                """
-                SELECT final_sent_text
-                FROM ai_reply_feedback
-                WHERE decision = 'gemini_instruction'
-                  AND was_edited = TRUE
-                  AND final_sent_text IS NOT NULL
-                  AND final_sent_text != ''
-                ORDER BY resolved_at DESC NULLS LAST, id DESC
-                LIMIT %s;
-                """,
-                (int(limit),),
-            )
+            if scope:
+                cur.execute(
+                    """
+                    SELECT final_sent_text
+                    FROM ai_reply_feedback
+                    WHERE decision = 'gemini_instruction'
+                      AND was_edited = TRUE
+                      AND final_sent_text IS NOT NULL
+                      AND final_sent_text != ''
+                      AND COALESCE(instruction_scope, 'global_policy') = %s
+                      AND (expires_at IS NULL OR expires_at > NOW())
+                    ORDER BY resolved_at DESC NULLS LAST, id DESC
+                    LIMIT %s;
+                    """,
+                    (scope, int(limit)),
+                )
+            else:
+                cur.execute(
+                    """
+                    SELECT final_sent_text
+                    FROM ai_reply_feedback
+                    WHERE decision = 'gemini_instruction'
+                      AND was_edited = TRUE
+                      AND final_sent_text IS NOT NULL
+                      AND final_sent_text != ''
+                      AND (expires_at IS NULL OR expires_at > NOW())
+                    ORDER BY resolved_at DESC NULLS LAST, id DESC
+                    LIMIT %s;
+                    """,
+                    (int(limit),),
+                )
             return [str(_col(r, "final_sent_text", "")).strip() for r in cur.fetchall() if _col(r, "final_sent_text")]
 
     def delete_correction(self, feedback_id: int) -> bool:

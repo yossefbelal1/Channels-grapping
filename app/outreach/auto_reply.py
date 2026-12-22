@@ -93,6 +93,28 @@ class AutoReplyEngine:
 
                 raw_username = (getattr(sender, 'username', None) or '').strip().lstrip('@')
 
+                # DNC / Explicit Rejection Fast-Path guard (never auto-reply Message #2 to DNC leads)
+                try:
+                    if self.redis_conn.sismember("outreach:dnc_contacts", str(sender_id)) or (
+                        raw_username and self.redis_conn.sismember("outreach:dnc_contacts", raw_username.lower())
+                    ):
+                        logging.info(f"Auto-Reply Engine: Skipping DNC contact @{raw_username} ({sender_id}).")
+                        return
+                except Exception:
+                    pass
+                try:
+                    incoming_txt = (getattr(event, 'raw_text', '') or '').strip()
+                    if incoming_txt:
+                        from app.sales_copilot.intent_router import IntentRouter
+                        if IntentRouter().route(incoming_txt).route_mode == "zero_token_reject":
+                            self.redis_conn.sadd("outreach:dnc_contacts", str(sender_id))
+                            if raw_username:
+                                self.redis_conn.sadd("outreach:dnc_contacts", raw_username.lower())
+                            logging.info(f"Auto-Reply Engine: Firm rejection from @{raw_username}; added to DNC and skipped Message #2.")
+                            return
+                except Exception:
+                    pass
+
                 # Distributed lock to serialize concurrent message events from the same sender
                 lock_key = f"autoreply_lock:user:{sender_id}"
                 if not self.redis_conn.set(lock_key, "1", nx=True, ex=60):

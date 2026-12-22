@@ -24,8 +24,10 @@ _PAYMENT_CLAIM_PATTERNS = (
 )
 
 _DECLINE_FIRM_PATTERNS = (
-    r"مش\s*مهتم", r"لا\s*شكراً?", r"مش\s*عايز", r"مش\s*محتاج", r"متبعتش", r"لا\s*ابحث",
-    r"not\s*interested", r"no\s*thanks?", r"stop\s*messaging", r"ماليش\s*فيها",
+    r"مش\s*مهتم", r"لا\s*شكراً?", r"مش\s*عايز", r"مش\s*محتاج", r"متبعتش", r"بلاش\s*تبعت",
+    r"وقف\s*(?:ال)?رسايل", r"امسحني", r"احذفني", r"لا\s*ابحث", r"ماليش\s*فيها",
+    r"not\s*interested", r"no\s*thanks?", r"stop\s*messaging", r"^\s*stop\s*$",
+    r"unsubscribe", r"don'?t\s*contact",
 )
 
 _PRICE_OBJECTION_PATTERNS = (
@@ -116,7 +118,7 @@ class IntentRouter:
             return ("PAYMENT_CLAIM", "llm_low", "low", "photo relayed directly to owner")
 
         if _matches_any(lower, _DECLINE_FIRM_PATTERNS):
-            return ("DECLINE_FIRM", "llm_low", "low", "firm decline")
+            return ("DECLINE_FIRM", "zero_token_reject", "none", "explicit firm rejection (0 tokens)")
 
         # Objections get 'medium' thinking budget
         if _matches_any(lower, _PRICE_OBJECTION_PATTERNS):

@@ -4740,6 +4740,15 @@ class LeadValidator:
                     already_sent_res = cur.fetchone()
                     already_sent_count = already_sent_res['count'] if already_sent_res else 0
 
+                    if self.redis_conn and self.redis_conn.sismember("outreach:dnc_contacts", target_username.lower().strip()):
+                        logging.info(f"Campaign Dispatcher: @{target_username} is in DNC list. Skipping log ID {log_id}.")
+                        cur.execute(
+                            "UPDATE campaign_logs SET status = 'skipped', error_message = %s, sent_at = %s WHERE id = %s",
+                            ("Skipped: Contact is marked DO_NOT_CONTACT", datetime.now(), log_id)
+                        )
+                        conn.commit()
+                        continue
+
                     if already_sent_count > 0 or (self.redis_conn and self.redis_conn.sismember("outreach:messaged_contacts", target_username.lower().strip())):
                         logging.info(f"Campaign Dispatcher: Contact @{target_username} was ALREADY messaged previously. Skipping duplicate log ID {log_id} (channel @{channel_username}).")
                         cur.execute(
@@ -4816,7 +4825,10 @@ class LeadValidator:
                             conn.commit()
                             continue
 
-                        media_files = self._resolve_media_list(media_path)
+                        allow_cold_media = os.getenv("ALLOW_COLD_OUTREACH_MEDIA", "false").strip().lower() in ("1", "true", "yes", "on")
+                        media_files = self._resolve_media_list(media_path) if allow_cold_media else []
+                        if not allow_cold_media and media_path:
+                            logging.info(f"Campaign Dispatcher: Unsolicited cold outreach media suppressed for @{target_username} (ALLOW_COLD_OUTREACH_MEDIA=false).")
                         async def _do_campaign_send():
                             if media_files:
                                 try:

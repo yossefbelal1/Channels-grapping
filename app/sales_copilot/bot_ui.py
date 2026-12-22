@@ -22,6 +22,7 @@ STAGE_LABELS: Dict[str, str] = {
     "ADMIN_GRANTED": "👑 تم رفعك أدمن!",
     "CLOSED_WON": "🏆 عميل حالي",
     "DECLINED": "🚫 غير مهتم",
+    "DO_NOT_CONTACT": "⛔ عدم تواصل (DNC)",
     "HUMAN_HANDOFF": "✋ استلام يدوي",
 }
 
@@ -642,6 +643,13 @@ def render_stats_screen(stats: Dict[str, Any]) -> tuple:
     cache_t = int(stats.get("total_cached_tokens", 0) or 0)
     out_t = int(stats.get("total_output_tokens", 0) or 0)
     cost = float(stats.get("total_cost_usd", 0.0) or 0.0)
+    funnel = stats.get("funnel") or {}
+    f_q = int(funnel.get("qualified_replies", 0) or 0)
+    f_tr = int(funnel.get("trial_agreed", 0) or 0)
+    f_adm = int(funnel.get("admin_granted", 0) or 0)
+    f_paid = int(funnel.get("paid_closed", 0) or 0)
+    f_dnc = int(funnel.get("rejected_dnc", 0) or 0)
+    f_cpa = float(funnel.get("ai_cost_per_admin", 0.0) or 0.0)
 
     text = (
         "<b>📊 إحصائيات الأداء والتكلفة</b>\n"
@@ -650,6 +658,11 @@ def render_stats_screen(stats: Dict[str, Any]) -> tuple:
         f"• إجمالي البطاقات: <b>{total}</b> (معلّق: {pending} | محسوم: {resolved})\n"
         f"• إرسال مباشر: <b>{unedited}</b> | تصحيحات: <b>{edited}</b> | رفض: <b>{rejected}</b>\n"
         f"• ⚡ ردود 0-توكن: <b>{zero_tok}</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        "<b>🏆 قمع التحويل (Admin & Revenue Funnel):</b>\n"
+        f"• ردود مؤهلة: <b>{f_q}</b> | موافق تجربة: <b>{f_tr}</b>\n"
+        f"• 👑 أدمن فعلي (My_Channels): <b>{f_adm}</b> | مدفوع: <b>{f_paid}</b>\n"
+        f"• ⛔ مرفوض / DNC: <b>{f_dnc}</b> | تكلفة AI/أدمن: <code>${f_cpa:.4f}</code>\n"
         "━━━━━━━━━━━━━━━━━━\n"
         f"🔤 <b>التوكنز:</b> In <code>{in_t:,}</code> | Cache <code>{cache_t:,}</code> | Out <code>{out_t:,}</code>\n"
         f"💵 <b>التكلفة التقديرية:</b> <code>${cost:.4f}</code>"

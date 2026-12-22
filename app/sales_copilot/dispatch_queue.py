@@ -81,6 +81,31 @@ def should_pause_background_work(redis_conn, db_conn=None) -> Tuple[bool, str]:
     return False, ""
 
 
+def verify_dispatch_safety(redis_conn, require_session_lock: bool = False) -> Tuple[bool, str]:
+    """
+    Fail-closed safety check before dispatching any live Telegram message.
+    If Redis is unreachable or a required session lock cannot be verified,
+    refuse to dispatch rather than risking AUTH_KEY_DUPLICATED or duplicate sends.
+    """
+    if redis_conn is None:
+        return False, "redis_unavailable_fail_closed"
+    try:
+        if hasattr(redis_conn, "ping"):
+            pong = redis_conn.ping()
+            if pong is False:
+                return False, "redis_ping_failed_fail_closed"
+        if require_session_lock:
+            lock_val = redis_conn.get("lock:session:user_session")
+            if not lock_val:
+                return False, "session_lock_missing_fail_closed"
+        blocked, reason = is_kill_switch_active(redis_conn)
+        if blocked:
+            return False, f"kill_switch:{reason}"
+    except Exception as exc:
+        return False, f"redis_error_fail_closed:{type(exc).__name__}"
+    return True, "ok"
+
+
 def is_copilot_enabled(redis_conn=None) -> bool:
     if redis_conn is not None:
         try:
@@ -191,10 +216,10 @@ class AccountDispatchQueue:
         should_pin: bool = False,
     ) -> SendResult:
         """Send a human-approved Copilot reply safely through the global single-lane queue."""
-        blocked, reason = self.is_hard_blocked()
-        if blocked:
-            logger.warning(f"AccountDispatchQueue: Copilot send blocked by hard kill switch ({reason}).")
-            return SendResult(ok=False, error=f"kill_switch:{reason}")
+        safe_ok, safe_reason = verify_dispatch_safety(self.redis_conn, require_session_lock=False)
+        if not safe_ok:
+            logger.warning(f"AccountDispatchQueue: Copilot send blocked fail-closed ({safe_reason}).")
+            return SendResult(ok=False, error=safe_reason)
 
         if is_copilot_dry_run(self.redis_conn):
             logger.info(
@@ -261,11 +286,11 @@ class AccountDispatchQueue:
                     secondary_id = getattr(sent_secondary, "id", None)
                     self._record_self_sent(secondary_id)
 
-                # 6. Optional silent auto-pin for low-token future memory
+                # 6. Optional one-sided silent auto-pin for low-token future memory (never pins on client side!)
                 pinned_ok = False
                 if should_pin and primary_id:
                     try:
-                        await user_client.pin_message(peer, primary_id, notify=False)
+                        await user_client.pin_message(peer, primary_id, notify=False, pm_oneside=True)
                         pinned_ok = True
                     except Exception as pin_err:
                         logger.warning(f"AccountDispatchQueue: Silent pin failed for chat {chat_id}: {pin_err}")
