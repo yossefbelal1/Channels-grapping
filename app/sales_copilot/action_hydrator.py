@@ -40,6 +40,11 @@ _VAGUE_EXTERNAL_ADMIN_RE = re.compile(
     re.IGNORECASE,
 )
 
+_EXTERNAL_POST_EXCEPTION_RE = re.compile(
+    r"(?:ما\s*عدا\s*النشر|عدا\s*النشر|[إا]لا\s*النشر|لحد\s*النشر|except\s+posting)",
+    re.IGNORECASE,
+)
+
 _FREE_TRIAL_RE = re.compile(
     r"(?:فترة\s*تجريبية|تجربة\s*مجاني|شهر\s*مجان|أسبوع\s*مجان|free\s*trial)",
     re.IGNORECASE,
@@ -142,6 +147,9 @@ class ActionHydrator:
                 if "قفل" not in txt and "كل الصلاحيات" not in txt:
                     r.warnings.append("صياغة مبهمة للنشر الخارجي — يجب طلب قفل كل الصلاحيات حتى النشر")
                     r.is_safe_for_autopilot = False
+            if (tag == "REQUEST_ADMIN_EXTERNAL" or "خارجي" in txt or "external" in txt.lower()) and _EXTERNAL_POST_EXCEPTION_RE.search(txt):
+                r.warnings.append("مخالف للنشر الخارجي: يجب قفل كل الصلاحيات 100% بدون استثناء النشر")
+                r.is_safe_for_autopilot = False
             if r.warnings:
                 combined.is_safe_for_autopilot = False
                 for w in r.warnings:
@@ -172,6 +180,10 @@ class ActionHydrator:
             if tag == "SEND_BINANCE_PAYMENT" and agreement_status != "accepted":
                 opt["action_tag"] = "NONE"
                 res.warnings.append(f"خيار {idx}: تم حظر إرسال الدفع قبل تأكيد الاتفاق على السعر")
+                res.is_safe_for_autopilot = False
+            elif tag == "REQUEST_ADMIN_EXTERNAL" and agreement_status != "accepted":
+                opt["action_tag"] = "NONE"
+                res.warnings.append(f"خيار {idx}: تم حظر طلب أدمن النشر الخارجي قبل تأكيد الاتفاق على السعر")
                 res.is_safe_for_autopilot = False
             if str(channel_tier or "").upper() == "WEAK_PREPAID_ONLY" and _FREE_TRIAL_RE.search(txt):
                 res.warnings.append(f"خيار {idx}: قناة WEAK_PREPAID_ONLY — ممنوع عرض تجربة مجانية")

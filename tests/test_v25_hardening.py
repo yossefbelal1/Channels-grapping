@@ -603,6 +603,36 @@ class TestV25Hardening(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(facts["is_partial_history"])
         self.assertLess(len(contents), len(long_msgs))
 
+    def test_external_admin_blocks_post_exception_phrases(self):
+        hydrator = ActionHydrator(CopilotConfigStore())
+        for bad in (
+            "ارفعني أدمن واقفل كل الصلاحيات ما عدا النشر",
+            "ارفعني أدمن عدا النشر",
+            "اقفل كل الصلاحيات إلا النشر",
+            "اقفل عني كل الصلاحيات لحد النشر",
+            "Turn off all permissions except posting",
+        ):
+            r = hydrator.validate_options([{"text": bad, "action_tag": "REQUEST_ADMIN_EXTERNAL"}])
+            self.assertFalse(r.is_safe_for_autopilot, f"Should block: {bad}")
+
+        r_ok = hydrator.validate_options([{
+            "text": "ارفعني أدمن واقفل عني كل الصلاحيات 100% لا نشر ولا حذف ولا تعديل عشان السيستم يشتغل",
+            "action_tag": "REQUEST_ADMIN_EXTERNAL",
+        }])
+        self.assertTrue(r_ok.is_safe_for_autopilot, r_ok.warning_badge)
+
+    def test_external_admin_blocked_before_price_agreement(self):
+        hydrator = ActionHydrator(CopilotConfigStore())
+        opts_neg = [{"text": "ارفعني أدمن واقفل كل الصلاحيات 100%", "action_tag": "REQUEST_ADMIN_EXTERNAL"}]
+        res_neg = hydrator.enforce_option_guards(opts_neg, deal_facts={"agreement_status": "negotiating"})
+        self.assertEqual(opts_neg[0]["action_tag"], "NONE")
+        self.assertFalse(res_neg.is_safe_for_autopilot)
+
+        opts_acc = [{"text": "ارفعني أدمن واقفل عني كل الصلاحيات 100% لا نشر ولا حذف ولا تعديل", "action_tag": "REQUEST_ADMIN_EXTERNAL"}]
+        res_acc = hydrator.enforce_option_guards(opts_acc, deal_facts={"agreement_status": "accepted"})
+        self.assertEqual(opts_acc[0]["action_tag"], "REQUEST_ADMIN_EXTERNAL")
+        self.assertTrue(res_acc.is_safe_for_autopilot, res_acc.warning_badge)
+
 
 if __name__ == "__main__":
     unittest.main()
