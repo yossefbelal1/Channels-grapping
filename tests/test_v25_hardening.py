@@ -725,6 +725,95 @@ class TestV25Hardening(unittest.IsolatedAsyncioTestCase):
         self.assertIn("CHANNEL_ALREADY_KNOWN=True", sys_inst)
         self.assertNotIn("ACCOUNT_MGMT", sys_inst)
 
+    def test_outreach_late_write_cannot_overwrite_newer_inbound_msg_id(self):
+        with open(os.path.join(os.path.dirname(__file__), "..", "app", "outreach", "auto_reply.py"), "r", encoding="utf-8") as f:
+            src = f.read()
+        self.assertIn("GREATEST(COALESCE(lead_conversations.last_outbound_message_id, 0)", src)
+        self.assertIn("GREATEST(COALESCE(lead_conversations.last_inbound_message_id, 0)", src)
+        self.assertIn("THEN 'inbound'", src)
+        # Verify exact SQL ordering rule with simulated race: inbound 35075 > outbound 35070
+        existing_in = 35075
+        existing_out = 0
+        late_out = 35070
+        new_out = max(existing_out, late_out)
+        new_sender = "inbound" if existing_in > new_out else "outbound"
+        self.assertEqual(new_out, 35070)
+        self.assertEqual(new_sender, "inbound")
+
+    def test_send_read_acknowledge_passes_explicit_max_id(self):
+        with open(os.path.join(os.path.dirname(__file__), "..", "app", "outreach", "auto_reply.py"), "r", encoding="utf-8") as f:
+            src = f.read()
+        self.assertIn("send_read_acknowledge(event.chat_id, max_id=preceding_client_msg_id)", src)
+        self.assertIn("send_read_acknowledge(peer, max_id=int(preceding_fb_in_id))", src)
+        self.assertNotIn("send_read_acknowledge(event.chat_id)", src)
+        self.assertNotIn("send_read_acknowledge(peer)", src)
+
+    def test_text_commitment_guard_blocks_free_trial_under_action_tag_none(self):
+        hydrator = ActionHydrator(CopilotConfigStore())
+        # Even with action_tag='NONE', free trial on prepaid_only_strict / used / WEAK must be blocked!
+        opts_strict = [{"text": "ممكن نبدأ معاك فترة تجريبية مجانية", "action_tag": "NONE"}]
+        res1 = hydrator.enforce_option_guards(opts_strict, prepaid_only_strict=True)
+        self.assertFalse(res1.is_safe_for_autopilot)
+
+        res2 = hydrator.enforce_option_guards(
+            [{"text": "خد تجربة مجانية أسبوع", "action_tag": "NONE"}],
+            deal_facts={"trial_status": "used"},
+        )
+        self.assertFalse(res2.is_safe_for_autopilot)
+
+        res3 = hydrator.validate_text("ممكن نص السعر أو الدفع بعد النتيجة")
+        self.assertFalse(res3.is_safe_for_autopilot)
+        res4 = hydrator.validate_text("أضمنلك 200 عضو مضمون 100%")
+        self.assertFalse(res4.is_safe_for_autopilot)
+
+    def test_enum_guard_allows_trading_pairs_like_xau_usd_and_usdt(self):
+        hydrator = ActionHydrator(CopilotConfigStore())
+        r_ok = hydrator.validate_text(
+            "شفت شغلك في توصيات الذهب XAU_USD و BTC_USDT و EUR_USD والدفع USDT TRC20 لقناة VIP"
+        )
+        self.assertTrue(r_ok.is_safe_for_autopilot, r_ok.warning_badge)
+        r_bad = hydrator.validate_text("مناسب لتخصص ACCOUNT_MGMT و REQUEST_ADMIN_EXTERNAL")
+        self.assertFalse(r_bad.is_safe_for_autopilot)
+
+    def test_db_followup_queue_finds_read_chats_after_24h_and_excludes_rejected(self):
+        from app.sales_copilot.unread_scanner import UnreadLeadScanner
+        scanner = UnreadLeadScanner()
+        fake_conn = MagicMock()
+        cur = MagicMock()
+        captured_sql = {}
+
+        def _capture_exec(sql, params=None):
+            captured_sql["q"] = sql
+
+        cur.execute.side_effect = _capture_exec
+        cur.fetchall.return_value = [
+            {
+                "conv_id": 10,
+                "lead_id": "abc",
+                "campaign_log_id": "log1",
+                "telegram_user_id": 12345,
+                "contact_username": "bs8222",
+                "stage": "PITCH_SENT",
+                "last_outbound_at": datetime.datetime(2026, 12, 21, 10, 0, 0),
+                "followup_count": 0,
+                "channel_username": "gold_vip",
+                "member_count": 4437,
+                "tier": "Tier_A",
+                "outreach_priority": "P0",
+                "hours_since_out": 26.5,
+            }
+        ]
+        fake_conn.cursor.return_value.__enter__.return_value = cur
+
+        rows = scanner.query_db_followup_queue(fake_conn)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["turn_mode"], "outbound_followup_nudge")
+        self.assertAlmostEqual(rows[0]["hours_since_last_outbound"], 26.5, delta=0.1)
+        q_up = captured_sql["q"].upper()
+        self.assertIn("INTERVAL '24 HOURS'", q_up)
+        self.assertIn("REJECTED", q_up)
+        self.assertIn("DO_NOT_CONTACT", q_up)
+
 
 if __name__ == "__main__":
     unittest.main()

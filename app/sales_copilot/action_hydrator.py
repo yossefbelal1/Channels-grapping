@@ -50,11 +50,23 @@ _FREE_TRIAL_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Block raw internal database/system enums from ever leaking into client-facing Arabic replies
+# Block ONLY explicit internal system/enum tokens (allows real trading symbols like XAU_USD, BTC_USDT, EUR_USD, USDT, TRC20, VIP)
 _INTERNAL_ENUM_LEAK_RE = re.compile(
     r"\b(?:ACCOUNT_MGMT|VIP_SIGNALS|GOLD_XAU|COPY_TRADING|FUNDED_ACCOUNTS|"
     r"STRONG_FREE_MONTH_ELIGIBLE|MEDIUM_WEEK_TRIAL_ONLY|WEAK_PREPAID_ONLY|"
-    r"TIER_[A-D]|P[0-4]|[A-Z]{2,}_[A-Z0-9_]{2,})\b"
+    r"TIER_[A-D]|P[0-4]|REQUEST_ADMIN_[A-Z_]+|SEND_BINANCE_[A-Z_]+|"
+    r"ALERT_TAMER_[A-Z_]+|MARK_DECLINED|SEND_NETWORK_FOLDER)\b"
+)
+
+_UNAUTH_DISCOUNT_RE = re.compile(
+    r"(?:نص\s*السعر|نصف\s*السعر|خصم\s*(?:[3-9]\d|100)\s*%|ادفع\s*بعد\s*النتيج|"
+    r"الدفع\s*بعد\s*النتيج|pay\s*after\s*results|50%\s*off)",
+    re.IGNORECASE,
+)
+
+_UNVERIFIED_GUARANTEE_RE = re.compile(
+    r"(?:[أا]ضمنلك|مضمون\s*100\s*%|guaranteed\s+\d+\s*(?:members?|subs?|subscribers?))",
+    re.IGNORECASE,
 )
 
 
@@ -148,6 +160,14 @@ class ActionHydrator:
             res.warnings.append(f"تسريب رمز داخلي للنظام في رد العميل ({', '.join(dict.fromkeys(enum_hits))})")
             res.is_safe_for_autopilot = False
 
+        # 8. Text-Level Commercial Commitment Guards (runs regardless of action_tag, even NONE)
+        if _UNAUTH_DISCOUNT_RE.search(text):
+            res.warnings.append("خصم أو وعد دفع غير مصرح به في نص الرد")
+            res.is_safe_for_autopilot = False
+        if _UNVERIFIED_GUARANTEE_RE.search(text):
+            res.warnings.append("وعد ضمان أرقام غير متحقق منه في نص الرد")
+            res.is_safe_for_autopilot = False
+
         return res
 
     def validate_options(self, options: List[Dict]) -> ValidationResult:
@@ -174,17 +194,24 @@ class ActionHydrator:
         options: List[Dict],
         deal_facts: Optional[Dict] = None,
         channel_tier: Optional[str] = None,
+        prepaid_only_strict: bool = False,
     ) -> ValidationResult:
         """
         Programmatically enforce hard business guards directly on generated options:
-          1) No Premature Payment: downgrade SEND_BINANCE_PAYMENT -> NONE unless agreement_status == 'accepted'
-          2) Strict External Wording: flag vague 'ابعتلي الصلاحيات'
+          1) No Premature Payment / External Admin: downgrade unless agreement_status == 'accepted'
+          2) Strict External Wording: flag vague 'ابعتلي الصلاحيات' & 'ما عدا النشر'
           3) Mandatory Admin: block 'بدون أدمن' claims
-          4) Prepaid-Only Strict: flag free-trial mentions on WEAK_PREPAID_ONLY channels
-          5) Confidentiality / Wallet / Price floors
+          4) Text-Level Free Trial Block (even under action_tag=NONE) on WEAK/prepaid_only_strict/used/expired
+          5) Confidentiality / Wallet / Price floors / Internal Enum leaks
         """
         facts = deal_facts or {}
         agreement_status = str(facts.get("agreement_status") or "negotiating").lower()
+        trial_status = str(facts.get("trial_status") or "not_offered").lower()
+        forbid_trial = bool(
+            prepaid_only_strict
+            or str(channel_tier or "").upper() == "WEAK_PREPAID_ONLY"
+            or trial_status in ("used", "expired")
+        )
         res = self.validate_options(options)
 
         for idx, opt in enumerate(options, start=1):
@@ -198,8 +225,8 @@ class ActionHydrator:
                 opt["action_tag"] = "NONE"
                 res.warnings.append(f"خيار {idx}: تم حظر طلب أدمن النشر الخارجي قبل تأكيد الاتفاق على السعر")
                 res.is_safe_for_autopilot = False
-            if str(channel_tier or "").upper() == "WEAK_PREPAID_ONLY" and _FREE_TRIAL_RE.search(txt):
-                res.warnings.append(f"خيار {idx}: قناة WEAK_PREPAID_ONLY — ممنوع عرض تجربة مجانية")
+            if forbid_trial and _FREE_TRIAL_RE.search(txt):
+                res.warnings.append(f"خيار {idx}: ممنوع عرض تجربة مجانية (prepaid_only / تجربة مستهلكة)")
                 res.is_safe_for_autopilot = False
         return res
 

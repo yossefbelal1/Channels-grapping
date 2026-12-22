@@ -93,6 +93,15 @@ def merge_messages_into_turns(messages: List[Dict[str, Any]], max_turns: int = 5
     return [{k: v for k, v in t.items() if k != "_norm"} for t in trimmed]
 
 
+def _to_naive_utc(raw_dt: Any) -> Any:
+    if raw_dt is None:
+        return None
+    if hasattr(raw_dt, "tzinfo") and raw_dt.tzinfo is not None:
+        import datetime as _dt
+        return raw_dt.astimezone(_dt.timezone.utc).replace(tzinfo=None)
+    return raw_dt
+
+
 def compute_turn_mode_from_history(
     messages: List[Dict[str, Any]],
     followup_count: int = 0,
@@ -652,24 +661,76 @@ class SalesCopilotEngine:
                     )
             if update_activity_ts:
                 if sender_role == "lead":
-                    cur.execute(
-                        "UPDATE lead_conversations SET last_lead_msg_at = NOW(), updated_at = NOW() WHERE id = %s;",
-                        (conversation_id,),
-                    )
+                    if telegram_msg_id is not None:
+                        cur.execute(
+                            """
+                            UPDATE lead_conversations
+                            SET last_lead_msg_at = NOW(),
+                                last_inbound_at = COALESCE(%s, NOW()),
+                                last_inbound_message_id = GREATEST(COALESCE(last_inbound_message_id, 0), %s),
+                                last_message_sender = CASE
+                                    WHEN GREATEST(COALESCE(last_inbound_message_id, 0), %s) >= COALESCE(last_outbound_message_id, 0)
+                                    THEN 'inbound' ELSE 'outbound'
+                                END,
+                                updated_at = NOW()
+                            WHERE id = %s;
+                            """,
+                            (created_at, int(telegram_msg_id), int(telegram_msg_id), conversation_id),
+                        )
+                    else:
+                        cur.execute(
+                            "UPDATE lead_conversations SET last_lead_msg_at = NOW(), updated_at = NOW() WHERE id = %s;",
+                            (conversation_id,),
+                        )
                 elif sender_role == "tamer_human":
-                    cur.execute(
-                        "UPDATE lead_conversations SET last_human_msg_at = NOW(), updated_at = NOW() WHERE id = %s;",
-                        (conversation_id,),
-                    )
+                    if telegram_msg_id is not None:
+                        cur.execute(
+                            """
+                            UPDATE lead_conversations
+                            SET last_human_msg_at = NOW(),
+                                last_outbound_at = COALESCE(%s, NOW()),
+                                last_outbound_message_id = GREATEST(COALESCE(last_outbound_message_id, 0), %s),
+                                last_message_sender = CASE
+                                    WHEN GREATEST(COALESCE(last_outbound_message_id, 0), %s) > COALESCE(last_inbound_message_id, 0)
+                                    THEN 'outbound' ELSE 'inbound'
+                                END,
+                                updated_at = NOW()
+                            WHERE id = %s;
+                            """,
+                            (created_at, int(telegram_msg_id), int(telegram_msg_id), conversation_id),
+                        )
+                    else:
+                        cur.execute(
+                            "UPDATE lead_conversations SET last_human_msg_at = NOW(), updated_at = NOW() WHERE id = %s;",
+                            (conversation_id,),
+                        )
                 elif sender_role == "ai_copilot":
-                    cur.execute(
-                        "UPDATE lead_conversations SET last_ai_msg_at = NOW(), ai_turn_count = ai_turn_count + 1, updated_at = NOW() WHERE id = %s;",
-                        (conversation_id,),
-                    )
+                    if telegram_msg_id is not None:
+                        cur.execute(
+                            """
+                            UPDATE lead_conversations
+                            SET last_ai_msg_at = NOW(),
+                                last_outbound_at = COALESCE(%s, NOW()),
+                                last_outbound_message_id = GREATEST(COALESCE(last_outbound_message_id, 0), %s),
+                                last_message_sender = CASE
+                                    WHEN GREATEST(COALESCE(last_outbound_message_id, 0), %s) > COALESCE(last_inbound_message_id, 0)
+                                    THEN 'outbound' ELSE 'inbound'
+                                END,
+                                ai_turn_count = ai_turn_count + 1,
+                                updated_at = NOW()
+                            WHERE id = %s;
+                            """,
+                            (created_at, int(telegram_msg_id), int(telegram_msg_id), conversation_id),
+                        )
+                    else:
+                        cur.execute(
+                            "UPDATE lead_conversations SET last_ai_msg_at = NOW(), ai_turn_count = ai_turn_count + 1, updated_at = NOW() WHERE id = %s;",
+                            (conversation_id,),
+                        )
             conn.commit()
 
     def get_conversation_history(self, conversation_id: int, max_messages: int = 200) -> List[Dict[str, Any]]:
-        """Fetch chronological full conversation history (preserving timestamps for >6h gap markers)."""
+        """Fetch chronological full history ordered strictly by telegram_msg_id ASC (ignoring phantom DRY_RUN rows)."""
         conn = self._conn()
         if conn is None:
             return []
@@ -679,7 +740,8 @@ class SalesCopilotEngine:
                 SELECT sender_role, message_type, content_text, created_at, telegram_msg_id
                 FROM conversation_messages
                 WHERE conversation_id = %s
-                ORDER BY created_at DESC, id DESC
+                  AND NOT (sender_role = 'ai_copilot' AND telegram_msg_id IS NULL)
+                ORDER BY COALESCE(telegram_msg_id, 0) DESC, created_at DESC, id DESC
                 LIMIT %s;
                 """,
                 (conversation_id, int(max_messages)),
@@ -751,10 +813,76 @@ class SalesCopilotEngine:
         preserving direction, timestamps, and concise placeholders for non-text media.
         Tracked via `history_synced_at` on `lead_conversations`.
         """
-        if conv.get("history_synced_at") or not self.user_client:
+        if not self.user_client:
             return conv
 
         conv_id = int(conv["id"])
+        # Incremental sync when already backfilled: fetch ONLY messages newer than max_saved telegram_msg_id
+        if conv.get("history_synced_at"):
+            conn_inc = self._conn()
+            max_saved_id = 0
+            if conn_inc is not None:
+                try:
+                    with conn_inc.cursor() as cur_inc:
+                        cur_inc.execute(
+                            "SELECT COALESCE(MAX(telegram_msg_id), 0) FROM conversation_messages WHERE conversation_id = %s;",
+                            (conv_id,),
+                        )
+                        row_inc = cur_inc.fetchone()
+                        max_saved_id = int((row_inc[0] if not isinstance(row_inc, dict) else next(iter(row_inc.values()))) or 0)
+                except Exception:
+                    max_saved_id = 0
+            if max_saved_id <= 0:
+                return conv
+            if peer is None:
+                try:
+                    if conv.get("telegram_user_id"):
+                        peer = await self.user_client.get_input_entity(int(conv["telegram_user_id"]))
+                    elif conv.get("contact_username"):
+                        peer = await self.user_client.get_input_entity(str(conv["contact_username"]).strip().lstrip("@"))
+                except Exception:
+                    return conv
+            if peer is None:
+                return conv
+            try:
+                newer = await self.user_client.get_messages(peer, limit=25, min_id=max_saved_id)
+            except Exception as exc:
+                if exc.__class__.__name__ == "FloodWaitError":
+                    from app.sales_copilot.dispatch_queue import record_account_floodwait
+                    record_account_floodwait(self.redis_conn, seconds=int(getattr(exc, "seconds", 0)))
+                return conv
+            for m in reversed(list(newer or [])):
+                is_out = bool(getattr(m, "out", False))
+                role = "tamer_human" if is_out else "lead"
+                actor = "Tamer" if is_out else "Client"
+                raw_txt = (getattr(m, "message", "") or "").strip()
+                msg_type = "text"
+                if getattr(m, "photo", None):
+                    msg_type = "photo"
+                    content = f"[{actor} sent an image/screenshot]" + (f" {raw_txt}" if raw_txt else "")
+                elif getattr(m, "voice", None):
+                    msg_type = "voice"
+                    content = f"[{actor} sent a voice note: {raw_txt}]" if raw_txt else f"[{actor} sent a voice note]"
+                elif getattr(m, "sticker", None):
+                    msg_type = "sticker"
+                    content = f"[{actor} sent a sticker]"
+                elif getattr(m, "media", None) and not raw_txt:
+                    msg_type = "media"
+                    content = f"[{actor} sent a media file]"
+                else:
+                    content = raw_txt
+                if not content:
+                    continue
+                self.record_message(
+                    conversation_id=conv_id,
+                    sender_role=role,
+                    content_text=content,
+                    message_type=msg_type,
+                    telegram_msg_id=getattr(m, "id", None),
+                    created_at=_to_naive_utc(getattr(m, "date", None)),
+                    update_activity_ts=True,
+                )
+            return conv
         if peer is None:
             tg_id = conv.get("telegram_user_id")
             uname = (conv.get("contact_username") or "").strip().lstrip("@")
@@ -919,6 +1047,7 @@ class SalesCopilotEngine:
                 message_type=msg_type,
                 telegram_msg_id=getattr(event, "id", None),
                 transcription_source=transcription_source,
+                created_at=_to_naive_utc(getattr(event, "date", None)),
             )
 
             if conv.get("stage") in TERMINAL_STAGES or conv.get("mode") == "paused_human":
@@ -985,6 +1114,7 @@ class SalesCopilotEngine:
                     sender_role="tamer_human",
                     content_text=txt,
                     telegram_msg_id=msg_id,
+                    created_at=_to_naive_utc(getattr(event, "date", None)),
                 )
 
             if conv.get("mode") != "paused_human":
@@ -1196,20 +1326,21 @@ class SalesCopilotEngine:
         )
         if res.ok:
             self.outbox.mark_sent(item_id)
-            role = "tamer_human" if was_edited else "ai_copilot"
-            self.record_message(conv_id, role, text, telegram_msg_id=res.primary_msg_id, is_pinned=res.pinned)
-            if res.pinned:
-                self.update_conversation(conv_id, pinned_message_id=res.primary_msg_id, pinned_message_text=text[:400])
-            if opt_action == "MARK_DECLINED":
-                self.update_conversation(conv_id, stage="DECLINED")
-            elif opt_action == "ALERT_TAMER_PAYMENT":
-                self.update_conversation(conv_id, stage="PAYMENT_VERIFY")
-            else:
-                self.update_conversation(
-                    conv_id,
-                    last_message_sender="outbound",
-                    followup_count=int(conv.get("followup_count") or 0) + (1 if str(conv.get("stage") or "").upper() == "PITCH_SENT" else 0),
-                )
+            if not res.dry_run:
+                role = "tamer_human" if was_edited else "ai_copilot"
+                self.record_message(conv_id, role, text, telegram_msg_id=res.primary_msg_id, is_pinned=res.pinned)
+                if res.pinned:
+                    self.update_conversation(conv_id, pinned_message_id=res.primary_msg_id, pinned_message_text=text[:400])
+                if opt_action == "MARK_DECLINED":
+                    self.update_conversation(conv_id, stage="DECLINED")
+                elif opt_action == "ALERT_TAMER_PAYMENT":
+                    self.update_conversation(conv_id, stage="PAYMENT_VERIFY")
+                else:
+                    self.update_conversation(
+                        conv_id,
+                        last_message_sender="outbound",
+                        followup_count=int(conv.get("followup_count") or 0) + (1 if str(conv.get("stage") or "").upper() == "PITCH_SENT" else 0),
+                    )
             suffix = " · 🟡 DRY_RUN (لم يُرسل فعلياً)" if res.dry_run else " · 🟢 أُرسل فعلياً!"
             pin_note = " + 📌 مثبّت" if res.pinned else ""
             await self.control_bot.broadcast_message(
@@ -1298,7 +1429,7 @@ class SalesCopilotEngine:
         if edit_msg_id:
             await self.control_bot.edit_message_text(
                 edit_msg_id,
-                f"🧠 جارٍ تحليل محادثة <b>{esc(lead_label)}</b> ({idx + 1}/{len(queue)}) بـ AI (آخر 5 رسائل فقط)...",
+                f"🧠 جارٍ تحليل محادثة <b>{esc(lead_label)}</b> ({idx + 1}/{len(queue)}) — تحليل السياق الكامل بالـ AI...",
                 chat_id=chat_id,
             )
 
@@ -1462,16 +1593,25 @@ class SalesCopilotEngine:
             text, kb = self._build_home_payload()
         elif section == "unread":
             mode = self._unread_mode_by_chat.get(int(chat_id), "non_contacts")
-            q = self._load_unread_queue(mode)
-            if not q:
-                items_nc = await self.unread_scanner.scan_unread_leads(
-                    self.user_client, self._conn(), filter_mode="non_contacts"
-                )
-                self._save_unread_queue(items_nc, mode="non_contacts")
-                items_cp = [x for x in items_nc if x.get("source_tag") == "campaign"]
-                self._save_unread_queue(items_cp, mode="campaign_only")
-                q = items_cp if mode == "campaign_only" else items_nc
-            text, kb = render_unread_overview_screen(q, filter_mode=mode, page=0)
+            if mode == "followup_24h":
+                q = self.unread_scanner.query_db_followup_queue(self._conn())
+                self._save_unread_queue(q, mode="followup_24h")
+            else:
+                q = self._load_unread_queue(mode)
+                if not q:
+                    items_nc = await self.unread_scanner.scan_unread_leads(
+                        self.user_client, self._conn(), filter_mode="non_contacts"
+                    )
+                    self._save_unread_queue(items_nc, mode="non_contacts")
+                    items_cp = [x for x in items_nc if x.get("source_tag") == "campaign"]
+                    self._save_unread_queue(items_cp, mode="campaign_only")
+                    q = items_cp if mode == "campaign_only" else items_nc
+            text, kb = render_unread_overview_screen(
+                q,
+                filter_mode=mode,
+                page=0,
+                skipped_waiting_count=getattr(self.unread_scanner, "last_scan_skipped_waiting", 0),
+            )
         elif section == "inbox":
             text, kb = render_inbox_screen(self.learner.get_pending_cards(limit=8))
         elif section == "queue":
@@ -1871,10 +2011,20 @@ class SalesCopilotEngine:
                 else:
                     await self.control_bot.send_message(t, reply_markup=kb, chat_id=chat_id)
             elif sub == "mode" and len(parts) >= 4:
-                new_mode = "campaign_only" if parts[3] == "campaign_only" else "non_contacts"
+                if parts[3] == "followup_24h":
+                    new_mode = "followup_24h"
+                    q = self.unread_scanner.query_db_followup_queue(self._conn())
+                    self._save_unread_queue(q, mode="followup_24h")
+                else:
+                    new_mode = "campaign_only" if parts[3] == "campaign_only" else "non_contacts"
+                    q = self._load_unread_queue(new_mode)
                 self._unread_mode_by_chat[chat_id] = new_mode
-                q = self._load_unread_queue(new_mode)
-                t, kb = render_unread_overview_screen(q, filter_mode=new_mode, page=0)
+                t, kb = render_unread_overview_screen(
+                    q,
+                    filter_mode=new_mode,
+                    page=0,
+                    skipped_waiting_count=getattr(self.unread_scanner, "last_scan_skipped_waiting", 0),
+                )
                 await self.control_bot.edit_message_text(bot_msg_id, t, reply_markup=kb, chat_id=chat_id)
             elif sub == "page" and len(parts) >= 4:
                 q = self._load_unread_queue(mode)

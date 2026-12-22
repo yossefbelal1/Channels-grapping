@@ -244,14 +244,23 @@ class AutoReplyEngine:
 
                     # Send second message (serialized through global AccountDispatchQueue when wired)
                     media_files = self._resolve_media(auto_reply_media)
+                    sent_msg_id = None
+                    preceding_client_msg_id = getattr(event, 'id', None)
+
                     async def _do_send_rt():
+                        nonlocal sent_msg_id
                         if media_files:
                             if len(media_files) == 1:
-                                await client.send_message(event.chat_id, auto_reply_text, file=media_files[0])
+                                res_m = await client.send_message(event.chat_id, auto_reply_text, file=media_files[0])
                             else:
-                                await client.send_file(event.chat_id, media_files, caption=auto_reply_text)
+                                res_m = await client.send_file(event.chat_id, media_files, caption=auto_reply_text)
                         else:
-                            await client.send_message(event.chat_id, auto_reply_text)
+                            res_m = await client.send_message(event.chat_id, auto_reply_text)
+                        if isinstance(res_m, list) and res_m:
+                            ids = [int(getattr(x, 'id', 0) or 0) for x in res_m]
+                            sent_msg_id = max(ids) if ids else None
+                        else:
+                            sent_msg_id = getattr(res_m, 'id', None)
 
                     if self.dispatch_queue is not None:
                         async with self.dispatch_queue.chat_slot(source="auto_reply", chat_id=event.chat_id):
@@ -267,14 +276,15 @@ class AutoReplyEngine:
                                 auto_reply_error = NULL 
                             WHERE id = %s;
                         """, (log_id,))
-                        # Sync Outreach -> Copilot state immediately so Copilot knows Message 2 was sent
+                        # Race-safe Outreach -> Copilot sync: NEVER overwrite a newer inbound reply!
                         try:
                             upd_cur.execute("""
                                 INSERT INTO lead_conversations (
                                     lead_id, campaign_log_id, telegram_user_id, contact_username,
-                                    stage, last_message_sender, last_outbound_at, updated_at
+                                    stage, last_message_sender, last_outbound_at, last_outbound_message_id,
+                                    last_inbound_message_id, updated_at
                                 )
-                                SELECT cl.lead_id, cl.id, %s, %s, 'PITCH_SENT', 'outbound', NOW(), NOW()
+                                SELECT cl.lead_id, cl.id, %s, %s, 'PITCH_SENT', 'outbound', NOW(), %s, %s, NOW()
                                 FROM campaign_logs cl
                                 WHERE cl.id = %s
                                 ON CONFLICT (lead_id) DO UPDATE SET
@@ -284,19 +294,27 @@ class AutoReplyEngine:
                                         THEN lead_conversations.stage
                                         ELSE 'PITCH_SENT'
                                     END,
-                                    last_message_sender = 'outbound',
-                                    last_outbound_at = NOW(),
+                                    last_outbound_message_id = GREATEST(COALESCE(lead_conversations.last_outbound_message_id, 0), COALESCE(EXCLUDED.last_outbound_message_id, 0)),
+                                    last_inbound_message_id = GREATEST(COALESCE(lead_conversations.last_inbound_message_id, 0), COALESCE(EXCLUDED.last_inbound_message_id, 0)),
+                                    last_message_sender = CASE
+                                        WHEN GREATEST(COALESCE(lead_conversations.last_inbound_message_id, 0), COALESCE(EXCLUDED.last_inbound_message_id, 0))
+                                             > GREATEST(COALESCE(lead_conversations.last_outbound_message_id, 0), COALESCE(EXCLUDED.last_outbound_message_id, 0))
+                                        THEN 'inbound'
+                                        ELSE 'outbound'
+                                    END,
+                                    last_outbound_at = GREATEST(COALESCE(lead_conversations.last_outbound_at, to_timestamp(0)), NOW()),
                                     updated_at = NOW();
-                            """, (sender_id, raw_username or matched_lead.get('contact_username'), log_id))
+                            """, (sender_id, raw_username or matched_lead.get('contact_username'), sent_msg_id, preceding_client_msg_id, log_id))
                         except Exception as sync_err:
                             logging.debug(f"Auto-Reply Engine: lead_conversations sync skipped: {sync_err}")
                         conn.commit()
 
-                    # Mark client's preceding greeting as read so it never appears as an unanswered unread chat
-                    try:
-                        await client.send_read_acknowledge(event.chat_id)
-                    except Exception:
-                        pass
+                    # Mark ONLY the preceding client message read (explicit max_id — NEVER swallows newer replies!)
+                    if preceding_client_msg_id:
+                        try:
+                            await client.send_read_acknowledge(event.chat_id, max_id=preceding_client_msg_id)
+                        except Exception:
+                            pass
 
                     self.redis_conn.delete(f"autoreply_in_flight:{log_id}")
                     self.redis_conn.set(done_key, "1", ex=86400 * 30)
@@ -445,14 +463,22 @@ class AutoReplyEngine:
 
                             logging.info(f"Auto-Reply Fallback: Sending 2nd message (with media) to @{contact_username} / {telegram_user_id} (log {log_id})...")
                             media_files = self._resolve_media(auto_media)
+                            sent_fb_msg_id = None
+
                             async def _do_send_fb():
+                                nonlocal sent_fb_msg_id
                                 if media_files:
                                     if len(media_files) == 1:
-                                        await self.user_client.send_message(peer, auto_text, file=media_files[0])
+                                        res_fb = await self.user_client.send_message(peer, auto_text, file=media_files[0])
                                     else:
-                                        await self.user_client.send_file(peer, media_files, caption=auto_text)
+                                        res_fb = await self.user_client.send_file(peer, media_files, caption=auto_text)
                                 else:
-                                    await self.user_client.send_message(peer, auto_text)
+                                    res_fb = await self.user_client.send_message(peer, auto_text)
+                                if isinstance(res_fb, list) and res_fb:
+                                    ids = [int(getattr(x, 'id', 0) or 0) for x in res_fb]
+                                    sent_fb_msg_id = max(ids) if ids else None
+                                else:
+                                    sent_fb_msg_id = getattr(res_fb, 'id', None)
 
                             if self.dispatch_queue is not None:
                                 async with self.dispatch_queue.chat_slot(source="auto_reply_fallback", chat_id=telegram_user_id):
@@ -465,13 +491,26 @@ class AutoReplyEngine:
                                 SET auto_reply_sent = TRUE, auto_reply_sent_at = NOW(), auto_reply_error = NULL
                                 WHERE id = %s;
                             """, (log_id,))
+                            preceding_fb_in_id = None
+                            try:
+                                cur.execute("""
+                                    SELECT last_inbound_message_id
+                                    FROM lead_conversations
+                                    WHERE campaign_log_id = %s
+                                    LIMIT 1;
+                                """, (log_id,))
+                                pr = cur.fetchone()
+                                if pr:
+                                    preceding_fb_in_id = pr.get('last_inbound_message_id') if isinstance(pr, dict) else pr[0]
+                            except Exception:
+                                preceding_fb_in_id = None
                             try:
                                 cur.execute("""
                                     INSERT INTO lead_conversations (
                                         lead_id, campaign_log_id, telegram_user_id, contact_username,
-                                        stage, last_message_sender, last_outbound_at, updated_at
+                                        stage, last_message_sender, last_outbound_at, last_outbound_message_id, updated_at
                                     )
-                                    SELECT cl.lead_id, cl.id, %s, %s, 'PITCH_SENT', 'outbound', NOW(), NOW()
+                                    SELECT cl.lead_id, cl.id, %s, %s, 'PITCH_SENT', 'outbound', NOW(), %s, NOW()
                                     FROM campaign_logs cl
                                     WHERE cl.id = %s
                                     ON CONFLICT (lead_id) DO UPDATE SET
@@ -481,18 +520,25 @@ class AutoReplyEngine:
                                             THEN lead_conversations.stage
                                             ELSE 'PITCH_SENT'
                                         END,
-                                        last_message_sender = 'outbound',
-                                        last_outbound_at = NOW(),
+                                        last_outbound_message_id = GREATEST(COALESCE(lead_conversations.last_outbound_message_id, 0), COALESCE(EXCLUDED.last_outbound_message_id, 0)),
+                                        last_message_sender = CASE
+                                            WHEN COALESCE(lead_conversations.last_inbound_message_id, 0)
+                                                 > GREATEST(COALESCE(lead_conversations.last_outbound_message_id, 0), COALESCE(EXCLUDED.last_outbound_message_id, 0))
+                                            THEN 'inbound'
+                                            ELSE 'outbound'
+                                        END,
+                                        last_outbound_at = GREATEST(COALESCE(lead_conversations.last_outbound_at, to_timestamp(0)), NOW()),
                                         updated_at = NOW();
-                                """, (telegram_user_id, contact_username, log_id))
+                                """, (telegram_user_id, contact_username, sent_fb_msg_id, log_id))
                             except Exception as sync_err:
                                 logging.debug(f"Auto-Reply Fallback: lead_conversations sync skipped: {sync_err}")
                             conn.commit()
 
-                            try:
-                                await self.user_client.send_read_acknowledge(peer)
-                            except Exception:
-                                pass
+                            if preceding_fb_in_id:
+                                try:
+                                    await self.user_client.send_read_acknowledge(peer, max_id=int(preceding_fb_in_id))
+                                except Exception:
+                                    pass
 
                             self.redis_conn.set(f"autoreply_done:{log_id}", "1", ex=86400 * 30)
                             if clean_username:

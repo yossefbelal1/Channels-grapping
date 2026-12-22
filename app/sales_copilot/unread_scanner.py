@@ -129,6 +129,86 @@ def build_lead_intel_badge(meta: Optional[Dict[str, Any]], audit: Optional[Dict[
 
 
 class UnreadLeadScanner:
+    def __init__(self):
+        self.last_scan_skipped_waiting: int = 0
+
+    def query_db_followup_queue(self, db_conn, limit: int = 30) -> List[Dict[str, Any]]:
+        """
+        Solve the Read-Chat Follow-Up Blind Spot:
+        Query pitched chats directly from Postgres where Tamer/Outreach sent the last message
+        >= 24h ago (even if already marked read on Telegram!), followup_count < 2, and not rejected/won.
+        """
+        if db_conn is None:
+            return []
+        try:
+            with db_conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute(
+                    """
+                    SELECT lc.id AS conv_id, lc.lead_id, lc.campaign_log_id,
+                           lc.telegram_user_id, lc.contact_username, lc.stage,
+                           lc.last_outbound_at, COALESCE(lc.followup_count, 0) AS followup_count,
+                           l.channel_username, l.member_count, l.tier,
+                           l.outreach_priority, l.outreach_priority_score,
+                           l.vip, l.account_management, l.subscription, l.gold_score,
+                           EXTRACT(EPOCH FROM (NOW() - lc.last_outbound_at)) / 3600.0 AS hours_since_out
+                    FROM lead_conversations lc
+                    LEFT JOIN leads l ON l.id = lc.lead_id
+                    WHERE (
+                        COALESCE(lc.last_outbound_message_id, 0) > COALESCE(lc.last_inbound_message_id, 0)
+                        OR (lc.last_outbound_message_id IS NULL AND lc.last_message_sender = 'outbound')
+                    )
+                      AND lc.last_outbound_at IS NOT NULL
+                      AND lc.last_outbound_at <= NOW() - INTERVAL '24 hours'
+                      AND COALESCE(lc.followup_count, 0) < 2
+                      AND UPPER(COALESCE(lc.stage, '')) NOT IN (
+                          'REJECTED', 'DECLINED', 'DO_NOT_CONTACT',
+                          'CLOSED_WON', 'CLOSED_PAID', 'ADMIN_GRANTED'
+                      )
+                    ORDER BY lc.last_outbound_at ASC
+                    LIMIT %s;
+                    """,
+                    (int(limit),),
+                )
+                rows = [dict(r) for r in cur.fetchall()]
+        except Exception as exc:
+            logger.debug(f"UnreadLeadScanner.query_db_followup_queue error: {exc}")
+            return []
+
+        results: List[Dict[str, Any]] = []
+        for r in rows:
+            prio = str(r.get("outreach_priority") or "").upper()
+            tier = str(r.get("tier") or "")
+            m_cnt = int(r.get("member_count") or 0)
+            hrs = round(float(r.get("hours_since_out") or 24.0), 1)
+            v_rank = compute_lead_value_rank(prio, tier, has_lead_record=bool(r.get("lead_id")))
+            goal = compute_closing_goal(prio, tier, m_cnt)
+            results.append({
+                "conv_id": int(r["conv_id"]),
+                "telegram_user_id": int(r.get("telegram_user_id") or 0),
+                "username": str(r.get("contact_username") or "").strip().lstrip("@"),
+                "display_name": str(r.get("contact_username") or r.get("telegram_user_id") or ""),
+                "unread_count": 0,
+                "last_msg_preview": f"آخر عرض منذ {int(hrs)} ساعة بدون رد",
+                "last_msg_ts": str(r.get("last_outbound_at") or ""),
+                "last_msg_epoch": 0.0,
+                "source_tag": "campaign",
+                "lead_id": str(r.get("lead_id")) if r.get("lead_id") else None,
+                "campaign_log_id": str(r.get("campaign_log_id")) if r.get("campaign_log_id") else None,
+                "channel_username": str(r.get("channel_username") or ""),
+                "priority": prio or "UNK",
+                "tier": tier or "Unknown",
+                "member_count": m_cnt,
+                "value_rank": v_rank,
+                "focus_tags": _focus_label_from_meta(r),
+                "closing_goal": goal,
+                "lead_badge": build_lead_intel_badge(r),
+                "turn_mode": "outbound_followup_nudge",
+                "hours_since_last_outbound": hrs,
+                "last_msg_sender": "outbound",
+            })
+        results.sort(key=lambda x: (int(x.get("value_rank", 3)), -float(x.get("hours_since_last_outbound") or 0.0)))
+        return results
+
     def load_eligible_leads_map(
         self,
         db_conn,
@@ -276,6 +356,7 @@ class UnreadLeadScanner:
 
         results: List[Dict[str, Any]] = []
         seen_ids: Set[int] = set()
+        skipped_waiting = 0
 
         for dlg in dialogs or []:
             if not getattr(dlg, "is_user", False):
@@ -305,6 +386,8 @@ class UnreadLeadScanner:
 
             # Never double-text someone whose outbound offer was sent <24h ago or already nudged twice
             if is_last_outbound and turn_mode in ("waiting_client_reply", "followup_capped"):
+                if turn_mode == "waiting_client_reply" and (unread_cnt > 0 or is_campaign_lead):
+                    skipped_waiting += 1
                 continue
 
             if filter_mode == "campaign_only":
@@ -372,6 +455,7 @@ class UnreadLeadScanner:
                 -float(r.get("last_msg_epoch") or 0.0),
             )
         )
+        self.last_scan_skipped_waiting = skipped_waiting
         return results
 
     async def fetch_single_lead_context(

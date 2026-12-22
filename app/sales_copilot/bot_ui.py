@@ -365,29 +365,47 @@ def render_unread_overview_screen(
     filter_mode: str = "non_contacts",
     page: int = 0,
     page_size: int = 6,
+    skipped_waiting_count: int = 0,
 ) -> tuple:
-    is_nc = filter_mode != "campaign_only"
+    is_nc = filter_mode == "non_contacts"
+    is_cp = filter_mode == "campaign_only"
+    is_fu = filter_mode == "followup_24h"
     toggle_row = [
         {
-            "text": f"{'✅ ' if is_nc else ''}غير المسجّلين (Non-Contacts)",
+            "text": f"{'✅ ' if is_nc else ''}غير المسجّلين",
             "callback_data": "sc:unread:mode:non_contacts",
         },
         {
-            "text": f"{'✅ ' if not is_nc else ''}عملاء الحملات فقط",
+            "text": f"{'✅ ' if is_cp else ''}عملاء الحملات",
             "callback_data": "sc:unread:mode:campaign_only",
         },
     ]
+    fu_row = [
+        {
+            "text": f"{'✅ ' if is_fu else ''}🔄 متابعة 24س+ (من القاعدة)",
+            "callback_data": "sc:unread:mode:followup_24h",
+        },
+    ]
+    skip_note = (
+        f"\n⏳ تم استبعاد <b>{int(skipped_waiting_count)}</b> محادثة بانتظار رد العميل (&lt; 24س)."
+        if skipped_waiting_count and int(skipped_waiting_count) > 0
+        else ""
+    )
 
     if not items:
-        mode_lbl = "غير المسجّلين (Non-Contacts)" if is_nc else "عملاء الحملات فقط"
+        mode_lbl = (
+            "متابعة 24س+ (من القاعدة)" if is_fu
+            else ("عملاء الحملات فقط" if is_cp else "غير المسجّلين (Non-Contacts)")
+        )
         return (
             f"<b>📬 رسائل العملاء غير المقروءة</b>\n"
-            f"🔎 الفلتر الحالي: <b>{mode_lbl}</b>\n"
+            f"🔎 الفلتر الحالي: <b>{mode_lbl}</b>{skip_note}\n"
             "━━━━━━━━━━━━━━━━━━\n"
-            "✅ مفيش رسائل غير مقروءة مطابقة للفلتر ده حالياً.\n"
+            "✅ مفيش محادثات مطابقة للفلتر ده حالياً.\n"
             "<i>(جرّب التبديل للفلتر التاني أو اضغط «إعادة فحص الآن» — 0 توكنز)</i>",
             {"inline_keyboard": [
                 toggle_row,
+                fu_row,
                 [{"text": "🔄 إعادة فحص الآن", "callback_data": "sc:unread:rescan"}],
                 [{"text": "🔙 الرئيسية", "callback_data": "sc:nav:home"}],
             ]},
@@ -399,15 +417,19 @@ def render_unread_overview_screen(
     start = cur_page * page_size
     end = min(total, start + page_size)
 
-    mode_lbl = "غير المسجّلين (Non-Contacts)" if is_nc else "عملاء الحملات فقط"
+    mode_lbl = (
+        "متابعة 24س+ (من القاعدة)" if is_fu
+        else ("عملاء الحملات فقط" if is_cp else "غير المسجّلين (Non-Contacts)")
+    )
     lines = [
-        f"<b>📬 رسائل غير مقروءة / بدون رد ({total})</b>",
-        f"🔎 الفلتر: <b>{mode_lbl}</b> | صفحة <b>{cur_page + 1}/{total_pages}</b>",
+        f"<b>📬 رسائل غير مقروءة / متابعات ({total})</b>",
+        f"🔎 الفلتر: <b>{mode_lbl}</b> | صفحة <b>{cur_page + 1}/{total_pages}</b>{skip_note}",
         "<i>يستبعد أصحابك وجهات الاتصال الشخصية 100% — الفحص يتم بـ 0 توكنز</i>",
         "━━━━━━━━━━━━━━━━━━",
     ]
     rows = [
         toggle_row,
+        fu_row,
         [{"text": f"▶️ ابدأ المراجعة واحد واحد ({start + 1}/{total})", "callback_data": f"sc:unread:open:{start}"}],
     ]
     for idx in range(start, end):
