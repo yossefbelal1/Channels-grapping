@@ -245,8 +245,8 @@ class UnreadLeadScanner:
         except Exception:
             pass
 
-        hist = await user_client.get_messages(peer, limit=5)
-        msgs: List[Dict[str, Any]] = []
+        hist = await user_client.get_messages(peer, limit=20)
+        raw_msgs: List[Dict[str, Any]] = []
         latest_lead_text = ""
         latest_msg_type = "text"
 
@@ -270,7 +270,7 @@ class UnreadLeadScanner:
 
             if not txt:
                 continue
-            msgs.append({
+            raw_msgs.append({
                 "sender_role": "tamer_human" if is_out else "lead",
                 "content_text": txt,
                 "message_type": mtype,
@@ -279,6 +279,23 @@ class UnreadLeadScanner:
             if not is_out:
                 latest_lead_text = txt
                 latest_msg_type = mtype
+
+        # Turn-based memory: merge consecutive bursts into last 5 unified turns
+        turns: List[Dict[str, Any]] = []
+        for rm in raw_msgs:
+            norm = "lead" if rm["sender_role"] == "lead" else "tamer"
+            if turns and turns[-1]["_norm"] == norm:
+                turns[-1]["content_text"] += "\n" + rm["content_text"]
+                turns[-1]["bubble_count"] += 1
+            else:
+                turns.append({
+                    "_norm": norm,
+                    "sender_role": rm["sender_role"],
+                    "content_text": rm["content_text"],
+                    "message_type": rm["message_type"],
+                    "bubble_count": 1,
+                })
+        msgs = [{k: v for k, v in t.items() if k != "_norm"} for t in turns[-5:]]
 
         return {
             "peer": peer,

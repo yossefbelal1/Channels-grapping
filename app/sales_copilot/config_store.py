@@ -21,6 +21,9 @@ class CopilotConfigStore:
         self.playbook: Dict[str, Any] = {}
         self.persona_md: str = ""
         self.skill_md: str = ""
+        self.decision_matrix_md: str = ""
+        self.style_fingerprint_md: str = ""
+        self.anti_patterns_md: str = ""
         self.golden_examples: List[Dict[str, Any]] = []
         self.reload()
 
@@ -29,6 +32,9 @@ class CopilotConfigStore:
         playbook_path = self.config_dir / "sales_playbook.json"
         persona_path = self.config_dir / "persona_style_guide.md"
         skill_path = self.config_dir / "tamer_sales_skill.md"
+        matrix_path = self.config_dir / "decision_matrix.md"
+        fingerprint_path = self.config_dir / "style_fingerprint.md"
+        anti_path = self.config_dir / "anti_patterns.md"
         golden_path = self.config_dir / "golden_examples.json"
 
         if playbook_path.exists():
@@ -58,6 +64,19 @@ class CopilotConfigStore:
         else:
             self.skill_md = self.persona_md
 
+        def _read_opt_md(p: Path) -> str:
+            if not p.exists():
+                return ""
+            try:
+                return p.read_text(encoding="utf-8")
+            except Exception as exc:
+                logger.warning(f"CopilotConfigStore: Failed to load {p.name}: {exc}")
+                return ""
+
+        self.decision_matrix_md = _read_opt_md(matrix_path)
+        self.style_fingerprint_md = _read_opt_md(fingerprint_path)
+        self.anti_patterns_md = _read_opt_md(anti_path)
+
         if golden_path.exists():
             try:
                 raw = json.loads(golden_path.read_text(encoding="utf-8"))
@@ -79,6 +98,9 @@ class CopilotConfigStore:
             "golden_count": len(self.golden_examples),
             "persona_chars": len(self.persona_md),
             "skill_chars": len(self.skill_md),
+            "matrix_chars": len(self.decision_matrix_md),
+            "fingerprint_chars": len(self.style_fingerprint_md),
+            "anti_patterns_chars": len(self.anti_patterns_md),
         }
 
     def get_template(self, key: str) -> str:

@@ -182,10 +182,11 @@ def clamp_stage(current_stage: str, suggested_stage: str) -> str:
 
 
 class GeminiSalesBrain:
-    def __init__(self, config_store=None, router: Optional[IntentRouter] = None, redis_conn=None):
+    def __init__(self, config_store=None, router: Optional[IntentRouter] = None, redis_conn=None, style_memory=None):
         self.config_store = config_store
         self.router = router or IntentRouter(config_store=config_store)
         self.redis_conn = redis_conn
+        self.style_memory = style_memory
         self.scrubber = PIIScrubber()
         self.model = os.getenv("COPILOT_MODEL", DEFAULT_PRIMARY_MODEL).strip() or DEFAULT_PRIMARY_MODEL
         self.fallback_model = os.getenv("COPILOT_FALLBACK_MODEL", DEFAULT_FALLBACK_MODEL).strip() or DEFAULT_FALLBACK_MODEL
@@ -232,27 +233,39 @@ class GeminiSalesBrain:
         lead_meta: Optional[Dict[str, Any]] = None,
         saved_instructions: Optional[List[str]] = None,
         turn_instruction: Optional[str] = None,
+        retrieved_examples: Optional[List[Dict[str, Any]]] = None,
+        channel_audit_card: Optional[str] = None,
     ) -> Tuple[str, str, Dict[str, str]]:
-        """Assemble ultra-compact PII-scrubbed (system_instruction, user_prompt, scrub_map)."""
+        """Assemble ultra-compact PII-scrubbed V2 (system_instruction, user_prompt, scrub_map)."""
         lead_meta = lead_meta or {}
         lead_handle = lead_meta.get("contact_username")
         lead_channel = lead_meta.get("channel_username")
         lead_name = lead_meta.get("lead_name")
 
         skill_md = (getattr(self.config_store, "skill_md", "") or "").strip() if self.config_store else ""
-        skill_block = f"\n\n--- ملف مهارة تامر (Skill MD) ---\n{skill_md}\n" if skill_md else ""
-        system_instruction = (
-            "أنت مساعد مبيعات تامر (مدير إعلانات وتبادل قنوات فوركس).\n"
-            "اكتب ردوداً بشرية طبيعية قصيرة (1–3 سطور) مخصّصة لسياق المحادثة — ممنوع نسخ القوالب حرفياً بشكل آلي.\n"
-            f"{decision.style_prompt}\n"
-            f"{decision.playbook_snippet}"
-            f"{skill_block}\n"
-            "قواعد صارمة:\n"
-            "- ممنوع كتابة أي عنوان محفظة أو Pay ID (استخدم action_tag فقط).\n"
-            "- ممنوع كسر الأرضية: 30$ للتبادل، 50$ للخارجي، 520 جنيه/أسبوع كحد أدنى للأسبوعي.\n"
-            "- ممنوع ذكر AutoTele أو أوتوتيلي نهائياً.\n"
-            "- أرجع JSON فقط مطابق للمخطط المطلوب مع 3 خيارات مختلفة وقصيرة جداً + نصيحة بيع."
+        matrix_md = (getattr(self.config_store, "decision_matrix_md", "") or "").strip() if self.config_store else ""
+        fp_md = (getattr(self.config_store, "style_fingerprint_md", "") or "").strip() if self.config_store else ""
+        has_v2_docs = bool(skill_md or matrix_md or fp_md)
+
+        sys_parts = [
+            "أنت مساعد مبيعات تامر. اكتب ردوداً بشرية طبيعية قصيرة (1–3 سطور) مخصّصة لسياق العميل — ممنوع نسخ القوالب حرفياً.",
+            decision.style_prompt,
+        ]
+        if has_v2_docs:
+            # V2 token-efficient mode: skip redundant decision.playbook_snippet!
+            if skill_md:
+                sys_parts.append(f"--- Skill MD ---\n{skill_md}")
+            if matrix_md:
+                sys_parts.append(f"--- Decision Matrix ---\n{matrix_md}")
+            if fp_md:
+                sys_parts.append(f"--- Style Fingerprint ---\n{fp_md}")
+        else:
+            sys_parts.append(decision.playbook_snippet)
+
+        sys_parts.append(
+            "قواعد صارمة: لا تكتب عنوان محفظة (استخدم action_tag فقط). لا تكسر 30$ تبادل / 50$ خارجي / 520ج أسبوعي. لا تذكر AutoTele. أرجع JSON فقط."
         )
+        system_instruction = "\n".join(p for p in sys_parts if p)
 
         # Strictly last 5 messages
         tail_msgs = list(recent_messages or [])[-5:]
@@ -301,8 +314,21 @@ class GeminiSalesBrain:
                 f">>> {str(turn_instruction).strip()[:500]}\n"
             )
 
-        golden_block = ""
-        if self.config_store:
+        audit_block = f"{channel_audit_card.strip()}\n" if channel_audit_card and str(channel_audit_card).strip() else ""
+
+        rag_block = ""
+        if retrieved_examples:
+            r_lines = []
+            for ex in retrieved_examples[:4]:
+                el = str(ex.get("client_turn_context", ""))[:90].replace("\n", " ")
+                er = str(ex.get("tamer_reply", ""))[:150].replace("\n", " | ")
+                out_tag = str(ex.get("outcome", "WON"))
+                b_tag = "/2b" if ex.get("is_multi_bubble") else ""
+                if el and er:
+                    r_lines.append(f"- [{out_tag}{b_tag}] Lead: {el} => Tamer: {er}")
+            if r_lines:
+                rag_block = "Dynamic Style-RAG Examples (mimic tone, obey current pricing):\n" + "\n".join(r_lines) + "\n"
+        elif not has_v2_docs and self.config_store:
             g_examples = self.config_store.get_golden_examples(decision.intent, limit=3)
             if g_examples:
                 g_lines = []
@@ -312,26 +338,27 @@ class GeminiSalesBrain:
                     if gl and gt:
                         g_lines.append(f"- {gl} => {gt}")
                 if g_lines:
-                    golden_block = "Golden Examples:\n" + "\n".join(g_lines) + "\n"
+                    rag_block = "Golden Examples:\n" + "\n".join(g_lines) + "\n"
 
         user_prompt = (
             f"Stage: {current_stage} | Intent: {decision.intent} | Lang: {decision.language}\n"
+            f"{audit_block}"
             f"{direct_inst_block}"
             f"{instructions_block}"
             f"{pin_block}"
             f"{summary_block}"
             f"{corrections_block}"
-            f"{golden_block}"
-            "Last 5 Messages:\n" + ("\n".join(history_lines) if history_lines else "(none)") + "\n"
+            f"{rag_block}"
+            "Last 5 Turns:\n" + ("\n".join(history_lines) if history_lines else "(none)") + "\n"
             f"Latest Lead Message:\n{scrubbed_latest}\n\n"
             "Return JSON ONLY with keys: "
             '{"detected_intent": str, "suggested_stage": str, '
-            '"updated_summary": str (1-2 short Arabic lines explaining what the lead actually wants/means), '
+            '"updated_summary": str (1-2 short Arabic lines), '
             '"coach_tip": str (1 short Arabic line), '
             '"option_1": {"text": str, "action_tag": str, "should_pin": bool}, '
             '"option_2": {"text": str, "action_tag": str, "should_pin": bool}, '
             '"option_3": {"text": str, "action_tag": str, "should_pin": bool}}.\n'
-            "Allowed action_tag: NONE, SEND_BINANCE_PAYMENT, REQUEST_ADMIN_EXCHANGE, REQUEST_ADMIN_EXTERNAL, SEND_NETWORK_FOLDER, ALERT_TAMER_PAYMENT, MARK_DECLINED.\n"
+            "action_tag: NONE, SEND_BINANCE_PAYMENT, REQUEST_ADMIN_EXCHANGE, REQUEST_ADMIN_EXTERNAL, SEND_NETWORK_FOLDER, ALERT_TAMER_PAYMENT, MARK_DECLINED.\n"
             "Option 1 = Direct & Short, Option 2 = Trust / Win-Win, Option 3 = Negotiation / Closing CTA."
         )
         return system_instruction, user_prompt, scrub_map
@@ -349,6 +376,8 @@ class GeminiSalesBrain:
         force_ai: bool = False,
         saved_instructions: Optional[List[str]] = None,
         turn_instruction: Optional[str] = None,
+        retrieved_examples: Optional[List[Dict[str, Any]]] = None,
+        channel_audit_card: Optional[str] = None,
     ) -> BrainOutput:
         # 100% AI-First: always call Gemini when API key is configured.
         # Canned templates are strictly an emergency offline fallback.
@@ -358,6 +387,19 @@ class GeminiSalesBrain:
                 decision, note_prefix="(بدون GEMINI_API_KEY — رد طوارئ)"
             )
             return self._dict_to_output(raw, current_stage)
+
+        rag_examples = retrieved_examples
+        if rag_examples is None and self.style_memory is not None:
+            try:
+                rag_examples = await self.style_memory.retrieve_similar(
+                    latest_lead_message,
+                    language=decision.language,
+                    intent_tag=decision.intent,
+                    top_k=4,
+                )
+            except Exception as exc:
+                logger.debug(f"GeminiSalesBrain: Style-RAG retrieval skipped ({exc})")
+                rag_examples = []
 
         sys_inst, user_prompt, scrub_map = self.build_prompt(
             decision=decision,
@@ -370,6 +412,8 @@ class GeminiSalesBrain:
             lead_meta=lead_meta,
             saved_instructions=saved_instructions,
             turn_instruction=turn_instruction,
+            retrieved_examples=rag_examples,
+            channel_audit_card=channel_audit_card,
         )
 
         try:

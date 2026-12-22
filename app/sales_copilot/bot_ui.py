@@ -224,6 +224,7 @@ def render_suggestion_card(
     progress_label: Optional[str] = None,
     history_preview: Optional[List[Dict[str, Any]]] = None,
     model_used: Optional[str] = None,
+    channel_audit_badge: Optional[str] = None,
 ) -> str:
     if route_mode == "zero_token":
         mode_badge = "⚡ 0 توكنز"
@@ -243,6 +244,8 @@ def render_suggestion_card(
     ]
     if ai_understanding:
         lines.append(f"🧠 <b>فهم الـ AI للمحادثة:</b> <i>{esc(ai_understanding, 240)}</i>")
+    if channel_audit_badge:
+        lines.append(f"📊 <b>فحص القناة (تلقائي):</b> {esc(channel_audit_badge, 160)}")
     if history_preview:
         lines.append("<b>📜 سياق آخر 5 رسائل:</b>")
         for m in history_preview[-5:]:
@@ -592,15 +595,21 @@ def render_edits_list_screen(edits: List[Dict[str, Any]]) -> tuple:
 
 def render_templates_screen(config_store) -> tuple:
     skill_md = (getattr(config_store, "skill_md", "") or "") if config_store else ""
+    matrix_md = (getattr(config_store, "decision_matrix_md", "") or "") if config_store else ""
+    fp_md = (getattr(config_store, "style_fingerprint_md", "") or "") if config_store else ""
+    anti_md = (getattr(config_store, "anti_patterns_md", "") or "") if config_store else ""
     lines = [
-        "<b>📄 ملف مهارة الـ AI (tamer_sales_skill.md)</b>",
+        "<b>📄 ملفات مهارة الـ AI (V2 Style-RAG)</b>",
         "━━━━━━━━━━━━━━━━━━",
-        "<i>الذكاء يقرأ هذا الملف كمرجع أسلوب وعروض ليصيغ ردوداً بشرية طبيعية (بدون نسخ قوالب جامدة).</i>",
+        f"• <code>tamer_sales_skill.md</code>: <b>{len(skill_md)}</b> حرف",
+        f"• <code>decision_matrix.md</code>: <b>{len(matrix_md)}</b> حرف",
+        f"• <code>style_fingerprint.md</code>: <b>{len(fp_md)}</b> حرف",
+        f"• <code>anti_patterns.md</code>: <b>{len(anti_md)}</b> حرف",
         "",
-        f"<blockquote>{esc(skill_md, 3400)}</blockquote>",
+        f"<blockquote>{esc(skill_md, 2800)}</blockquote>",
     ]
     kb = {"inline_keyboard": [
-        [{"text": "🔄 إعادة تحميل ملف المهارة", "callback_data": "sc:learn:reload"}],
+        [{"text": "🔄 إعادة تحميل ملفات المهارة", "callback_data": "sc:learn:reload"}],
         [{"text": "🔙 مركز التعلّم", "callback_data": "sc:nav:learn"}, {"text": "🏠 الرئيسية", "callback_data": "sc:nav:home"}],
     ]}
     return "\n".join(lines), kb

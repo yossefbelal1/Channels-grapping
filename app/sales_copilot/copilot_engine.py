@@ -38,6 +38,7 @@ from app.sales_copilot.bot_ui import (
     render_templates_screen,
     render_unread_overview_screen,
 )
+from app.sales_copilot.channel_auditor import ChannelAutoAuditor, format_audit_badge_ar
 from app.sales_copilot.config_store import CopilotConfigStore
 from app.sales_copilot.control_bot import CopilotControlBot
 from app.sales_copilot.debouncer import BufferedMessage, MessageDebouncer
@@ -54,6 +55,8 @@ from app.sales_copilot.scheduled_outbox import (
     get_grace_window_sec,
     get_send_gap_range_sec,
 )
+from app.sales_copilot.style_memory import StyleMemoryStore
+from app.sales_copilot.styles import detect_language
 from app.sales_copilot.unread_scanner import UnreadLeadScanner
 from app.sales_copilot.voice_transcriber import VoiceTranscriber
 
@@ -63,6 +66,31 @@ MAX_AI_TURNS_PER_CHAT = int(os.getenv("COPILOT_MAX_AI_TURNS", "20"))
 TERMINAL_STAGES = {"CLOSED_WON", "DECLINED"}
 CARD_MSGS_PREFIX = "copilot:card_msgs:"
 UNREAD_QUEUE_KEY = "copilot:unread_queue"
+
+
+def merge_messages_into_turns(messages: List[Dict[str, Any]], max_turns: int = 5) -> List[Dict[str, Any]]:
+    """Collapse consecutive messages by normalized role (lead vs tamer) into unified turns."""
+    turns: List[Dict[str, Any]] = []
+    for m in messages or []:
+        raw_role = str(m.get("sender_role") or m.get("role") or "lead").lower()
+        norm = "lead" if raw_role == "lead" else "tamer"
+        txt = str(m.get("content_text") or m.get("text") or "").strip()
+        if not txt:
+            continue
+        if turns and turns[-1]["_norm"] == norm:
+            turns[-1]["content_text"] += "\n" + txt
+            turns[-1]["bubble_count"] += 1
+        else:
+            turns.append({
+                "_norm": norm,
+                "sender_role": m.get("sender_role") or ("lead" if norm == "lead" else "tamer_human"),
+                "message_type": m.get("message_type") or "text",
+                "content_text": txt,
+                "created_at": m.get("created_at"),
+                "bubble_count": 1,
+            })
+    trimmed = turns[-max_turns:] if max_turns > 0 else turns
+    return [{k: v for k, v in t.items() if k != "_norm"} for t in trimmed]
 
 
 class SalesCopilotEngine:
@@ -85,7 +113,14 @@ class SalesCopilotEngine:
         self.config_store = config_store or CopilotConfigStore()
         self.router = IntentRouter(config_store=self.config_store)
         self.hydrator = ActionHydrator(config_store=self.config_store)
-        self.brain = GeminiSalesBrain(config_store=self.config_store, router=self.router, redis_conn=self.redis_conn)
+        self.style_memory = StyleMemoryStore(db_helper=db_helper, db_conn=db_conn)
+        self.channel_auditor = ChannelAutoAuditor()
+        self.brain = GeminiSalesBrain(
+            config_store=self.config_store,
+            router=self.router,
+            redis_conn=self.redis_conn,
+            style_memory=self.style_memory,
+        )
         self.learner = FeedbackLearner(db_helper=db_helper, db_conn=db_conn)
         self.outbox = ScheduledOutboxManager(db_helper=db_helper, db_conn=db_conn, redis_conn=redis_conn)
         self.unread_scanner = UnreadLeadScanner()
@@ -358,6 +393,7 @@ class SalesCopilotEngine:
             conn.commit()
 
     def get_last_5_messages(self, conversation_id: int) -> List[Dict[str, Any]]:
+        """Fetch last 25 raw messages and merge them into last 5 conversational turns."""
         conn = self._conn()
         if conn is None:
             return []
@@ -368,13 +404,15 @@ class SalesCopilotEngine:
                 FROM conversation_messages
                 WHERE conversation_id = %s
                 ORDER BY created_at DESC, id DESC
-                LIMIT 5;
+                LIMIT 25;
                 """,
                 (conversation_id,),
             )
             rows = [dict(r) for r in cur.fetchall()]
         rows.reverse()
-        return rows
+        return merge_messages_into_turns(rows, max_turns=5)
+
+    get_last_5_turns = get_last_5_messages
 
     def get_conversation_by_id(self, conversation_id: int) -> Optional[Dict[str, Any]]:
         conn = self._conn()
@@ -604,6 +642,15 @@ class SalesCopilotEngine:
         recent_corrections = self.learner.get_recent_corrections(decision.intent, limit=3)
         saved_instructions = self.learner.get_active_instructions(limit=8)
 
+        # V2 Zero-Token Channel Auto-Auditor (hooked BEFORE PIIScrubber!)
+        ch_audit = await self.channel_auditor.audit_from_message(
+            self.user_client,
+            combined_text,
+            redis_conn=self.redis_conn,
+            db_conn=self._conn(),
+            fallback_channel=conv.get("channel_username"),
+        )
+
         brain_out = await self.brain.generate(
             decision=decision,
             current_stage=conv.get("stage", "POST_OFFER"),
@@ -617,6 +664,7 @@ class SalesCopilotEngine:
                 "channel_username": conv.get("channel_username"),
             },
             saved_instructions=saved_instructions,
+            channel_audit_card=(ch_audit.get("audit_card") if ch_audit else None),
         )
 
         opt_dicts = brain_out.to_option_dicts()
@@ -659,6 +707,7 @@ class SalesCopilotEngine:
             dry_run=is_copilot_dry_run(self.redis_conn),
             message_type=msg_type,
             model_used=brain_out.model_used,
+            channel_audit_badge=format_audit_badge_ar(ch_audit),
         )
         default_pin = any(o.get("should_pin") for o in opt_dicts)
         dry_run = is_copilot_dry_run(self.redis_conn)
@@ -839,10 +888,17 @@ class SalesCopilotEngine:
         if ctx.get("pinned_text"):
             self.update_conversation(conv_id, pinned_message_text=ctx["pinned_text"], pinned_message_id=ctx.get("pinned_id"))
 
-        # Real AI analysis (force_ai=True bypasses 0-token script shortcuts!)
+        # Real AI analysis + Zero-Token Channel Auto-Audit (BEFORE PIIScrubber!)
         decision = self.router.route(latest_text)
         recent_corrections = self.learner.get_recent_corrections(decision.intent, limit=3)
         saved_instructions = self.learner.get_active_instructions(limit=8)
+        ch_audit = await self.channel_auditor.audit_from_message(
+            self.user_client,
+            latest_text,
+            redis_conn=self.redis_conn,
+            db_conn=self._conn(),
+            fallback_channel=item.get("channel_username") or conv.get("channel_username"),
+        )
         brain_out = await self.brain.generate(
             decision=decision,
             current_stage=conv.get("stage", "INQUIRY"),
@@ -854,6 +910,7 @@ class SalesCopilotEngine:
             lead_meta={"contact_username": uname, "channel_username": item.get("channel_username")},
             force_ai=True,
             saved_instructions=saved_instructions,
+            channel_audit_card=(ch_audit.get("audit_card") if ch_audit else None),
         )
         opt_dicts = brain_out.to_option_dicts()
         validation = self.hydrator.validate_options(opt_dicts)
@@ -896,6 +953,7 @@ class SalesCopilotEngine:
             progress_label=f"{idx + 1}/{len(queue)}",
             history_preview=msgs,
             model_used=brain_out.model_used,
+            channel_audit_badge=format_audit_badge_ar(ch_audit),
         )
         default_pin = any(o.get("should_pin") for o in opt_dicts)
         next_idx = idx + 1 if idx + 1 < len(queue) else None
@@ -1152,6 +1210,18 @@ class SalesCopilotEngine:
             trig = str(state.get("trigger_text", "") or "").strip()
             intent = str(state.get("intent") or self.router.route(trig).intent)
             fid = self.learner.add_taught_example(trig, text, intent=intent)
+            try:
+                await self.style_memory.upsert_episode(
+                    client_turn_context=trig,
+                    tamer_reply=text,
+                    intent_tag=intent,
+                    language=detect_language(trig),
+                    outcome="OWNER_GOLD",
+                    outcome_weight=5.0,
+                    source="taught_manual",
+                )
+            except Exception as exc:
+                logger.debug(f"StyleMemory taught upsert skipped: {exc}")
             await self.control_bot.send_message(
                 f"🎓 <b>تم الحفظ بنجاح!</b> (مثال #{fid} · <code>{esc(intent)}</code>)\n"
                 "المساعد هيبدأ يستخدم أسلوبك ده في الردود الجاية تلقائياً.",
@@ -1615,6 +1685,21 @@ class SalesCopilotEngine:
         self.learner.resolve_card(
             feedback_id, decision="edited", final_sent_text=edited_text, was_edited=True, did_pin=should_pin
         )
+        # Closed-Loop Auto-Learning: embed owner edit with max weight=5.0
+        try:
+            trig_txt = str(card.get("trigger_message_text") or "").strip()
+            if trig_txt:
+                await self.style_memory.upsert_episode(
+                    client_turn_context=trig_txt,
+                    tamer_reply=edited_text,
+                    intent_tag=str(card.get("detected_intent") or "GENERAL_NEGOTIATION"),
+                    language=detect_language(trig_txt),
+                    outcome="OWNER_GOLD",
+                    outcome_weight=5.0,
+                    source="owner_edit",
+                )
+        except Exception as exc:
+            logger.debug(f"StyleMemory edit upsert skipped: {exc}")
         dry_run = is_copilot_dry_run(self.redis_conn)
         suffix = " · 🟡 DRY_RUN" if dry_run else " · 🟢 LIVE"
         eta_txt = format_eta(q_info["eta_seconds"])
