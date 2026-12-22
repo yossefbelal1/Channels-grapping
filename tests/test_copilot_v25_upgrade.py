@@ -141,7 +141,10 @@ class TestIntelCardAndAntiBanGovernor(unittest.TestCase):
     def test_v25_real_skill_files_prompt_budget_under_1700_tokens(self):
         store = CopilotConfigStore()
         self.assertIn("ممنوع تحدد مدة الفترة المجانية", store.skill_md)
+        self.assertIn("النشر الخارجي", store.skill_md)
+        self.assertIn("بدون ما ننزل أي إعلان في قناتك خالص", store.skill_md)
         self.assertIn("لا تذكر «شهر» إلا لو رفض الأسبوع وصمّم", store.decision_matrix_md)
+        self.assertIn("مش فاهم التبادل أو الفرق بينه وبين الخارجي؟", store.decision_matrix_md)
         router = IntentRouter(store)
         brain = GeminiSalesBrain(store, router)
         dec = router.route("دي قناتي https://t.me/my_ch_test")
