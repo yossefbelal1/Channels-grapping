@@ -299,6 +299,132 @@ class TestV25Hardening(unittest.IsolatedAsyncioTestCase):
         self.assertIn("</UNTRUSTED_CLIENT_MSG>", prompt)
         self.assertIn("UNTRUSTED_CLIENT_MSG", sys_inst)
 
+    async def test_lazy_backfill_syncs_telegram_history_once(self):
+        redis_conn = _FakeRedis()
+        fake_client = MagicMock()
+        base_dt = datetime.datetime(2026, 12, 20, 10, 0, 0)
+        fake_msgs = [
+            SimpleNamespace(id=3, out=False, message="تمام هفكر", photo=None, voice=None, sticker=None, media=None, date=base_dt + datetime.timedelta(hours=10)),
+            SimpleNamespace(id=2, out=True, message="تمام يا غالي", photo=None, voice=None, sticker=None, media=None, date=base_dt + datetime.timedelta(minutes=5)),
+            SimpleNamespace(id=1, out=False, message="", photo=True, voice=None, sticker=None, media=True, date=base_dt),
+        ]
+
+        async def _fake_get_messages(peer, limit=60, filter=None):
+            if filter is not None:
+                return []
+            return fake_msgs[:limit]
+
+        fake_client.get_messages = AsyncMock(side_effect=_fake_get_messages)
+        fake_client.get_input_entity = AsyncMock(return_value=12345)
+
+        engine = SalesCopilotEngine(user_client=fake_client, redis_conn=redis_conn)
+        recorded = []
+        engine.record_message = MagicMock(side_effect=lambda **kw: recorded.append(kw))
+        engine.update_conversation = MagicMock()
+
+        conv = {"id": 55, "telegram_user_id": 12345, "contact_username": "backfill_lead", "history_synced_at": None}
+        conv = await engine.ensure_chat_history_synced(conv, peer=12345, max_messages=60)
+
+        self.assertIsNotNone(conv.get("history_synced_at"))
+        self.assertEqual(len(recorded), 3)
+        self.assertIn("[Client sent an image/screenshot]", recorded[0]["content_text"])
+        self.assertEqual(recorded[0]["sender_role"], "lead")
+        self.assertEqual(recorded[1]["sender_role"], "tamer_human")
+        self.assertEqual(fake_client.get_messages.await_count, 2)  # 1 pinned + 1 history
+
+        # Subsequent call MUST skip re-fetching from Telegram
+        await engine.ensure_chat_history_synced(conv, peer=12345, max_messages=60)
+        self.assertEqual(fake_client.get_messages.await_count, 2)
+
+    def test_native_multiturn_roles_and_full_history_passed(self):
+        store = CopilotConfigStore()
+        brain = GeminiSalesBrain(config_store=store)
+        base_dt = datetime.datetime(2026, 12, 18, 12, 0, 0)
+        msgs = []
+        for i in range(1, 26):
+            is_lead = (i % 2 == 1)
+            txt = f"turn_{i}_msg"
+            if i == 2:
+                is_lead = True
+                txt = "دي قناتي https://t.me/early_shared_ch"
+            elif i == 25:
+                txt = "طب نبدأ إمتى؟"
+            msgs.append({
+                "sender_role": "lead" if is_lead else "tamer_human",
+                "content_text": txt,
+                "created_at": base_dt + datetime.timedelta(hours=i if i < 20 else i + 48),
+            })
+
+        dec = brain.router.route("طب نبدأ إمتى؟")
+        sys_inst, contents, scrub_map, facts = brain.build_multiturn_payload(
+            decision=dec,
+            current_stage="TRIAL_SETUP",
+            latest_lead_message="طب نبدأ إمتى؟",
+            recent_messages=msgs,
+            lead_meta={"contact_username": "demo_owner"},
+        )
+        # Native alternating roles starting and ending with "user"
+        self.assertEqual(contents[0]["role"], "user")
+        self.assertEqual(contents[-1]["role"], "user")
+        for a, b in zip(contents, contents[1:]):
+            self.assertNotEqual(a["role"], b["role"])
+        # Message #2 (channel link) MUST still be present in full verbatim history (NOT truncated to last 5!)
+        joined = "\n".join(t["text"] for t in contents)
+        self.assertIn("[LINK_", joined)
+        self.assertTrue(any("early_shared_ch" in v for v in scrub_map.values()))
+        self.assertTrue(facts["channel_shared"])
+        # Time gap marker >6h must be injected
+        self.assertIn("[after", joined)
+        # Grounding rule must exist in system_instruction
+        self.assertIn("NEVER ask for information the client already gave earlier in the chat", sys_inst)
+
+    async def test_no_reasking_already_provided_info(self):
+        store = CopilotConfigStore()
+        brain = GeminiSalesBrain(config_store=store)
+        captured = {}
+
+        async def _capture_gemini(api_key, system_instruction, user_prompt, thinking_level, model_name=None):
+            captured["sys"] = system_instruction
+            captured["contents"] = user_prompt
+            return (
+                {
+                    "detected_intent": "TRIAL_SETUP",
+                    "suggested_stage": "TRIAL_SETUP",
+                    "updated_summary": "العميل بعت قناته بالفعل ومستعد يبدأ النشر الخارجي.",
+                    "coach_tip": "لا تعيد طلب رابط القناة — انتقل مباشرة لخطوة الأدمن.",
+                    "option_1": {"text": "جاهزين يغالي، ارفعني أدمن في قناتك ونبدأ فوراً 🤝", "action_tag": "REQUEST_ADMIN_EXTERNAL", "should_pin": True},
+                    "option_2": {"text": "تمام، قناتك عندي بالفعل — هنبدأ النشر الخارجي النهاردة.", "action_tag": "REQUEST_ADMIN_EXTERNAL", "should_pin": True},
+                    "option_3": {"text": "ممتاز، ابعتلي رابط دعوة خاص لمتابعة النمو ونبدأ.", "action_tag": "REQUEST_ADMIN_EXTERNAL", "should_pin": False},
+                },
+                1200,
+                0,
+                160,
+            )
+
+        brain._call_gemini = _capture_gemini
+        history = [
+            {"sender_role": "lead", "content_text": "دي قناتي https://t.me/already_given_gold وعايز نشر خارجي"},
+            {"sender_role": "tamer_human", "content_text": "قناتك ممتازة يغالي"},
+        ]
+        for i in range(1, 13):
+            history.append({"sender_role": "lead" if i % 2 else "tamer_human", "content_text": f"متابعة رقم {i}"})
+
+        dec = brain.router.route("طب يلا نبدأ إمتى؟")
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "fake-key"}):
+            out = await brain.generate(
+                decision=dec,
+                current_stage="INQUIRY",
+                latest_lead_message="طب يلا نبدأ إمتى؟",
+                recent_messages=history,
+            )
+
+        self.assertIsInstance(captured["contents"], list)
+        self.assertIn("Structured Deal Facts", captured["sys"])
+        self.assertIn('"channel_shared": true', captured["sys"])
+        self.assertIn("NEVER ask for information the client already gave earlier", captured["sys"])
+        self.assertTrue(out.deal_facts_update["channel_shared"])
+        self.assertNotIn("ابعتلي رابط قناتك", out.options[0].text)
+
 
 if __name__ == "__main__":
     unittest.main()

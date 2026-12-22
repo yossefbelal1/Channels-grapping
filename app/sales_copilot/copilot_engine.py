@@ -583,35 +583,90 @@ class SalesCopilotEngine:
         telegram_msg_id: Optional[int] = None,
         transcription_source: str = "none",
         is_pinned: bool = False,
+        created_at: Any = None,
+        update_activity_ts: bool = True,
     ) -> None:
         conn = self._conn()
         if conn is None:
             return
         with conn.cursor() as cur:
+            if telegram_msg_id is not None:
+                if created_at is not None:
+                    cur.execute(
+                        """
+                        INSERT INTO conversation_messages
+                            (conversation_id, telegram_msg_id, sender_role, message_type, content_text, transcription_source, is_pinned, created_at)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                        ON CONFLICT (conversation_id, telegram_msg_id) WHERE telegram_msg_id IS NOT NULL DO NOTHING;
+                        """,
+                        (conversation_id, telegram_msg_id, sender_role, message_type, content_text, transcription_source, is_pinned, created_at),
+                    )
+                else:
+                    cur.execute(
+                        """
+                        INSERT INTO conversation_messages
+                            (conversation_id, telegram_msg_id, sender_role, message_type, content_text, transcription_source, is_pinned)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s)
+                        ON CONFLICT (conversation_id, telegram_msg_id) WHERE telegram_msg_id IS NOT NULL DO NOTHING;
+                        """,
+                        (conversation_id, telegram_msg_id, sender_role, message_type, content_text, transcription_source, is_pinned),
+                    )
+            else:
+                if created_at is not None:
+                    cur.execute(
+                        """
+                        INSERT INTO conversation_messages
+                            (conversation_id, telegram_msg_id, sender_role, message_type, content_text, transcription_source, is_pinned, created_at)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s);
+                        """,
+                        (conversation_id, telegram_msg_id, sender_role, message_type, content_text, transcription_source, is_pinned, created_at),
+                    )
+                else:
+                    cur.execute(
+                        """
+                        INSERT INTO conversation_messages
+                            (conversation_id, telegram_msg_id, sender_role, message_type, content_text, transcription_source, is_pinned)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s);
+                        """,
+                        (conversation_id, telegram_msg_id, sender_role, message_type, content_text, transcription_source, is_pinned),
+                    )
+            if update_activity_ts:
+                if sender_role == "lead":
+                    cur.execute(
+                        "UPDATE lead_conversations SET last_lead_msg_at = NOW(), updated_at = NOW() WHERE id = %s;",
+                        (conversation_id,),
+                    )
+                elif sender_role == "tamer_human":
+                    cur.execute(
+                        "UPDATE lead_conversations SET last_human_msg_at = NOW(), updated_at = NOW() WHERE id = %s;",
+                        (conversation_id,),
+                    )
+                elif sender_role == "ai_copilot":
+                    cur.execute(
+                        "UPDATE lead_conversations SET last_ai_msg_at = NOW(), ai_turn_count = ai_turn_count + 1, updated_at = NOW() WHERE id = %s;",
+                        (conversation_id,),
+                    )
+            conn.commit()
+
+    def get_conversation_history(self, conversation_id: int, max_messages: int = 200) -> List[Dict[str, Any]]:
+        """Fetch chronological full conversation history (preserving timestamps for >6h gap markers)."""
+        conn = self._conn()
+        if conn is None:
+            return []
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
             cur.execute(
                 """
-                INSERT INTO conversation_messages
-                    (conversation_id, telegram_msg_id, sender_role, message_type, content_text, transcription_source, is_pinned)
-                VALUES (%s, %s, %s, %s, %s, %s, %s);
+                SELECT sender_role, message_type, content_text, created_at, telegram_msg_id
+                FROM conversation_messages
+                WHERE conversation_id = %s
+                ORDER BY created_at DESC, id DESC
+                LIMIT %s;
                 """,
-                (conversation_id, telegram_msg_id, sender_role, message_type, content_text, transcription_source, is_pinned),
+                (conversation_id, int(max_messages)),
             )
-            if sender_role == "lead":
-                cur.execute(
-                    "UPDATE lead_conversations SET last_lead_msg_at = NOW(), updated_at = NOW() WHERE id = %s;",
-                    (conversation_id,),
-                )
-            elif sender_role == "tamer_human":
-                cur.execute(
-                    "UPDATE lead_conversations SET last_human_msg_at = NOW(), updated_at = NOW() WHERE id = %s;",
-                    (conversation_id,),
-                )
-            elif sender_role == "ai_copilot":
-                cur.execute(
-                    "UPDATE lead_conversations SET last_ai_msg_at = NOW(), ai_turn_count = ai_turn_count + 1, updated_at = NOW() WHERE id = %s;",
-                    (conversation_id,),
-                )
-            conn.commit()
+            rows = [dict(r) for r in cur.fetchall()]
+        rows.reverse()
+        return rows
 
     def get_last_5_messages(self, conversation_id: int) -> List[Dict[str, Any]]:
         """Fetch last 25 raw messages and merge them into last 5 conversational turns."""
@@ -664,51 +719,134 @@ class SalesCopilotEngine:
             cur.execute(f"UPDATE lead_conversations SET {cols}, updated_at = NOW() WHERE id = %s;", vals)
             conn.commit()
 
-    # ── First-Seen 1-Time Bootstrap (Last 5 + Pinned) ───────────────────────
-    async def bootstrap_history_if_needed(self, conv: Dict[str, Any], peer) -> Dict[str, Any]:
-        if conv.get("history_bootstrapped") or not self.user_client or peer is None:
+    # ── Lazy Full-History Backfill (Up to 60 msgs, Run Once per Chat) ────────
+    async def ensure_chat_history_synced(
+        self,
+        conv: Dict[str, Any],
+        peer=None,
+        max_messages: int = 60,
+    ) -> Dict[str, Any]:
+        """
+        Backfill up to the last 60 messages from Telegram once per conversation,
+        preserving direction, timestamps, and concise placeholders for non-text media.
+        Tracked via `history_synced_at` on `lead_conversations`.
+        """
+        if conv.get("history_synced_at") or not self.user_client:
             return conv
-        conv_id = conv["id"]
-        pinned_id = None
-        pinned_text = None
-        try:
-            from telethon.tl.types import InputMessagesFilterPinned
 
-            pinned_msgs = await self.user_client.get_messages(peer, limit=1, filter=InputMessagesFilterPinned)
-            if pinned_msgs:
-                pm = pinned_msgs[0]
-                pinned_id = getattr(pm, "id", None)
-                pinned_text = (getattr(pm, "message", "") or "").strip()[:400] or None
+        conv_id = int(conv["id"])
+        if peer is None:
+            tg_id = conv.get("telegram_user_id")
+            uname = (conv.get("contact_username") or "").strip().lstrip("@")
+            try:
+                if tg_id:
+                    peer = await self.user_client.get_input_entity(int(tg_id))
+                elif uname:
+                    peer = await self.user_client.get_input_entity(uname)
+            except Exception as exc:
+                logger.debug(f"ensure_chat_history_synced: peer lookup skipped for conv {conv_id}: {exc}")
+                return conv
+        if peer is None:
+            return conv
+
+        pinned_id = conv.get("pinned_message_id")
+        pinned_text = conv.get("pinned_message_text")
+        if not pinned_text:
+            try:
+                from telethon.tl.types import InputMessagesFilterPinned
+
+                pinned_msgs = await self.user_client.get_messages(peer, limit=1, filter=InputMessagesFilterPinned)
+                if pinned_msgs:
+                    pm = pinned_msgs[0]
+                    pinned_id = getattr(pm, "id", None)
+                    pinned_text = (getattr(pm, "message", "") or "").strip()[:400] or None
+            except Exception as exc:
+                logger.debug(f"ensure_chat_history_synced: Pinned fetch skipped for conv {conv_id}: {exc}")
+
+        try:
+            hist = await self.user_client.get_messages(peer, limit=int(max_messages))
         except Exception as exc:
-            logger.debug(f"SalesCopilotEngine: Pinned fetch skipped for conv {conv_id}: {exc}")
+            if exc.__class__.__name__ == "FloodWaitError":
+                from app.sales_copilot.dispatch_queue import record_account_floodwait
+                record_account_floodwait(self.redis_conn, seconds=int(getattr(exc, "seconds", 0)))
+                logger.warning(f"ensure_chat_history_synced: FloodWait for conv {conv_id}; will retry later.")
+            else:
+                logger.debug(f"ensure_chat_history_synced: History fetch skipped for conv {conv_id}: {exc}")
+            return conv
 
-        try:
-            hist = await self.user_client.get_messages(peer, limit=5)
-            for m in reversed(hist or []):
-                txt = (getattr(m, "message", "") or "").strip()
-                if not txt:
-                    continue
-                role = "tamer_human" if getattr(m, "out", False) else "lead"
-                self.record_message(
-                    conversation_id=conv_id,
-                    sender_role=role,
-                    content_text=txt,
-                    telegram_msg_id=getattr(m, "id", None),
-                    is_pinned=(pinned_id is not None and getattr(m, "id", None) == pinned_id),
+        for m in reversed(list(hist or [])):
+            is_out = bool(getattr(m, "out", False))
+            role = "tamer_human" if is_out else "lead"
+            actor = "Tamer" if is_out else "Client"
+            raw_txt = (getattr(m, "message", "") or "").strip()
+            msg_type = "text"
+            if getattr(m, "photo", None):
+                msg_type = "photo"
+                content = f"[{actor} sent an image/screenshot]" + (f" {raw_txt}" if raw_txt else "")
+            elif getattr(m, "voice", None):
+                msg_type = "voice"
+                content = f"[{actor} sent a voice note: {raw_txt}]" if raw_txt else f"[{actor} sent a voice note]"
+            elif getattr(m, "sticker", None):
+                msg_type = "sticker"
+                content = f"[{actor} sent a sticker]"
+            elif getattr(m, "media", None) and not raw_txt:
+                msg_type = "media"
+                content = f"[{actor} sent a media file]"
+            else:
+                content = raw_txt
+
+            if not content:
+                continue
+            msg_dt = getattr(m, "date", None)
+            if msg_dt is not None and getattr(msg_dt, "tzinfo", None) is not None:
+                msg_dt = msg_dt.replace(tzinfo=None)
+            self.record_message(
+                conversation_id=conv_id,
+                sender_role=role,
+                content_text=content,
+                message_type=msg_type,
+                telegram_msg_id=getattr(m, "id", None),
+                is_pinned=(pinned_id is not None and getattr(m, "id", None) == pinned_id),
+                created_at=msg_dt,
+                update_activity_ts=False,
+            )
+
+        import datetime as _dt
+        synced_ts = _dt.datetime.utcnow()
+        conn = self._conn()
+        if conn is not None:
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        UPDATE lead_conversations
+                        SET history_bootstrapped = TRUE,
+                            history_synced_at = NOW(),
+                            pinned_message_id = COALESCE(%s, pinned_message_id),
+                            pinned_message_text = COALESCE(%s, pinned_message_text),
+                            updated_at = NOW()
+                        WHERE id = %s;
+                        """,
+                        (pinned_id, pinned_text, conv_id),
+                    )
+                    conn.commit()
+            except Exception:
+                self.update_conversation(
+                    conv_id,
+                    history_bootstrapped=True,
+                    history_synced_at=synced_ts,
+                    pinned_message_id=pinned_id,
+                    pinned_message_text=pinned_text,
                 )
-        except Exception as exc:
-            logger.debug(f"SalesCopilotEngine: History bootstrap skipped for conv {conv_id}: {exc}")
-
-        self.update_conversation(
-            conv_id,
-            history_bootstrapped=True,
-            pinned_message_id=pinned_id,
-            pinned_message_text=pinned_text,
-        )
         conv["history_bootstrapped"] = True
+        conv["history_synced_at"] = synced_ts
         conv["pinned_message_id"] = pinned_id
         conv["pinned_message_text"] = pinned_text
         return conv
+
+    # Back-compat alias
+    async def bootstrap_history_if_needed(self, conv: Dict[str, Any], peer) -> Dict[str, Any]:
+        return await self.ensure_chat_history_synced(conv, peer=peer, max_messages=60)
 
     # ── Telethon Event Handlers ─────────────────────────────────────────────
     async def handle_incoming_event(self, event) -> None:
@@ -913,7 +1051,8 @@ class SalesCopilotEngine:
             )
             return
 
-        recent_msgs = self.get_last_5_messages(conversation_id)
+        conv = await self.ensure_chat_history_synced(conv)
+        recent_msgs = self.get_conversation_history(conversation_id, max_messages=200)
         recent_corrections = self.learner.get_recent_corrections(decision.intent, limit=3)
         saved_instructions = self.learner.get_active_instructions(limit=8)
 
@@ -940,11 +1079,14 @@ class SalesCopilotEngine:
             },
             saved_instructions=saved_instructions,
             channel_audit_card=(ch_audit.get("audit_card") if ch_audit else None),
+            deal_facts=conv.get("deal_facts"),
         )
 
         opt_dicts = brain_out.to_option_dicts()
         validation = self.hydrator.validate_options(opt_dicts)
 
+        if brain_out.deal_facts_update:
+            self.update_conversation(conversation_id, deal_facts=json.dumps(brain_out.deal_facts_update, ensure_ascii=False))
         if brain_out.updated_summary:
             self.update_conversation(conversation_id, summary_notes=brain_out.updated_summary, language=decision.language)
         if brain_out.suggested_stage != conv.get("stage") and brain_out.suggested_stage == "PAYMENT_VERIFY":
@@ -1156,7 +1298,9 @@ class SalesCopilotEngine:
             return
 
         conv_id = conv["id"]
+        conv = await self.ensure_chat_history_synced(conv, peer=ctx.get("peer"), max_messages=60)
         msgs = ctx.get("messages") or []
+        full_history = self.get_conversation_history(conv_id, max_messages=200) or ctx.get("raw_messages") or msgs
         latest_text = ctx.get("latest_lead_text") or item.get("last_msg_preview") or ""
         msg_type = ctx.get("latest_msg_type") or "text"
 
@@ -1178,7 +1322,7 @@ class SalesCopilotEngine:
             decision=decision,
             current_stage=conv.get("stage", "INQUIRY"),
             latest_lead_message=latest_text,
-            recent_messages=msgs,
+            recent_messages=full_history,
             pinned_message_text=ctx.get("pinned_text") or conv.get("pinned_message_text"),
             summary_notes=conv.get("summary_notes"),
             recent_corrections=recent_corrections,
@@ -1186,10 +1330,13 @@ class SalesCopilotEngine:
             force_ai=True,
             saved_instructions=saved_instructions,
             channel_audit_card=(ch_audit.get("audit_card") if ch_audit else None),
+            deal_facts=conv.get("deal_facts"),
         )
         opt_dicts = brain_out.to_option_dicts()
         validation = self.hydrator.validate_options(opt_dicts)
 
+        if brain_out.deal_facts_update:
+            self.update_conversation(conv_id, deal_facts=json.dumps(brain_out.deal_facts_update, ensure_ascii=False))
         if brain_out.updated_summary:
             self.update_conversation(conv_id, summary_notes=brain_out.updated_summary, language=decision.language)
 
@@ -1373,10 +1520,10 @@ class SalesCopilotEngine:
             chat_id=chat_id,
         )
 
-        # 2. Immediately call REAL Gemini AI with this exact instruction at highest priority
+        # 2. Immediately call REAL Gemini AI with full history + this instruction at highest priority
         trigger_msg = str(card.get("trigger_message_text") or "")
         conv_id = conv["id"]
-        recent_msgs = self.get_last_5_messages(conv_id)
+        recent_msgs = self.get_conversation_history(conv_id, max_messages=200)
         decision = self.router.route(trigger_msg)
         recent_corrections = self.learner.get_recent_corrections(decision.intent, limit=3)
         saved_instructions = self.learner.get_active_instructions(limit=8)
@@ -1396,6 +1543,7 @@ class SalesCopilotEngine:
             force_ai=True,
             saved_instructions=saved_instructions,
             turn_instruction=instruction_text,
+            deal_facts=conv.get("deal_facts"),
         )
         opt_dicts = brain_out.to_option_dicts()
         validation = self.hydrator.validate_options(opt_dicts)

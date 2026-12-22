@@ -392,7 +392,12 @@ class TestCopilotE2EWorkflow(unittest.IsolatedAsyncioTestCase):
         captured_prompts = []
 
         async def _fake_gemini(api_key, system_instruction, user_prompt, thinking_level, model_name=None):
-            captured_prompts.append(user_prompt)
+            joined = (
+                "\n".join(str(t.get("text", "")) for t in user_prompt)
+                if isinstance(user_prompt, list)
+                else str(user_prompt)
+            )
+            captured_prompts.append(system_instruction + "\n" + joined)
             return (
                 {
                     "detected_intent": "DECLINE_FIRM",

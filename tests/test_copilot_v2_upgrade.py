@@ -210,8 +210,9 @@ class TestV2BrainAndClosedLoop(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Skill V2", sys_i)
         self.assertIn("Decision Matrix", sys_i)
         self.assertIn("Style Fingerprint", sys_i)
-        self.assertIn("[CHANNEL_INTEL_CARD]", u_p)
-        self.assertIn("RAG:", u_p)
+        self.assertIn("[CHANNEL_INTEL_CARD]", sys_i)
+        self.assertIn("Ref RAG (style only", sys_i)
+        self.assertNotIn("secret_ch", sys_i)
         self.assertNotIn("secret_ch", u_p)
         # Compact prompt size stays well below 1700 estimated tokens
         self.assertLess((len(sys_i) + len(u_p)) / 3.0, 1700)

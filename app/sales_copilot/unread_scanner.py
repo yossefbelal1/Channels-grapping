@@ -356,28 +356,35 @@ class UnreadLeadScanner:
         except Exception:
             pass
 
-        hist = await user_client.get_messages(peer, limit=20)
+        hist = await user_client.get_messages(peer, limit=60)
         raw_msgs: List[Dict[str, Any]] = []
         latest_lead_text = ""
         latest_msg_type = "text"
 
         for m in reversed(list(hist or [])):
             is_out = bool(getattr(m, "out", False))
+            actor = "Tamer" if is_out else "Client"
             txt = (getattr(m, "message", "") or "").strip()
             mtype = "text"
             if getattr(m, "voice", None):
                 mtype = "voice"
                 if not is_out and transcriber is not None:
                     try:
-                        txt, _ = await transcriber.transcribe(user_client, m)
+                        t_val, _ = await transcriber.transcribe(user_client, m)
+                        txt = f"[{actor} sent a voice note: {t_val}]" if t_val else f"[{actor} sent a voice note]"
                     except Exception:
-                        txt = "[رسالة صوتية]"
-                elif not txt:
-                    txt = "[رسالة صوتية]"
+                        txt = f"[{actor} sent a voice note]"
+                else:
+                    txt = f"[{actor} sent a voice note: {txt}]" if txt else f"[{actor} sent a voice note]"
             elif getattr(m, "photo", None):
                 mtype = "photo"
-                if not txt:
-                    txt = "[صورة/إيصال]"
+                txt = f"[{actor} sent an image/screenshot]" + (f" {txt}" if txt else "")
+            elif getattr(m, "sticker", None):
+                mtype = "sticker"
+                txt = f"[{actor} sent a sticker]"
+            elif getattr(m, "media", None) and not txt:
+                mtype = "media"
+                txt = f"[{actor} sent a media file]"
 
             if not txt:
                 continue
@@ -386,12 +393,13 @@ class UnreadLeadScanner:
                 "content_text": txt,
                 "message_type": mtype,
                 "telegram_msg_id": getattr(m, "id", None),
+                "created_at": getattr(m, "date", None),
             })
             if not is_out:
                 latest_lead_text = txt
                 latest_msg_type = mtype
 
-        # Turn-based memory: merge consecutive bursts into last 5 unified turns
+        # Turn-based memory: merge consecutive bursts into up to 50 unified turns (preserving full context)
         turns: List[Dict[str, Any]] = []
         for rm in raw_msgs:
             norm = "lead" if rm["sender_role"] == "lead" else "tamer"
@@ -404,14 +412,16 @@ class UnreadLeadScanner:
                     "sender_role": rm["sender_role"],
                     "content_text": rm["content_text"],
                     "message_type": rm["message_type"],
+                    "created_at": rm.get("created_at"),
                     "bubble_count": 1,
                 })
-        msgs = [{k: v for k, v in t.items() if k != "_norm"} for t in turns[-5:]]
+        msgs = [{k: v for k, v in t.items() if k != "_norm"} for t in turns[-50:]]
 
         return {
             "peer": peer,
             "pinned_id": pinned_id,
             "pinned_text": pinned_text,
+            "raw_messages": raw_msgs,
             "messages": msgs,
             "latest_lead_text": latest_lead_text or (msgs[-1]["content_text"] if msgs else ""),
             "latest_msg_type": latest_msg_type,
