@@ -134,9 +134,12 @@ class TestIntelCardAndAntiBanGovernor(unittest.TestCase):
             "days_since_last_post": 1,
             "niche_tags": tags,
         })
-        self.assertTrue(card.startswith("[CHANNEL_INTEL_CARD]"))
-        self.assertIn("niche=VIP_SIGNALS", card)
-        self.assertIn("prio=P0", card)
+        self.assertIn("ملخص فحص القناة المسبق", card)
+        self.assertIn("توصيات VIP", card)
+        self.assertIn("إدارة الحسابات", card)
+        self.assertNotIn("VIP_SIGNALS", card)
+        self.assertNotIn("ACCOUNT_MGMT", card)
+        self.assertNotIn("prio=P0", card)
 
     def test_v25_real_skill_files_prompt_budget_under_1700_tokens(self):
         store = CopilotConfigStore()

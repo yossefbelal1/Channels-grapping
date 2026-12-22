@@ -50,6 +50,13 @@ _FREE_TRIAL_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Block raw internal database/system enums from ever leaking into client-facing Arabic replies
+_INTERNAL_ENUM_LEAK_RE = re.compile(
+    r"\b(?:ACCOUNT_MGMT|VIP_SIGNALS|GOLD_XAU|COPY_TRADING|FUNDED_ACCOUNTS|"
+    r"STRONG_FREE_MONTH_ELIGIBLE|MEDIUM_WEEK_TRIAL_ONLY|WEAK_PREPAID_ONLY|"
+    r"TIER_[A-D]|P[0-4]|[A-Z]{2,}_[A-Z0-9_]{2,})\b"
+)
+
 
 @dataclass
 class ValidationResult:
@@ -133,6 +140,12 @@ class ActionHydrator:
         # 6. Mandatory Admin Guard (HARD-BLOCK any "no admin needed" claim)
         if _NO_ADMIN_RE.search(text):
             res.warnings.append("مخالف لقاعدة الأدمن الإلزامي: لا يُسمح باقتراح الشغل بدون أدمن")
+            res.is_safe_for_autopilot = False
+
+        # 7. Internal Enum Leak Guard (NEVER let ACCOUNT_MGMT, VIP_SIGNALS, TIER_A, etc. reach clients)
+        enum_hits = _INTERNAL_ENUM_LEAK_RE.findall(text)
+        if enum_hits:
+            res.warnings.append(f"تسريب رمز داخلي للنظام في رد العميل ({', '.join(dict.fromkeys(enum_hits))})")
             res.is_safe_for_autopilot = False
 
         return res

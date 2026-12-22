@@ -57,7 +57,7 @@ from app.sales_copilot.scheduled_outbox import (
 )
 from app.sales_copilot.style_memory import StyleMemoryStore
 from app.sales_copilot.styles import detect_language
-from app.sales_copilot.unread_scanner import UnreadLeadScanner
+from app.sales_copilot.unread_scanner import UnreadLeadScanner, classify_dialog_turn_mode
 from app.sales_copilot.voice_transcriber import VoiceTranscriber
 
 logger = logging.getLogger(__name__)
@@ -91,6 +91,26 @@ def merge_messages_into_turns(messages: List[Dict[str, Any]], max_turns: int = 5
             })
     trimmed = turns[-max_turns:] if max_turns > 0 else turns
     return [{k: v for k, v in t.items() if k != "_norm"} for t in trimmed]
+
+
+def compute_turn_mode_from_history(
+    messages: List[Dict[str, Any]],
+    followup_count: int = 0,
+    now_utc: Any = None,
+) -> tuple:
+    """Return (turn_mode, hours_since_last_outbound, last_msg_dict) from true chronological tail."""
+    if not messages:
+        return "reply_to_client", 0.0, None
+    last_msg = messages[-1]
+    raw_role = str(last_msg.get("sender_role") or last_msg.get("role") or "lead").lower()
+    is_out = raw_role not in ("lead", "user", "client", "inbound")
+    t_mode, hrs = classify_dialog_turn_mode(
+        is_out,
+        last_msg.get("created_at") or last_msg.get("date"),
+        followup_count=followup_count,
+        now_utc=now_utc,
+    )
+    return t_mode, hrs, last_msg
 
 
 class SalesCopilotEngine:
@@ -1089,6 +1109,7 @@ class SalesCopilotEngine:
             saved_instructions=saved_instructions,
             channel_audit_card=(ch_audit.get("audit_card") if ch_audit else None),
             deal_facts=conv.get("deal_facts"),
+            channel_known_from_leads=bool(ch_audit),
         )
 
         opt_dicts = brain_out.to_option_dicts()
@@ -1183,6 +1204,12 @@ class SalesCopilotEngine:
                 self.update_conversation(conv_id, stage="DECLINED")
             elif opt_action == "ALERT_TAMER_PAYMENT":
                 self.update_conversation(conv_id, stage="PAYMENT_VERIFY")
+            else:
+                self.update_conversation(
+                    conv_id,
+                    last_message_sender="outbound",
+                    followup_count=int(conv.get("followup_count") or 0) + (1 if str(conv.get("stage") or "").upper() == "PITCH_SENT" else 0),
+                )
             suffix = " · 🟡 DRY_RUN (لم يُرسل فعلياً)" if res.dry_run else " · 🟢 أُرسل فعلياً!"
             pin_note = " + 📌 مثبّت" if res.pinned else ""
             await self.control_bot.broadcast_message(
@@ -1320,8 +1347,27 @@ class SalesCopilotEngine:
         if ctx.get("pinned_text"):
             self.update_conversation(conv_id, pinned_message_text=ctx["pinned_text"], pinned_message_id=ctx.get("pinned_id"))
 
+        # True chronological awareness: check who actually sent the last message!
+        turn_mode, hours_since, last_msg = compute_turn_mode_from_history(
+            full_history,
+            followup_count=int(conv.get("followup_count") or 0),
+        )
+        if turn_mode == "waiting_client_reply":
+            next_idx = idx + 1 if idx + 1 < len(queue) else None
+            kb_wait = {"inline_keyboard": [[{"text": "⏭️ تخطي للعميل التالي", "callback_data": f"sc:unread:skip:{idx}"}]]} if next_idx is not None else None
+            await self.control_bot.send_message(
+                f"⏳ <b>{esc(lead_label)}</b>: آخر رسالة كانت <b>منك (أنت/العرض) منذ {hours_since:.0f} ساعة</b>.\n"
+                "<i>تم تخطي الرد التلقائي لتجنب إرسال رسالة مزدوجة قبل مرور 24 ساعة.</i>",
+                reply_markup=kb_wait,
+                chat_id=chat_id,
+            )
+            return
+
+        display_last_text = str((last_msg or {}).get("content_text") or latest_text)
+        last_sender_flag = "outbound" if turn_mode in ("outbound_followup_nudge", "followup_capped") else "inbound"
+
         # Real AI analysis + Zero-Token Channel Auto-Audit (BEFORE PIIScrubber!)
-        decision = self.router.route(latest_text)
+        decision = self.router.route(latest_text if last_sender_flag == "inbound" else display_last_text)
         recent_corrections = self.learner.get_recent_corrections(decision.intent, limit=3)
         saved_instructions = self.learner.get_active_instructions(limit=8)
         ch_audit = await self.channel_auditor.audit_from_message(
@@ -1334,7 +1380,7 @@ class SalesCopilotEngine:
         brain_out = await self.brain.generate(
             decision=decision,
             current_stage=conv.get("stage", "INQUIRY"),
-            latest_lead_message=latest_text,
+            latest_lead_message=latest_text if last_sender_flag == "inbound" else display_last_text,
             recent_messages=full_history,
             pinned_message_text=ctx.get("pinned_text") or conv.get("pinned_message_text"),
             summary_notes=conv.get("summary_notes"),
@@ -1344,6 +1390,9 @@ class SalesCopilotEngine:
             saved_instructions=saved_instructions,
             channel_audit_card=(ch_audit.get("audit_card") if ch_audit else None),
             deal_facts=conv.get("deal_facts"),
+            turn_mode=turn_mode,
+            hours_since_last_outbound=hours_since,
+            channel_known_from_leads=bool(ch_audit),
         )
         opt_dicts = brain_out.to_option_dicts()
         validation = self.hydrator.enforce_option_guards(
@@ -1380,7 +1429,7 @@ class SalesCopilotEngine:
             lead_label=lead_label,
             stage=brain_out.suggested_stage,
             route_mode=brain_out.route_mode,
-            incoming_text=latest_text,
+            incoming_text=display_last_text,
             coach_tip=brain_out.coach_tip,
             options=opt_dicts,
             guardrail_warning=validation.warning_badge,
@@ -1394,6 +1443,8 @@ class SalesCopilotEngine:
             model_used=brain_out.model_used,
             channel_audit_badge=format_audit_badge_ar(ch_audit),
             lead_intel_badge=item.get("lead_badge"),
+            last_msg_sender=last_sender_flag,
+            hours_since_last_outbound=hours_since if last_sender_flag == "outbound" else None,
         )
         default_pin = any(o.get("should_pin") for o in opt_dicts)
         next_idx = idx + 1 if idx + 1 < len(queue) else None

@@ -267,7 +267,36 @@ class AutoReplyEngine:
                                 auto_reply_error = NULL 
                             WHERE id = %s;
                         """, (log_id,))
+                        # Sync Outreach -> Copilot state immediately so Copilot knows Message 2 was sent
+                        try:
+                            upd_cur.execute("""
+                                INSERT INTO lead_conversations (
+                                    lead_id, campaign_log_id, telegram_user_id, contact_username,
+                                    stage, last_message_sender, last_outbound_at, updated_at
+                                )
+                                SELECT cl.lead_id, cl.id, %s, %s, 'PITCH_SENT', 'outbound', NOW(), NOW()
+                                FROM campaign_logs cl
+                                WHERE cl.id = %s
+                                ON CONFLICT (lead_id) DO UPDATE SET
+                                    telegram_user_id = COALESCE(EXCLUDED.telegram_user_id, lead_conversations.telegram_user_id),
+                                    stage = CASE
+                                        WHEN UPPER(lead_conversations.stage) IN ('CLOSED_WON','DECLINED','DO_NOT_CONTACT','ADMIN_GRANTED')
+                                        THEN lead_conversations.stage
+                                        ELSE 'PITCH_SENT'
+                                    END,
+                                    last_message_sender = 'outbound',
+                                    last_outbound_at = NOW(),
+                                    updated_at = NOW();
+                            """, (sender_id, raw_username or matched_lead.get('contact_username'), log_id))
+                        except Exception as sync_err:
+                            logging.debug(f"Auto-Reply Engine: lead_conversations sync skipped: {sync_err}")
                         conn.commit()
+
+                    # Mark client's preceding greeting as read so it never appears as an unanswered unread chat
+                    try:
+                        await client.send_read_acknowledge(event.chat_id)
+                    except Exception:
+                        pass
 
                     self.redis_conn.delete(f"autoreply_in_flight:{log_id}")
                     self.redis_conn.set(done_key, "1", ex=86400 * 30)
@@ -436,7 +465,34 @@ class AutoReplyEngine:
                                 SET auto_reply_sent = TRUE, auto_reply_sent_at = NOW(), auto_reply_error = NULL
                                 WHERE id = %s;
                             """, (log_id,))
+                            try:
+                                cur.execute("""
+                                    INSERT INTO lead_conversations (
+                                        lead_id, campaign_log_id, telegram_user_id, contact_username,
+                                        stage, last_message_sender, last_outbound_at, updated_at
+                                    )
+                                    SELECT cl.lead_id, cl.id, %s, %s, 'PITCH_SENT', 'outbound', NOW(), NOW()
+                                    FROM campaign_logs cl
+                                    WHERE cl.id = %s
+                                    ON CONFLICT (lead_id) DO UPDATE SET
+                                        telegram_user_id = COALESCE(EXCLUDED.telegram_user_id, lead_conversations.telegram_user_id),
+                                        stage = CASE
+                                            WHEN UPPER(lead_conversations.stage) IN ('CLOSED_WON','DECLINED','DO_NOT_CONTACT','ADMIN_GRANTED')
+                                            THEN lead_conversations.stage
+                                            ELSE 'PITCH_SENT'
+                                        END,
+                                        last_message_sender = 'outbound',
+                                        last_outbound_at = NOW(),
+                                        updated_at = NOW();
+                                """, (telegram_user_id, contact_username, log_id))
+                            except Exception as sync_err:
+                                logging.debug(f"Auto-Reply Fallback: lead_conversations sync skipped: {sync_err}")
                             conn.commit()
+
+                            try:
+                                await self.user_client.send_read_acknowledge(peer)
+                            except Exception:
+                                pass
 
                             self.redis_conn.set(f"autoreply_done:{log_id}", "1", ex=86400 * 30)
                             if clean_username:

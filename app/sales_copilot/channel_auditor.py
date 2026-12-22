@@ -41,6 +41,41 @@ TIER_LABELS_AR = {
     "WEAK_PREPAID_ONLY": "🔴 ضعيفة/صغيرة (دفع مقدم فقط)",
 }
 
+# Clean natural Arabic prose maps (NEVER pass UPPER_SNAKE_CASE enums to Gemini!)
+NICHE_ARABIC_MAP = {
+    "VIP_SIGNALS": "توصيات VIP",
+    "ACCOUNT_MGMT": "إدارة الحسابات",
+    "COPY_TRADING": "نسخ الصفقات",
+    "FUNDED_ACCOUNTS": "حسابات التمويل",
+    "GOLD_XAU": "توصيات الذهب",
+    "CRYPTO": "الكريبتو",
+    "FOREX": "الفوركس والتداول",
+}
+
+TIER_PROSE_AR = {
+    "STRONG_FREE_MONTH_ELIGIBLE": "قناة قوية جداً ونشطة",
+    "MEDIUM_WEEK_TRIAL_ONLY": "قناة متوسطة النشاط",
+    "WEAK_PREPAID_ONLY": "قناة صغيرة (دفع مقدم فقط)",
+}
+
+
+def translate_niche_tags_ar(tags: Optional[List[str]]) -> str:
+    clean = [NICHE_ARABIC_MAP.get(str(t).upper().strip(), str(t)) for t in (tags or []) if t]
+    return "، ".join(dict.fromkeys(clean)) or "الفوركس والتداول"
+
+
+def sanitize_intel_card_for_llm(card: str) -> str:
+    """Replace any internal UPPER_SNAKE_CASE enums inside an audit card with natural Arabic."""
+    out = str(card or "")
+    for k, v in TIER_PROSE_AR.items():
+        out = out.replace(k, v)
+    for k, v in NICHE_ARABIC_MAP.items():
+        out = out.replace(k, v)
+    out = re.sub(r"\bprio=P[0-4]\b\s*\|?\s*", "", out)
+    out = re.sub(r"\bTIER_[A-D]\b", "", out)
+    out = re.sub(r"\b[A-Z]{2,}_[A-Z0-9_]{2,}\b", "", out)
+    return " ".join(out.split()).strip()
+
 
 def extract_channel_targets(text: str, fallback_channel: Optional[str] = None) -> List[str]:
     """Extract unique public channel usernames or invite tokens, ignoring bots & self."""
@@ -124,18 +159,18 @@ def extract_niche_tags(
 
 
 def format_anonymized_card(audit: Dict[str, Any]) -> str:
-    """Strictly anonymized 1-line [CHANNEL_INTEL_CARD] (NO @username, NO URL, NO title!)."""
+    """Strictly anonymized clean Arabic [CHANNEL_INTEL_CARD] (NO @username, NO URL, NO internal enums!)."""
     tier = audit.get("channel_tier", "WEAK_PREPAID_ONLY")
-    prio = str(audit.get("priority") or "UNK").upper()
+    tier_ar = TIER_PROSE_AR.get(tier, "قناة تداول")
     subs = int(audit.get("subscribers", 0) or 0)
     views = round(float(audit.get("avg_views_last_10", 0.0) or 0.0), 1)
     err = round(float(audit.get("err_percent", 0.0) or 0.0), 1)
     days = audit.get("days_since_last_post")
-    days_str = str(days) if days is not None else "unk"
-    niche = ",".join(audit.get("niche_tags") or ["FOREX"])
+    days_str = f"آخر بوست منذ {days} يوم" if days is not None else "نشاط حديث"
+    niche_ar = translate_niche_tags_ar(audit.get("niche_tags") or ["FOREX"])
     return (
-        f"[CHANNEL_INTEL_CARD] tier={tier} | prio={prio} | subs={subs} | "
-        f"avg_views={views} | err={err}% | last_post_days={days_str} | niche={niche}"
+        f"[ملخص فحص القناة المسبق — لا تطلب رابط القناة مرة أخرى] "
+        f"{tier_ar} | {subs:,} مشترك | متوسط المشاهدات {views} | تفاعل {err}% | {days_str} | مجال القناة: {niche_ar}"
     )
 
 

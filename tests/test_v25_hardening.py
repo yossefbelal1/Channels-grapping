@@ -633,6 +633,98 @@ class TestV25Hardening(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(opts_acc[0]["action_tag"], "REQUEST_ADMIN_EXTERNAL")
         self.assertTrue(res_acc.is_safe_for_autopilot, res_acc.warning_badge)
 
+    def test_last_msg_outbound_under_24h_not_treated_as_client_reply(self):
+        from app.sales_copilot.copilot_engine import compute_turn_mode_from_history
+        now = datetime.datetime(2026, 12, 23, 0, 0, 0)
+        history = [
+            {"sender_role": "tamer_human", "content_text": "السلام عليكم", "created_at": now - datetime.timedelta(hours=10)},
+            {"sender_role": "lead", "content_text": "وعليكم السلام", "created_at": now - datetime.timedelta(hours=9)},
+            {"sender_role": "tamer_human", "content_text": "[Tamer sent an image/screenshot] محتاج مدير اعلانات؟؟؟", "created_at": now - datetime.timedelta(hours=7)},
+        ]
+        t_mode, hrs, last_msg = compute_turn_mode_from_history(history, followup_count=0, now_utc=now)
+        self.assertEqual(t_mode, "waiting_client_reply")
+        self.assertAlmostEqual(hrs, 7.0, delta=0.2)
+        self.assertEqual(last_msg["sender_role"], "tamer_human")
+
+    def test_last_msg_outbound_over_24h_triggers_followup_nudge_mode(self):
+        from app.sales_copilot.copilot_engine import compute_turn_mode_from_history
+        now = datetime.datetime(2026, 12, 23, 0, 0, 0)
+        history = [
+            {"sender_role": "tamer_human", "content_text": "السلام عليكم", "created_at": now - datetime.timedelta(hours=30)},
+            {"sender_role": "lead", "content_text": "وعليكم السلام", "created_at": now - datetime.timedelta(hours=29)},
+            {"sender_role": "tamer_human", "content_text": "[Tamer sent an image/screenshot] محتاج مدير اعلانات؟؟؟", "created_at": now - datetime.timedelta(hours=26)},
+        ]
+        t_mode, hrs, _ = compute_turn_mode_from_history(history, followup_count=0, now_utc=now)
+        self.assertEqual(t_mode, "outbound_followup_nudge")
+        self.assertAlmostEqual(hrs, 26.0, delta=0.2)
+
+        # Capped after 2 nudges so we never spam
+        t_mode_cap, _, _ = compute_turn_mode_from_history(history, followup_count=2, now_utc=now)
+        self.assertEqual(t_mode_cap, "followup_capped")
+
+        # Brain prompt injects TURN_MODE=outbound_followup_nudge + synthetic SYSTEM_EVENT
+        brain = GeminiSalesBrain(config_store=CopilotConfigStore())
+        dec = brain.router.route("وعليكم السلام")
+        sys_inst, contents, _, _ = brain.build_multiturn_payload(
+            decision=dec,
+            current_stage="PITCH_SENT",
+            latest_lead_message="وعليكم السلام",
+            recent_messages=history,
+            turn_mode="outbound_followup_nudge",
+            hours_since_last_outbound=26.0,
+        )
+        self.assertIn("TURN_MODE=outbound_followup_nudge", sys_inst)
+        self.assertIn("SYSTEM_EVENT", contents[-1]["text"])
+        self.assertEqual(contents[-1]["role"], "user")
+
+    def test_hydrator_blocks_internal_enum_leaks(self):
+        hydrator = ActionHydrator(CopilotConfigStore())
+        for bad in (
+            "عشان نشوف شغل ACCOUNT_MGMT عندك",
+            "نكبر قناة الـ VIP_SIGNALS",
+            "قناتك TIER_A ممتازة",
+            "مؤهلة لعرض STRONG_FREE_MONTH_ELIGIBLE",
+            "أولوية P0 عالية",
+        ):
+            r = hydrator.validate_text(bad)
+            self.assertFalse(r.is_safe_for_autopilot, f"Should block enum leak: {bad}")
+
+        r_clean = hydrator.validate_text("شفت شغلك في توصيات VIP وإدارة الحسابات وما شاء الله التفاعل ممتاز 🤝")
+        self.assertTrue(r_clean.is_safe_for_autopilot, r_clean.warning_badge)
+
+    def test_known_audited_channel_does_not_reask_channel_link(self):
+        from app.sales_copilot.channel_auditor import format_anonymized_card
+        card = format_anonymized_card({
+            "channel_tier": "STRONG_FREE_MONTH_ELIGIBLE",
+            "priority": "P0",
+            "subscribers": 4437,
+            "avg_views_last_10": 621,
+            "err_percent": 14.0,
+            "days_since_last_post": 1,
+            "niche_tags": ["VIP_SIGNALS", "ACCOUNT_MGMT"],
+        })
+        # Clean Arabic prose ONLY — zero UPPER_SNAKE_CASE enums leaked into prompt!
+        self.assertNotIn("ACCOUNT_MGMT", card)
+        self.assertNotIn("VIP_SIGNALS", card)
+        self.assertNotIn("STRONG_FREE_MONTH_ELIGIBLE", card)
+        self.assertIn("إدارة الحسابات", card)
+        self.assertIn("توصيات VIP", card)
+
+        brain = GeminiSalesBrain(config_store=CopilotConfigStore())
+        dec = brain.router.route("وعليكم السلام")
+        sys_inst, _, _, facts = brain.build_multiturn_payload(
+            decision=dec,
+            current_stage="PITCH_SENT",
+            latest_lead_message="وعليكم السلام",
+            recent_messages=[{"sender_role": "lead", "content_text": "وعليكم السلام"}],
+            channel_audit_card=card,
+            channel_known_from_leads=True,
+        )
+        self.assertTrue(facts["channel_shared"])
+        self.assertTrue(facts["channel_known_from_leads"])
+        self.assertIn("CHANNEL_ALREADY_KNOWN=True", sys_inst)
+        self.assertNotIn("ACCOUNT_MGMT", sys_inst)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -10,11 +10,49 @@ Strictly read-only Unread / Unreplied Business Chat Scanner.
 - Fetches strictly last 5 messages + pinned message lazily when Tamer opens 1 specific lead.
 """
 
+import datetime
 import logging
 from typing import Any, Dict, List, Optional, Set, Tuple
 from psycopg2.extras import RealDictCursor
 
 logger = logging.getLogger(__name__)
+
+
+def classify_dialog_turn_mode(
+    is_last_outbound: bool,
+    msg_dt: Any = None,
+    followup_count: int = 0,
+    now_utc: Optional[datetime.datetime] = None,
+) -> Tuple[str, float]:
+    """
+    True chronological awareness across Outreach + Copilot:
+      - Client spoke last -> ('reply_to_client', 0.0)
+      - Tamer/Outreach spoke last < 24h ago -> ('waiting_client_reply', hours)
+      - Tamer/Outreach spoke last >= 24h ago & followup_count < 2 -> ('outbound_followup_nudge', hours)
+      - Already nudged >= 2 times -> ('followup_capped', hours)
+    """
+    if not is_last_outbound:
+        return "reply_to_client", 0.0
+    now = now_utc or datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+    if now.tzinfo is not None:
+        now = now.astimezone(datetime.timezone.utc).replace(tzinfo=None)
+    dt = None
+    if isinstance(msg_dt, datetime.datetime):
+        dt = msg_dt.astimezone(datetime.timezone.utc).replace(tzinfo=None) if msg_dt.tzinfo else msg_dt
+    elif isinstance(msg_dt, str) and msg_dt.strip():
+        try:
+            parsed = datetime.datetime.fromisoformat(msg_dt.strip().replace("Z", "+00:00"))
+            dt = parsed.astimezone(datetime.timezone.utc).replace(tzinfo=None) if parsed.tzinfo else parsed
+        except Exception:
+            dt = None
+    if dt is None:
+        return "waiting_client_reply", 0.0
+    hours = max(0.0, (now - dt).total_seconds() / 3600.0)
+    if hours < 24.0:
+        return "waiting_client_reply", round(hours, 1)
+    if int(followup_count or 0) < 2:
+        return "outbound_followup_nudge", round(hours, 1)
+    return "followup_capped", round(hours, 1)
 
 
 def _col(row: Any, key: str, default: Any = None) -> Any:
@@ -134,6 +172,7 @@ class UnreadLeadScanner:
                 """
                 SELECT lc.id AS conv_id, lc.lead_id, lc.telegram_user_id,
                        lc.contact_username, lc.stage, lc.mode,
+                       COALESCE(lc.followup_count, 0) AS followup_count,
                        l.channel_username, l.member_count, l.tier,
                        l.outreach_priority, l.outreach_priority_score,
                        l.vip, l.account_management, l.subscription, l.gold_score
@@ -258,19 +297,27 @@ class UnreadLeadScanner:
 
             unread_cnt = int(getattr(dlg, "unread_count", 0) or 0)
             top_msg = getattr(dlg, "message", None)
-            is_incoming_last = top_msg is not None and not getattr(top_msg, "out", False)
+            is_last_outbound = bool(top_msg is not None and getattr(top_msg, "out", False))
+            is_incoming_last = top_msg is not None and not is_last_outbound
+            dt = getattr(top_msg, "date", None)
+            f_cnt = int(meta.get("followup_count") or 0) if meta else 0
+            turn_mode, hours_since = classify_dialog_turn_mode(is_last_outbound, dt, followup_count=f_cnt)
+
+            # Never double-text someone whose outbound offer was sent <24h ago or already nudged twice
+            if is_last_outbound and turn_mode in ("waiting_client_reply", "followup_capped"):
+                continue
 
             if filter_mode == "campaign_only":
                 if not is_campaign_lead:
                     continue
-                if unread_cnt <= 0 and not is_incoming_last:
+                if unread_cnt <= 0 and not is_incoming_last and turn_mode != "outbound_followup_nudge":
                     continue
             else:
                 # non_contacts default: NEVER touch saved personal Contacts unless they are a campaign lead!
                 if is_saved_contact and not is_campaign_lead:
                     continue
-                # Include ALL truly unread Non-Contacts OR campaign leads waiting for reply
-                if unread_cnt <= 0 and not (is_campaign_lead and is_incoming_last):
+                # Include ALL truly unread Non-Contacts OR campaign leads waiting for reply OR >=24h follow-up nudge
+                if unread_cnt <= 0 and not (is_campaign_lead and (is_incoming_last or turn_mode == "outbound_followup_nudge")):
                     continue
 
             preview = str(getattr(top_msg, "message", "") or "").strip().replace("\n", " ")[:90]
@@ -279,7 +326,6 @@ class UnreadLeadScanner:
             elif not preview and getattr(top_msg, "photo", None):
                 preview = "📷 صورة"
 
-            dt = getattr(top_msg, "date", None)
             ts_iso = dt.isoformat() if dt is not None and hasattr(dt, "isoformat") else ""
             ts_epoch = float(dt.timestamp()) if dt is not None and hasattr(dt, "timestamp") else 0.0
 
@@ -312,6 +358,9 @@ class UnreadLeadScanner:
                 "focus_tags": _focus_label_from_meta(meta),
                 "closing_goal": goal,
                 "lead_badge": build_lead_intel_badge(meta),
+                "turn_mode": turn_mode,
+                "hours_since_last_outbound": hours_since,
+                "last_msg_sender": "outbound" if is_last_outbound else "inbound",
             })
 
         # Sort strictly by Lead Value First (P0/Tier_A -> P1/Tier_B -> P2/Tier_C -> Unknown -> Tier_D),
@@ -416,6 +465,12 @@ class UnreadLeadScanner:
                     "bubble_count": 1,
                 })
         msgs = [{k: v for k, v in t.items() if k != "_norm"} for t in turns[-50:]]
+        true_last = raw_msgs[-1] if raw_msgs else None
+        is_last_out = bool(true_last and true_last.get("sender_role") != "lead")
+        t_mode, hrs_since = classify_dialog_turn_mode(
+            is_last_out,
+            true_last.get("created_at") if true_last else None,
+        )
 
         return {
             "peer": peer,
@@ -425,4 +480,9 @@ class UnreadLeadScanner:
             "messages": msgs,
             "latest_lead_text": latest_lead_text or (msgs[-1]["content_text"] if msgs else ""),
             "latest_msg_type": latest_msg_type,
+            "last_msg_sender_role": (true_last.get("sender_role") if true_last else "lead"),
+            "last_msg_text": (true_last.get("content_text") if true_last else ""),
+            "last_msg_created_at": (true_last.get("created_at") if true_last else None),
+            "turn_mode": t_mode,
+            "hours_since_last_outbound": hrs_since,
         }

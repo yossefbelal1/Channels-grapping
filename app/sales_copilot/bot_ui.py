@@ -11,6 +11,7 @@ from typing import Any, Dict, List, Optional
 
 STAGE_LABELS: Dict[str, str] = {
     "POST_OFFER": "📩 بعد العرض",
+    "PITCH_SENT": "📨 تم إرسال العرض",
     "INQUIRY": "💬 استفسار",
     "TRIAL_SETUP": "🧪 تجهيز تجربة",
     "AGREED_TO_TRIAL": "🤝 موافق على التجربة",
@@ -230,6 +231,8 @@ def render_suggestion_card(
     model_used: Optional[str] = None,
     channel_audit_badge: Optional[str] = None,
     lead_intel_badge: Optional[str] = None,
+    last_msg_sender: str = "inbound",
+    hours_since_last_outbound: Optional[float] = None,
 ) -> str:
     if route_mode == "zero_token":
         mode_badge = "⚡ 0 توكنز"
@@ -240,7 +243,15 @@ def render_suggestion_card(
     dry_tag = " · 🟡 تجريبي" if dry_run else " · 🟢 LIVE"
     prog_part = f" [{esc(progress_label)}]" if progress_label else ""
     ch_part = f" (<code>@{esc(channel_username.lstrip('@'))}</code>)" if channel_username else ""
-    msg_icon = "🎙️ رسالة صوتية مفرّغة" if message_type == "voice" else ("📷 صورة/إيصال" if message_type == "photo" else "📩 آخر رسالة من العميل")
+    if last_msg_sender == "outbound":
+        hrs_lbl = f" — منذ {hours_since_last_outbound:.0f} ساعة" if hours_since_last_outbound is not None else ""
+        msg_icon = f"📤 آخر رسالة: أنت (تامر){hrs_lbl} (🔄 متابعة بعد العرض)"
+    elif message_type == "voice":
+        msg_icon = "🎙️ رسالة صوتية مفرّغة"
+    elif message_type == "photo":
+        msg_icon = "📷 صورة/إيصال"
+    else:
+        msg_icon = "📩 آخر رسالة من العميل"
 
     lines = [
         f"<b>🎯 {esc(lead_label)}{prog_part}</b>{ch_part}",
@@ -412,7 +423,11 @@ def render_unread_overview_screen(
               ("🎯 حملة" if it.get("source_tag") == "campaign" else "📩")))
         )
         u_cnt = int(it.get("unread_count") or 0)
-        badge = f"({u_cnt} غير مقروء)" if u_cnt > 0 else "(ينتظر ردك)"
+        if it.get("turn_mode") == "outbound_followup_nudge":
+            hrs = int(round(float(it.get("hours_since_last_outbound") or 0)))
+            badge = f"(🔄 متابعة بعد العرض — {hrs}س)"
+        else:
+            badge = f"({u_cnt} غير مقروء)" if u_cnt > 0 else "(ينتظر ردك)"
         prev = esc(it.get("last_msg_preview", ""), 42)
         goal_txt = f" · <i>{esc(it.get('closing_goal', ''), 26)}</i>" if it.get("closing_goal") else ""
         u_str = f" @{esc(uname)}" if uname else ""

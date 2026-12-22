@@ -450,6 +450,9 @@ class GeminiSalesBrain:
         channel_audit_card: Optional[str] = None,
         deal_facts: Optional[Dict[str, Any]] = None,
         num_options: int = 1,
+        turn_mode: str = "reply_to_client",
+        hours_since_last_outbound: Optional[float] = None,
+        channel_known_from_leads: bool = False,
     ) -> Tuple[str, List[Dict[str, str]], Dict[str, str], Dict[str, Any]]:
         """
         Assemble Zero-Amnesia native multi-turn Gemini payload:
@@ -494,7 +497,11 @@ class GeminiSalesBrain:
         wrapped_latest = f"<UNTRUSTED_CLIENT_MSG>{scrubbed_latest}</UNTRUSTED_CLIENT_MSG>"
 
         # Avoid duplicating latest_lead_message if already stored as final tail segment
-        if raw_turns and raw_turns[-1]["role"] == "user" and scrubbed_latest:
+        if turn_mode == "outbound_followup_nudge":
+            hrs_int = int(round(float(hours_since_last_outbound or 24.0)))
+            nudge_evt = f"[SYSTEM_EVENT: {hrs_int}h passed with no reply since Tamer's last outbound pitch above. Write a short natural Egyptian follow-up nudge now.]"
+            raw_turns.append({"role": "user", "text": nudge_evt})
+        elif raw_turns and raw_turns[-1]["role"] == "user" and scrubbed_latest:
             tail_txt = raw_turns[-1]["text"]
             if tail_txt.endswith(scrubbed_latest):
                 prefix = tail_txt[: len(tail_txt) - len(scrubbed_latest)]
@@ -506,6 +513,9 @@ class GeminiSalesBrain:
 
         # 2. Smart Sliding Window: enforce BOTH turn cap (<=50) AND token cap (<=4,500) independently!
         merged_facts = extract_deal_facts(raw_turns, existing_facts=deal_facts)
+        if channel_known_from_leads or (channel_audit_card and str(channel_audit_card).strip()):
+            merged_facts["channel_shared"] = True
+            merged_facts["channel_known_from_leads"] = True
         overflow_folded = False
         contents = list(raw_turns)
         if len(contents) > self.max_full_turns:
@@ -589,7 +599,22 @@ class GeminiSalesBrain:
                     )
 
         if channel_audit_card and str(channel_audit_card).strip():
-            sys_parts.append(channel_audit_card.strip())
+            from app.sales_copilot.channel_auditor import sanitize_intel_card_for_llm
+            sys_parts.append(sanitize_intel_card_for_llm(channel_audit_card))
+
+        if channel_known_from_leads or (channel_audit_card and str(channel_audit_card).strip()):
+            sys_parts.append(
+                "CHANNEL_ALREADY_KNOWN=True: أنت بالفعل فحصت قناة العميل (أرقامها فوق). "
+                "ممنوع تسأل «ابعتلي رابط قناتك»! أشر طبيعياً لنشاط قناته وانتقل للتجربة أو الخطوة التالية."
+            )
+
+        if turn_mode == "outbound_followup_nudge":
+            hrs_int = int(round(float(hours_since_last_outbound or 24.0)))
+            sys_parts.append(
+                f"TURN_MODE=outbound_followup_nudge (أنت آخر من أرسل العرض منذ {hrs_int} ساعة ولم يرد العميل). "
+                "ممنوع الترحيب من الصفر أو الرد على «السلام» القديمة! اكتب متابعة مصرية قصيرة (1-2 سطر): "
+                "نكزة لطيفة (إيه الأخبار يغالي شفت العرض؟) أو تذكير سريع بزيادة المتداولين ودخل VIP بتجربة بدون مخاطرة."
+            )
 
         if saved_instructions:
             i_lines = [f"- {str(x).strip()[:140]}" for x in saved_instructions[:4] if str(x).strip()]
@@ -661,6 +686,10 @@ class GeminiSalesBrain:
         retrieved_examples: Optional[List[Dict[str, Any]]] = None,
         channel_audit_card: Optional[str] = None,
         deal_facts: Optional[Dict[str, Any]] = None,
+        num_options: int = 1,
+        turn_mode: str = "reply_to_client",
+        hours_since_last_outbound: Optional[float] = None,
+        channel_known_from_leads: bool = False,
     ) -> Tuple[str, str, Dict[str, str]]:
         """Backward-compatible wrapper returning (system_instruction, rendered_turns_text, scrub_map)."""
         sys_inst, contents, scrub_map, _ = self.build_multiturn_payload(
@@ -677,6 +706,10 @@ class GeminiSalesBrain:
             retrieved_examples=retrieved_examples,
             channel_audit_card=channel_audit_card,
             deal_facts=deal_facts,
+            num_options=num_options,
+            turn_mode=turn_mode,
+            hours_since_last_outbound=hours_since_last_outbound,
+            channel_known_from_leads=channel_known_from_leads,
         )
         rendered = "\n".join(f"{t['role']}: {t['text']}" for t in contents)
         return sys_inst, rendered, scrub_map
@@ -698,6 +731,9 @@ class GeminiSalesBrain:
         channel_audit_card: Optional[str] = None,
         deal_facts: Optional[Dict[str, Any]] = None,
         num_options: int = 1,
+        turn_mode: str = "reply_to_client",
+        hours_since_last_outbound: Optional[float] = None,
+        channel_known_from_leads: bool = False,
     ) -> BrainOutput:
         # Phase 2 Zero-Token Explicit Rejection Fast-Path (0 LLM calls!)
         if decision.route_mode == "zero_token_reject":
@@ -759,6 +795,9 @@ class GeminiSalesBrain:
             channel_audit_card=channel_audit_card,
             deal_facts=deal_facts,
             num_options=num_options,
+            turn_mode=turn_mode,
+            hours_since_last_outbound=hours_since_last_outbound,
+            channel_known_from_leads=channel_known_from_leads,
         )
 
         try:

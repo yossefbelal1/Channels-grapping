@@ -158,8 +158,9 @@ class TestChannelAutoAuditor(unittest.IsolatedAsyncioTestCase):
             "days_since_last_post": 1,
             "username": "SECRET_HANDLE_NEVER_SHOW",
         })
-        self.assertIn("[CHANNEL_INTEL_CARD]", card)
-        self.assertIn("STRONG_FREE_MONTH_ELIGIBLE", card)
+        self.assertIn("ملخص فحص القناة المسبق", card)
+        self.assertIn("قناة قوية جداً ونشطة", card)
+        self.assertNotIn("STRONG_FREE_MONTH_ELIGIBLE", card)
         self.assertNotIn("SECRET_HANDLE_NEVER_SHOW", card)
         self.assertNotIn("t.me", card)
 
@@ -210,7 +211,8 @@ class TestV2BrainAndClosedLoop(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Skill V2", sys_i)
         self.assertIn("Decision Matrix", sys_i)
         self.assertIn("Style Fingerprint", sys_i)
-        self.assertIn("[CHANNEL_INTEL_CARD]", sys_i)
+        self.assertIn("توصيات VIP", sys_i)
+        self.assertNotIn("VIP_SIGNALS", sys_i)
         self.assertIn("Ref RAG (style only", sys_i)
         self.assertNotIn("secret_ch", sys_i)
         self.assertNotIn("secret_ch", u_p)
