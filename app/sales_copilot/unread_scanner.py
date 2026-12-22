@@ -306,7 +306,7 @@ class UnreadLeadScanner:
                     """
                     SELECT telegram_user_id, LOWER(contact_username) AS uname
                     FROM copilot_scheduled_sends
-                    WHERE status = 'queued';
+                    WHERE status IN ('queued', 'staged_dry_run');
                     """
                 )
                 for r in cur.fetchall():

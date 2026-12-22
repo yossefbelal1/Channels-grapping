@@ -268,7 +268,7 @@ def render_suggestion_card(
     if channel_audit_badge:
         lines.append(f"📊 <b>فحص القناة (تلقائي):</b> {esc(channel_audit_badge, 160)}")
     if history_preview:
-        lines.append("<b>📜 سياق آخر 5 رسائل:</b>")
+        lines.append("<b>📜 سياق المحادثة:</b>")
         for m in history_preview[-5:]:
             r = "👤" if m.get("sender_role") == "lead" else "🧑‍💼"
             lines.append(f"  {r} {esc(m.get('content_text', ''), 95)}")
@@ -306,7 +306,7 @@ def render_suggestion_card(
             lines.append(f"<b>{title}</b>{suffix}\n<blockquote>{esc(opt.get('text', ''), 340)}</blockquote>")
 
     if dry_run:
-        lines.append("\n<i>🟡 وضع تجريبي (DRY_RUN): الضغط يُحاكي الجدولة فقط بدون إرسال فعلي. لتفعيل الإرسال الحقيقي افتح ⚙️ الإعدادات ← 🟢 تفعيل LIVE.</i>")
+        lines.append("\n<i>🟡 وضع تجريبي (DRY_RUN): الضغط يحفظ الرد في الطابور المجهّز لـ LIVE (لن يُرسل أو يُحذف حتى تفعّل LIVE وتؤكد البدء).</i>")
     else:
         lines.append("\n<i>🗓️ عند اختيار رد سيُجدوَل في الطابور الآمن (1–3 دقائق بين كل عميل).</i>")
 
@@ -322,14 +322,15 @@ def build_suggestion_keyboard(
     option_count: int = 1,
 ) -> Dict[str, Any]:
     pin_label = "📌 تثبيت: ✅" if pin_override else "📌 تثبيت: ❌"
-    lbl = "🧪 تجريب" if dry_run else "🗓️ جدولة"
     if option_count <= 1:
+        send_lbl = "📥 حفظ في الطابور (تجهيز لـ LIVE)" if dry_run else "🗓️ جدولة الرد"
         top_row = [
-            {"text": f"{lbl} الرد", "callback_data": f"sc:send:{feedback_id}:1"},
+            {"text": send_lbl, "callback_data": f"sc:send:{feedback_id}:1"},
             {"text": "🔄 اقتراح بديل", "callback_data": f"sc:alt:{feedback_id}"},
         ]
         rows = [top_row]
     else:
+        lbl = "📥 تجهيز" if dry_run else "🗓️ جدولة"
         rows = [
             [
                 {"text": f"{lbl} 1", "callback_data": f"sc:send:{feedback_id}:1"},
@@ -348,7 +349,7 @@ def build_suggestion_keyboard(
         [
             {"text": "❌ رفض", "callback_data": f"sc:reject:{feedback_id}"},
             {"text": "✋ يدوي", "callback_data": f"sc:takeover:{feedback_id}"},
-            {"text": "📜 آخر 5 رسائل", "callback_data": f"sc:hist:{feedback_id}"},
+            {"text": "📜 سياق المحادثة", "callback_data": f"sc:hist:{feedback_id}"},
         ],
     ])
     if stage in ("PAYMENT_PENDING", "PAYMENT_VERIFY", "ADMIN_PENDING"):
@@ -409,7 +410,7 @@ def render_referral_handoff_card(
         lines.append(f"<b>2️⃣ مراسلة @{clean_ref}:</b> <i>⛔ محجوبة تلقائياً — {esc(status_badge_ar, 120)}</i>")
 
     if dry_run:
-        lines.append("\n<i>🟡 وضع تجريبي (DRY_RUN): الضغط يُحاكي الجدولة فقط بدون إرسال فعلي.</i>")
+        lines.append("\n<i>🟡 وضع تجريبي (DRY_RUN): الاعتماد يحفظ الرسائل في الطابور المجهّز لـ LIVE بدون إرسال أو حذف.</i>")
     else:
         lines.append("\n<i>🗓️ عند الاعتماد تُجدوَل الرسائل في الطابور الآمن (1–3 دقائق بين كل محادثة).</i>")
     return "\n".join(lines)
@@ -421,10 +422,10 @@ def build_referral_handoff_keyboard(
     dry_run: bool = True,
     unread_next_idx: Optional[int] = None,
 ) -> Dict[str, Any]:
-    tag = "🧪 تجريب: " if dry_run else "🚀 "
     rows: List[List[Dict[str, str]]] = []
     if can_message_owner:
-        rows.append([{"text": f"{tag}اعتماد (شكر الدعم + مراسلة المالك)", "callback_data": f"sc:ref_both:{feedback_id}"}])
+        lbl = "📥 تجهيز (شكر الدعم + مراسلة المالك)" if dry_run else "🚀 اعتماد (شكر الدعم + مراسلة المالك)"
+        rows.append([{"text": lbl, "callback_data": f"sc:ref_both:{feedback_id}"}])
         rows.append([{"text": "📩 مراسلة المالك فقط", "callback_data": f"sc:ref_owner:{feedback_id}"}])
     else:
         rows.append([{"text": "🙏 شكر الدعم فقط (بدون مراسلة الهدف)", "callback_data": f"sc:ref_sup_only:{feedback_id}"}])
@@ -553,37 +554,49 @@ def render_unread_overview_screen(
 
 
 def render_queue_screen(items: List[Dict[str, Any]], dry_run: bool = True) -> tuple:
-    mode_txt = "🟡 تجريبي (DRY_RUN)" if dry_run else "🟢 إرسال فعلي مجدول (LIVE)"
+    mode_txt = "🟡 تجريبي (DRY_RUN — مجهّز لـ LIVE)" if dry_run else "🟢 إرسال فعلي مجدول (LIVE)"
     if not items:
         return (
             f"<b>🗓️ الطابور المجدول</b> · {mode_txt}\n"
             "━━━━━━━━━━━━━━━━━━\n"
             "✅ الطابور فارغ حالياً.\n"
-            "<i>عندما تختار رداً من الوارد المعلّق، سيُجدول هنا تلقائياً بفواصل آمنة (1–3 دقائق بين كل عميل).</i>",
+            "<i>عندما تختار رداً من غير المقروءة أو الوارد المعلّق، سيُحفظ هنا بأمان حتى ترسله.</i>",
             {"inline_keyboard": [
                 [{"text": "📥 فتح الوارد المعلّق", "callback_data": "sc:nav:inbox"}],
                 [{"text": "🔄 تحديث", "callback_data": "sc:nav:queue"}, {"text": "🔙 الرئيسية", "callback_data": "sc:nav:home"}],
             ]},
         )
 
+    staged_cnt = sum(1 for it in items if it.get("status") == "staged_dry_run")
+    live_cnt = sum(1 for it in items if it.get("status") == "queued")
     lines = [
         f"<b>🗓️ الطابور المجدول ({len(items)})</b> · {mode_txt}",
-        "<i>يُرسل شات واحد فقط في المرة بفواصل 1–3 دقائق (وبيتكنسل تلقائياً لو ردّيت بنفسك)</i>",
+        f"<i>🟡 مجهّز لـ LIVE: <b>{staged_cnt}</b>  |  🟢 مجدول فعلي: <b>{live_cnt}</b> (فواصل 1–3 دقائق)</i>",
         "━━━━━━━━━━━━━━━━━━",
     ]
     rows = []
     for idx, it in enumerate(items[:10], start=1):
         qid = it["id"]
         handle = it.get("contact_username") or str(it.get("telegram_user_id") or "lead")
-        eta = format_eta(int(it.get("eta_seconds", 0) or 0))
+        is_staged = it.get("status") == "staged_dry_run"
         pin_mark = " 📌" if it.get("should_pin") else ""
         preview = esc(it.get("message_text", ""), 50)
-        lines.append(f"<b>#{idx}</b> · <b>@{esc(handle)}</b>{pin_mark} — <i>خلال {eta}</i>\n  ↳ {preview}")
-        rows.append([
-            {"text": f"⚡ إرسال الآن #{qid}", "callback_data": f"sc:q:now:{qid}"},
-            {"text": f"❌ إلغاء #{qid}", "callback_data": f"sc:q:cancel:{qid}"},
-        ])
+        if is_staged:
+            lines.append(f"<b>#{idx}</b> · <b>@{esc(handle)}</b>{pin_mark} — <i>🟡 مجهّز لـ LIVE</i>\n  ↳ {preview}")
+            rows.append([{"text": f"❌ حذف #{qid} (@{handle[:14]})", "callback_data": f"sc:q:cancel:{qid}"}])
+        else:
+            eta = format_eta(int(it.get("eta_seconds", 0) or 0))
+            lines.append(f"<b>#{idx}</b> · <b>@{esc(handle)}</b>{pin_mark} — <i>🟢 خلال {eta}</i>\n  ↳ {preview}")
+            rows.append([
+                {"text": f"⚡ إرسال الآن #{qid}", "callback_data": f"sc:q:now:{qid}"},
+                {"text": f"❌ إلغاء #{qid}", "callback_data": f"sc:q:cancel:{qid}"},
+            ])
 
+    if staged_cnt > 0:
+        if dry_run:
+            rows.append([{"text": "🟢 تفعيل LIVE وإطلاق الطابور", "callback_data": "sc:set:live_ask"}])
+        else:
+            rows.append([{"text": f"🚀 بدء إرسال المجهّز ({staged_cnt}) بفاصل 1–3 د", "callback_data": "sc:q:activate_staged"}])
     rows.append([{"text": "🧹 إلغاء كل الطابور", "callback_data": "sc:q:clear"}])
     rows.append([{"text": "🔄 تحديث", "callback_data": "sc:nav:queue"}, {"text": "🔙 الرئيسية", "callback_data": "sc:nav:home"}])
     return "\n".join(lines), {"inline_keyboard": rows}
@@ -660,7 +673,7 @@ def render_chat_detail_screen(conv: Dict[str, Any], last_5_msgs: List[Dict[str, 
     if conv.get("summary_notes"):
         lines.append(f"📝 <b>الملخص:</b> {esc(conv['summary_notes'], 220)}")
 
-    lines.append("\n<b>📜 آخر 5 رسائل:</b>")
+    lines.append("\n<b>📜 سياق المحادثة:</b>")
     if last_5_msgs:
         for m in last_5_msgs:
             role = "👤 العميل" if m.get("sender_role") == "lead" else "🧑‍💼 تامر"

@@ -13,6 +13,7 @@ import json
 import logging
 import os
 import random
+import time
 from typing import Any, Dict, List, Optional
 
 from psycopg2.extras import RealDictCursor
@@ -179,6 +180,7 @@ class SalesCopilotEngine:
         self._unread_queues_mem: Dict[str, List[Dict[str, Any]]] = {}
         self._unread_mode_by_chat: Dict[int, str] = {}
         self._unread_fb_idx: Dict[int, int] = {}
+        self._pending_captured_edit: Dict[int, Dict[str, Any]] = {}
 
     def _conn(self):
         if self.db_helper is not None:
@@ -387,7 +389,7 @@ class SalesCopilotEngine:
                 dry_run=dry_run,
                 model_used="admin_sync",
             )
-            kb = build_suggestion_keyboard(fid, "ADMIN_GRANTED", pin_override=True, dry_run=dry_run)
+            kb = build_suggestion_keyboard(fid, "ADMIN_GRANTED", pin_override=False, dry_run=dry_run)
             sent_map = await self.control_bot.broadcast_message(card_txt, reply_markup=kb)
             if sent_map:
                 self._save_card_msgs(fid, sent_map)
@@ -1640,7 +1642,7 @@ class SalesCopilotEngine:
             model_used=brain_out.model_used,
             channel_audit_badge=format_audit_badge_ar(ch_audit),
         )
-        default_pin = any(o.get("should_pin") for o in opt_dicts)
+        default_pin = False
         dry_run = is_copilot_dry_run(self.redis_conn)
         kb = build_suggestion_keyboard(feedback_id, brain_out.suggested_stage, pin_override=default_pin, dry_run=dry_run, option_count=len(opt_dicts))
         sent_map = await self.control_bot.broadcast_message(card_text, reply_markup=kb)
@@ -1723,7 +1725,7 @@ class SalesCopilotEngine:
         return text, build_home_keyboard()
 
     def _save_unread_queue(self, items: List[Dict[str, Any]], mode: str = "non_contacts") -> None:
-        key_mode = "campaign_only" if mode == "campaign_only" else "non_contacts"
+        key_mode = mode if mode in ("non_contacts", "campaign_only", "followup_24h") else "non_contacts"
         self._unread_queues_mem[key_mode] = list(items)
         if self.redis_conn is not None:
             try:
@@ -1732,7 +1734,7 @@ class SalesCopilotEngine:
                 pass
 
     def _load_unread_queue(self, mode: Optional[str] = None) -> List[Dict[str, Any]]:
-        key_mode = "campaign_only" if mode == "campaign_only" else "non_contacts"
+        key_mode = mode if mode in ("non_contacts", "campaign_only", "followup_24h") else "non_contacts"
         if key_mode in self._unread_queues_mem:
             return list(self._unread_queues_mem[key_mode])
         if self.redis_conn is not None:
@@ -1954,7 +1956,7 @@ class SalesCopilotEngine:
             last_msg_sender=last_sender_flag,
             hours_since_last_outbound=hours_since if last_sender_flag == "outbound" else None,
         )
-        default_pin = any(o.get("should_pin") for o in opt_dicts)
+        default_pin = False
         next_idx = idx + 1 if idx + 1 < len(queue) else None
         kb = build_suggestion_keyboard(
             feedback_id, brain_out.suggested_stage, pin_override=default_pin, dry_run=dry_run, unread_next_idx=next_idx, option_count=len(opt_dicts)
@@ -2081,7 +2083,7 @@ class SalesCopilotEngine:
     async def _regenerate_with_instruction(self, chat_id: int, feedback_id: int, instruction_text: str) -> None:
         """
         Save Tamer's Instructions for Gemini permanently AND immediately regenerate
-        3 fresh AI reply options strictly following that instruction for this card!
+        a fresh AI reply strictly following that instruction for this card!
         """
         card = self.learner.get_card(feedback_id)
         if not card:
@@ -2101,7 +2103,7 @@ class SalesCopilotEngine:
 
         await self.control_bot.send_message(
             f"🧠 <b>تم حفظ توجيهك لـ Gemini (#{inst_id})!</b>\n"
-            "جارٍ توليد 3 ردود جديدة مبنية على توجيهك الآن...",
+            "جارٍ توليد رد جديد مبني على توجيهك الآن...",
             chat_id=chat_id,
         )
 
@@ -2129,7 +2131,7 @@ class SalesCopilotEngine:
             saved_instructions=saved_instructions,
             turn_instruction=instruction_text,
             deal_facts=conv.get("deal_facts"),
-            num_options=3,
+            num_options=1,
         )
         opt_dicts = brain_out.to_option_dicts()
         validation = self.hydrator.enforce_option_guards(opt_dicts, deal_facts=brain_out.deal_facts_update)
@@ -2138,7 +2140,7 @@ class SalesCopilotEngine:
         old_msgs = self._get_card_msgs(feedback_id, chat_id, card.get("control_bot_msg_id"))
         self.learner.resolve_card(feedback_id, decision="superseded")
         if old_msgs:
-            await self.control_bot.sync_card_messages(old_msgs, "🔄 <i>تم التحديث بـ 3 ردود جديدة بناءً على توجيهك لـ Gemini.</i>")
+            await self.control_bot.sync_card_messages(old_msgs, "🔄 <i>تم التحديث برد جديد بناءً على توجيهك لـ Gemini.</i>")
 
         new_fid = self.learner.create_pending_card(
             conversation_id=conv_id,
@@ -2175,7 +2177,7 @@ class SalesCopilotEngine:
             ai_understanding=brain_out.updated_summary or None,
             model_used=brain_out.model_used,
         )
-        default_pin = any(o.get("should_pin") for o in opt_dicts)
+        default_pin = False
         unread_idx = self._unread_fb_idx.get(new_fid)
         next_idx = unread_idx + 1 if unread_idx is not None else None
         kb = build_suggestion_keyboard(new_fid, brain_out.suggested_stage, pin_override=default_pin, dry_run=dry_run, unread_next_idx=next_idx, option_count=len(opt_dicts))
@@ -2283,7 +2285,7 @@ class SalesCopilotEngine:
             ai_understanding=brain_out.updated_summary or None,
             model_used=brain_out.model_used,
         )
-        default_pin = any(o.get("should_pin") for o in opt_dicts)
+        default_pin = False
         unread_idx = self._unread_fb_idx.get(new_fid)
         next_idx = unread_idx + 1 if unread_idx is not None else None
         kb = build_suggestion_keyboard(new_fid, brain_out.suggested_stage, pin_override=default_pin, dry_run=dry_run, unread_next_idx=next_idx, option_count=len(opt_dicts))
@@ -2294,6 +2296,24 @@ class SalesCopilotEngine:
 
     async def _handle_wizard_text(self, chat_id: int, state: Dict[str, Any], text: str) -> None:
         mode = state.get("mode")
+        if mode == "awaiting_edit_mode_choice":
+            fid = int(state["feedback_id"])
+            self._pending_captured_edit[int(chat_id)] = {
+                "feedback_id": fid,
+                "text": text,
+                "expires_at": time.time() + 300,
+            }
+            await self.control_bot.send_message(
+                "✍️ <b>استلمت كلامك!</b> تحب أتعامل معاه إزاي؟\n"
+                f"<blockquote>{esc(text, 320)}</blockquote>",
+                reply_markup={"inline_keyboard": [
+                    [{"text": "🧠 حفظ كتوجيه دائم لـ Gemini + إعادة التوليد", "callback_data": f"sc:edit_cap_inst:{fid}"}],
+                    [{"text": "✍️ إرسال هذا النص كرد يدوي للعميل", "callback_data": f"sc:edit_cap_raw:{fid}"}],
+                    [{"text": "❌ إلغاء", "callback_data": "sc:cancel"}],
+                ]},
+                chat_id=chat_id,
+            )
+            return
         if mode == "edit_card":
             await self._handle_bot_edit_text(int(state["feedback_id"]), text, chat_id=chat_id)
             return
@@ -2384,6 +2404,7 @@ class SalesCopilotEngine:
 
         if action == "cancel":
             self.control_bot.set_chat_state(chat_id, None)
+            self._pending_captured_edit.pop(int(chat_id), None)
             await self._show_section(chat_id, "home", edit_msg_id=bot_msg_id)
             return
 
@@ -2395,16 +2416,26 @@ class SalesCopilotEngine:
             sub = parts[2]
             mode = self._unread_mode_by_chat.get(chat_id, "non_contacts")
             if sub == "rescan":
-                if bot_msg_id:
-                    await self.control_bot.edit_message_text(bot_msg_id, "🔍 جارٍ فحص كل الرسائل غير المقروءة (0 توكنز — يستبعد أصحابك 100%)...", chat_id=chat_id)
-                items_nc = await self.unread_scanner.scan_unread_leads(
-                    self.user_client, self._conn(), filter_mode="non_contacts"
-                )
-                self._save_unread_queue(items_nc, mode="non_contacts")
-                items_cp = [x for x in items_nc if x.get("source_tag") == "campaign"]
-                self._save_unread_queue(items_cp, mode="campaign_only")
-                active_list = items_cp if mode == "campaign_only" else items_nc
-                t, kb = render_unread_overview_screen(active_list, filter_mode=mode, page=0)
+                if mode == "followup_24h":
+                    q = self.unread_scanner.query_db_followup_queue(self._conn())
+                    self._save_unread_queue(q, mode="followup_24h")
+                    t, kb = render_unread_overview_screen(q, filter_mode=mode, page=0)
+                else:
+                    if bot_msg_id:
+                        await self.control_bot.edit_message_text(bot_msg_id, "🔍 جارٍ فحص كل الرسائل غير المقروءة (0 توكنز — يستبعد أصحابك 100%)...", chat_id=chat_id)
+                    items_nc = await self.unread_scanner.scan_unread_leads(
+                        self.user_client, self._conn(), filter_mode="non_contacts"
+                    )
+                    self._save_unread_queue(items_nc, mode="non_contacts")
+                    items_cp = [x for x in items_nc if x.get("source_tag") == "campaign"]
+                    self._save_unread_queue(items_cp, mode="campaign_only")
+                    active_list = items_cp if mode == "campaign_only" else items_nc
+                    t, kb = render_unread_overview_screen(
+                        active_list,
+                        filter_mode=mode,
+                        page=0,
+                        skipped_waiting_count=getattr(self.unread_scanner, "last_scan_skipped_waiting", 0),
+                    )
                 if bot_msg_id:
                     await self.control_bot.edit_message_text(bot_msg_id, t, reply_markup=kb, chat_id=chat_id)
                 else:
@@ -2453,8 +2484,33 @@ class SalesCopilotEngine:
                 self.outbox.cancel_item(int(parts[3]))
                 await self._show_section(chat_id, "queue", edit_msg_id=bot_msg_id)
             elif sub == "now" and len(parts) >= 4:
-                self.outbox.bump_to_now(int(parts[3]))
-                await self.control_bot.send_message("⚡ تم تقديم الرسالة للإرسال الفوري في الدورة القادمة (خلال ثوانٍ).", chat_id=chat_id)
+                if is_copilot_dry_run(self.redis_conn):
+                    await self.control_bot.send_message(
+                        "🟡 النظام حالياً في وضع <b>DRY_RUN</b> — فعّل <b>LIVE</b> أولاً من ⚙️ الإعدادات لإرسال الرسائل.",
+                        chat_id=chat_id,
+                    )
+                else:
+                    self.outbox.bump_to_now(int(parts[3]))
+                    await self.control_bot.send_message("⚡ تم تقديم الرسالة للإرسال الفوري في الدورة القادمة (خلال ثوانٍ).", chat_id=chat_id)
+                await self._show_section(chat_id, "queue", edit_msg_id=bot_msg_id)
+            elif sub == "activate_staged":
+                if is_copilot_dry_run(self.redis_conn):
+                    await self.control_bot.send_message(
+                        "🟡 فعّل وضع <b>LIVE</b> أولاً من الإعدادات قبل إطلاق الطابور المجهّز.",
+                        chat_id=chat_id,
+                    )
+                else:
+                    res = self.outbox.activate_staged_queue()
+                    await self.control_bot.send_message(
+                        f"🚀 <b>تم إطلاق الطابور المجهّز!</b>\n"
+                        f"• تم تفعيل وجدولة: <b>{res['activated']}</b> رسالة (بفاصل 1–3 د)\n"
+                        f"• تم إلغاء رسائل قديمة (ردّ العميل بعدها): <b>{res['cancelled_stale']}</b>",
+                        chat_id=chat_id,
+                    )
+                await self._show_section(chat_id, "queue", edit_msg_id=bot_msg_id)
+            elif sub == "clear_staged":
+                n = self.outbox.cancel_staged()
+                await self.control_bot.send_message(f"🗑️ تم مسح {n} رسالة مجهّزة من وضع التجربة والبدء على نظافة.", chat_id=chat_id)
                 await self._show_section(chat_id, "queue", edit_msg_id=bot_msg_id)
             elif sub == "clear":
                 n = self.outbox.cancel_all()
@@ -2552,7 +2608,7 @@ class SalesCopilotEngine:
                     bot_msg_id,
                     "⚠️ <b>تأكيد تفعيل الإرسال الفعلي (LIVE)</b>\n"
                     "━━━━━━━━━━━━━━━━━━\n"
-                    "بعد التأكيد، أي ضغطة على <b>[✅ إرسال 1/2/3]</b> ستُرسل الرسالة فعلياً من حسابك <b>@tamerads1</b> إلى العميل.\n"
+                    "بعد التأكيد، أي ضغطة على <b>[🗓️ جدولة الرد]</b> ستُرسل الرسالة فعلياً من حسابك <b>@tamerads1</b> إلى العميل.\n"
                     "(لن يُرسل أي شيء بدون ضغطتك!)",
                     reply_markup={"inline_keyboard": [
                         [{"text": "🟢 نعم، فعّل الإرسال الفعلي", "callback_data": "sc:set:live_confirm"}],
@@ -2563,7 +2619,23 @@ class SalesCopilotEngine:
             elif sub == "live_confirm":
                 if self.redis_conn is not None:
                     self.redis_conn.set("copilot:dry_run", "false")
-                await self._show_section(chat_id, "settings", edit_msg_id=bot_msg_id)
+                staged_cnt = self.outbox.count_staged()
+                if staged_cnt > 0:
+                    await self.control_bot.edit_message_text(
+                        bot_msg_id,
+                        f"🟢 <b>تم تفعيل الإرسال الفعلي (LIVE)!</b>\n"
+                        "━━━━━━━━━━━━━━━━━━\n"
+                        f"📦 لديك <b>{staged_cnt}</b> رسالة مجهّزة في الطابور من وضع التجربة:\n"
+                        "<i>(لن يُرسل أي شيء تلقائياً — اختر الإجراء المطلوب)</i>",
+                        reply_markup={"inline_keyboard": [
+                            [{"text": f"🚀 بدء إرسال الرسائل المجهّزة ({staged_cnt}) بفاصل 1–3 د", "callback_data": "sc:q:activate_staged"}],
+                            [{"text": "🗑️ مسح الطابور المجهّز والبدء على نظافة", "callback_data": "sc:q:clear_staged"}],
+                            [{"text": "🗓️ عرض الطابور أولاً", "callback_data": "sc:nav:queue"}],
+                        ]},
+                        chat_id=chat_id,
+                    )
+                else:
+                    await self._show_section(chat_id, "settings", edit_msg_id=bot_msg_id)
             elif sub == "grace" and len(parts) >= 4:
                 sec = max(60, min(300, int(parts[3])))
                 if self.redis_conn is not None:
@@ -2685,7 +2757,7 @@ class SalesCopilotEngine:
                 dry_run=is_copilot_dry_run(self.redis_conn),
                 model_used=card.get("model_used"),
             )
-            default_pin = bool(card.get("option_1_pin") or card.get("option_2_pin") or card.get("option_3_pin"))
+            default_pin = False
             dry_run = is_copilot_dry_run(self.redis_conn)
             opt_cnt = sum(1 for k in ("option_1", "option_2", "option_3") if str(card.get(k) or "").strip()) or 1
             kb = build_suggestion_keyboard(feedback_id, card.get("stage", "INQUIRY"), pin_override=default_pin, dry_run=dry_run, option_count=opt_cnt)
@@ -2696,17 +2768,16 @@ class SalesCopilotEngine:
             return
 
         if action == "hist":
-            msgs = self.get_last_5_messages(conv["id"])
-            lines = [f"<b>📜 آخر 5 رسائل — @{esc(conv.get('contact_username') or conv.get('telegram_user_id'))}</b>", "━━━━━━━━━━━━━━━━━━"]
-            for m in msgs:
+            msgs = self.get_conversation_history(conv["id"], max_messages=20) or self.get_last_5_messages(conv["id"])
+            lines = [f"<b>📜 سياق المحادثة — @{esc(conv.get('contact_username') or conv.get('telegram_user_id'))}</b>", "━━━━━━━━━━━━━━━━━━"]
+            for m in msgs[-15:]:
                 r = "👤 العميل" if m.get("sender_role") == "lead" else "🧑‍💼 تامر"
-                lines.append(f"• <b>{r}:</b> {esc(m.get('content_text', ''), 160)}")
+                lines.append(f"• <b>{r}:</b> {esc(m.get('content_text', ''), 180)}")
             await self.control_bot.send_message("\n".join(lines), chat_id=chat_id)
             return
 
         if action == "togglepin":
-            default_pin = bool(card.get("option_1_pin") or card.get("option_2_pin") or card.get("option_3_pin"))
-            new_pin = self.control_bot.toggle_pin_override(feedback_id, default_val=default_pin)
+            new_pin = self.control_bot.toggle_pin_override(feedback_id, default_val=False)
             opt_cnt = sum(1 for k in ("option_1", "option_2", "option_3") if str(card.get(k) or "").strip()) or 1
             kb = build_suggestion_keyboard(
                 feedback_id, card.get("stage", "INQUIRY"), pin_override=new_pin, dry_run=is_copilot_dry_run(self.redis_conn), option_count=opt_cnt
@@ -2770,10 +2841,11 @@ class SalesCopilotEngine:
                     was_edited=False,
                     idempotency_key=f"fb:{feedback_id}:sup",
                 )
+                lbl_sup = "🟡📥 شكر الدعم مجهّز لـ LIVE" if q_sup.get("staged") else f"1️⃣ شكر الدعم مجدول (#{q_sup['queue_position']} — {format_eta(q_sup['eta_seconds'])})"
                 summary_lines.append(
-                    f"1️⃣ شكر الدعم مجدول (#{q_sup['queue_position']} — {format_eta(q_sup['eta_seconds'])})\n<blockquote>{esc(sup_text, 200)}</blockquote>"
+                    f"{lbl_sup}\n<blockquote>{esc(sup_text, 200)}</blockquote>"
                 )
-                cancel_kb_rows.append([{"text": "❌ إلغاء شكر الدعم", "callback_data": f"sc:q:cancel:{q_sup['id']}"}])
+                cancel_kb_rows.append([{"text": "❌ حذف شكر الدعم", "callback_data": f"sc:q:cancel:{q_sup['id']}"}])
 
             if action in ("ref_both", "ref_owner") and own_text:
                 owner_conv = self.create_or_link_referred_owner_conversation(ref_pl)
@@ -2790,10 +2862,11 @@ class SalesCopilotEngine:
                     was_edited=False,
                     idempotency_key=f"fb:{feedback_id}:own",
                 )
+                lbl_own = f"🟡📥 رسالة المالك <code>@{esc(ref_pl.get('referred_handle'))}</code> مجهّزة لـ LIVE" if q_own.get("staged") else f"2️⃣ رسالة المالك <code>@{esc(ref_pl.get('referred_handle'))}</code> مجدولة (#{q_own['queue_position']} — {format_eta(q_own['eta_seconds'])})"
                 summary_lines.append(
-                    f"2️⃣ رسالة المالك <code>@{esc(ref_pl.get('referred_handle'))}</code> مجدولة (#{q_own['queue_position']} — {format_eta(q_own['eta_seconds'])})\n<blockquote>{esc(own_text, 260)}</blockquote>"
+                    f"{lbl_own}\n<blockquote>{esc(own_text, 260)}</blockquote>"
                 )
-                cancel_kb_rows.append([{"text": "❌ إلغاء رسالة المالك", "callback_data": f"sc:q:cancel:{q_own['id']}"}])
+                cancel_kb_rows.append([{"text": "❌ حذف رسالة المالك", "callback_data": f"sc:q:cancel:{q_own['id']}"}])
 
             next_btn = self._unread_next_button(feedback_id, chat_id) or {"text": "⏭️ العميل التالي", "callback_data": "sc:inbox:next"}
             cancel_kb_rows.append([next_btn, {"text": "🗓️ الطابور", "callback_data": "sc:nav:queue"}])
@@ -2809,7 +2882,8 @@ class SalesCopilotEngine:
             text = str(card.get(f"option_{idx}", "") or "").strip()
             opt_action = str(card.get(f"option_{idx}_action", "NONE") or "NONE")
             pin_ov = self.control_bot.get_pin_override(feedback_id)
-            should_pin = pin_ov if pin_ov is not None else bool(card.get(f"option_{idx}_pin", False))
+            # Strictly opt-in: NEVER auto-pin unless the operator explicitly toggled تثبيت: ✅ on this card!
+            should_pin = bool(pin_ov) if pin_ov is not None else False
             secondary = self.hydrator.hydrate_action_bubble(opt_action)
 
             # Atomic double-click protection across both owner accounts
@@ -2822,7 +2896,7 @@ class SalesCopilotEngine:
                 )
                 return
 
-            # Enqueue into persistent staggered anti-ban outbox with atomic idempotency key
+            # Enqueue into persistent staggered anti-ban outbox (stages as staged_dry_run in DRY_RUN!)
             q_info = self.outbox.enqueue(
                 conversation_id=conv["id"],
                 feedback_id=feedback_id,
@@ -2840,29 +2914,37 @@ class SalesCopilotEngine:
                     bot_msg_id, "✅ <i>تمت جدولة هذه البطاقة بالفعل (منع التكرار).</i>", chat_id=chat_id
                 )
                 return
-            dry_run = is_copilot_dry_run(self.redis_conn)
-            suffix = " · 🟡 DRY_RUN (تجريبي)" if dry_run else " · 🟢 LIVE"
-            pin_note = " + 📌 تثبيت" if should_pin else ""
-            eta_txt = format_eta(q_info["eta_seconds"])
+            pin_note = " + 📌 تثبيت (لك فقط)" if should_pin else ""
             next_btn = self._unread_next_button(feedback_id, chat_id) or {"text": "⏭️ العميل التالي", "callback_data": "sc:inbox:next"}
+            if q_info.get("staged"):
+                header_line = f"🟡📥 <b>تم الحفظ في الطابور المجهّز لـ LIVE (#{q_info['queue_position']})</b>{pin_note}\n<i>(لن يُرسل أو يُحذف حتى تفعّل LIVE وتؤكد البدء)</i>"
+                cancel_lbl = "❌ حذف من التجهيز"
+            else:
+                eta_txt = format_eta(q_info["eta_seconds"])
+                header_line = f"🗓️ <b>تمت الجدولة في الطابور (#{q_info['queue_position']} — خلال {eta_txt})</b>{pin_note} · 🟢 LIVE"
+                cancel_lbl = "❌ إلغاء الجدولة"
             await self.control_bot.sync_card_messages(
                 card_msgs,
-                f"🗓️ <b>تمت الجدولة في الطابور (#{q_info['queue_position']} — خلال {eta_txt})</b>{pin_note}{suffix}\n"
-                f"<blockquote>{esc(text, 300)}</blockquote>",
+                f"{header_line}\n<blockquote>{esc(text, 300)}</blockquote>",
                 reply_markup={"inline_keyboard": [
-                    [{"text": "❌ إلغاء الجدولة", "callback_data": f"sc:q:cancel:{q_info['id']}"}, next_btn],
+                    [{"text": cancel_lbl, "callback_data": f"sc:q:cancel:{q_info['id']}"}, next_btn],
                     [{"text": "🗓️ فتح الطابور", "callback_data": "sc:nav:queue"}],
                 ]},
             )
             return
 
         if action == "edit":
+            self.control_bot.set_chat_state(
+                chat_id,
+                {"mode": "awaiting_edit_mode_choice", "feedback_id": feedback_id, "expires_at": time.time() + 300},
+            )
             await self.control_bot.send_message(
                 "✏️ <b>اختر طريقة التصحيح والتعلّم:</b>\n"
-                "1️⃣ <b>Instructions for Gemini:</b> اكتب توجيهك للموديل — هيتعلّمه للأبد ويقترح لك <b>3 ردود جديدة</b> تختار منها.\n"
-                "2️⃣ <b>رد يدوي مباشر:</b> اكتب الرد النهائي بنفسك ليتجدوَل فوراً للعميل.",
+                "1️⃣ <b>Instructions for Gemini:</b> اكتب توجيهك للموديل — هيتعلّمه للأبد ويعيد توليد رد جديد فوراً.\n"
+                "2️⃣ <b>رد يدوي مباشر:</b> اكتب الرد النهائي بنفسك ليتجهّز/يتجدوَل فوراً للعميل.\n"
+                "<i>(تقدر تكتب كلامك مباشرة الآن وهسألك تحفظه كتوجيه أم رد يدوي!)</i>",
                 reply_markup={"inline_keyboard": [
-                    [{"text": "🧠 Instructions for Gemini (يقترح 3 ردود)", "callback_data": f"sc:edit_inst:{feedback_id}"}],
+                    [{"text": "🧠 Instructions for Gemini (إعادة التوليد)", "callback_data": f"sc:edit_inst:{feedback_id}"}],
                     [{"text": "✍️ اكتب الرد النهائي بنفسي", "callback_data": f"sc:edit_raw:{feedback_id}"}],
                     [{"text": "❌ إلغاء", "callback_data": "sc:cancel"}],
                 ]},
@@ -2870,12 +2952,28 @@ class SalesCopilotEngine:
             )
             return
 
+        if action == "edit_cap_inst":
+            cap = self._pending_captured_edit.pop(int(chat_id), None)
+            if not cap or int(cap.get("feedback_id", -1)) != feedback_id or time.time() > float(cap.get("expires_at", 0)):
+                await self.control_bot.send_message("⚠️ انتهت مهلة النص الملتقط — اضغط «✏️ تصحيح وتعليم» مرة أخرى.", chat_id=chat_id)
+                return
+            await self._regenerate_with_instruction(chat_id, feedback_id, str(cap["text"]))
+            return
+
+        if action == "edit_cap_raw":
+            cap = self._pending_captured_edit.pop(int(chat_id), None)
+            if not cap or int(cap.get("feedback_id", -1)) != feedback_id or time.time() > float(cap.get("expires_at", 0)):
+                await self.control_bot.send_message("⚠️ انتهت مهلة النص الملتقط — اضغط «✏️ تصحيح وتعليم» مرة أخرى.", chat_id=chat_id)
+                return
+            await self._handle_bot_edit_text(feedback_id, str(cap["text"]), chat_id=chat_id)
+            return
+
         if action == "edit_inst":
-            self.control_bot.set_chat_state(chat_id, {"mode": "edit_instruction", "feedback_id": feedback_id})
+            self.control_bot.set_chat_state(chat_id, {"mode": "edit_instruction", "feedback_id": feedback_id, "expires_at": time.time() + 300})
             await self.control_bot.send_message(
                 "🧠 <b>اكتب توجيهك لـ Gemini الآن</b>\n"
                 "<i>(مثال: قوله يبعتلي قناته الأول عشان لو كبيرة نشتغل شهر مجاناً، أو قوله كنت موقف شغل لظروف وراجع بقوة)</i>\n"
-                "المساعد هيحفظ التوجيه ويتعلّمه، ويولّد لك فوراً <b>3 ردود جديدة</b> تختار منهم.",
+                "المساعد هيحفظ التوجيه ويتعلّمه، ويولّد لك فوراً رد جديد مبني عليه.",
                 reply_markup={"inline_keyboard": [[{"text": "❌ إلغاء", "callback_data": "sc:cancel"}]]},
                 chat_id=chat_id,
             )
@@ -2959,16 +3057,21 @@ class SalesCopilotEngine:
                 )
         except Exception as exc:
             logger.debug(f"StyleMemory edit upsert skipped: {exc}")
-        dry_run = is_copilot_dry_run(self.redis_conn)
-        suffix = " · 🟡 DRY_RUN" if dry_run else " · 🟢 LIVE"
-        eta_txt = format_eta(q_info["eta_seconds"])
         next_btn = self._unread_next_button(feedback_id, chat_id) or {"text": "⏭️ العميل التالي", "callback_data": "sc:inbox:next"}
+        if q_info.get("staged"):
+            edit_hdr = f"🎓🟡 <b>تم حفظ تصحيحك وتجهيزه لـ LIVE (#{q_info['queue_position']})</b>"
+            c_lbl = "❌ حذف من التجهيز"
+        else:
+            eta_txt = format_eta(q_info["eta_seconds"])
+            edit_hdr = f"🎓🗓️ <b>تم حفظ تصحيحك وجدولته (#{q_info['queue_position']} — خلال {eta_txt})</b> · 🟢 LIVE"
+            c_lbl = "❌ إلغاء الجدولة"
         await self.control_bot.sync_card_messages(
             card_msgs,
-            f"🎓🗓️ <b>تم حفظ تصحيحك وجدولته (#{q_info['queue_position']} — خلال {eta_txt})</b>{suffix}\n"
+            f"{edit_hdr}\n"
             f"<blockquote>{esc(edited_text, 300)}</blockquote>",
             reply_markup={"inline_keyboard": [
-                [{"text": "❌ إلغاء الجدولة", "callback_data": f"sc:q:cancel:{q_info['id']}"}, next_btn],
+                [{"text": c_lbl, "callback_data": f"sc:q:cancel:{q_info['id']}"}, next_btn],
+                [{"text": "🗓️ فتح الطابور", "callback_data": "sc:nav:queue"}],
             ]},
         )
 

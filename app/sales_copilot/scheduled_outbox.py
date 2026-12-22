@@ -16,6 +16,7 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 from psycopg2.extras import RealDictCursor
 
 from app.outreach.emergency import is_kill_switch_active
+from app.sales_copilot.dispatch_queue import is_copilot_dry_run
 
 logger = logging.getLogger(__name__)
 
@@ -90,7 +91,8 @@ class ScheduledOutboxManager:
         if self.redis_conn is None:
             return
         try:
-            self.redis_conn.set("copilot:outbox:queued_count", str(self.count_queued()), ex=3600)
+            # Keep background governor gauge strictly on LIVE queued sends so staged DRY_RUN items never block outreach.
+            self.redis_conn.set("copilot:outbox:queued_count", str(self.count_live_queued()), ex=3600)
         except Exception:
             pass
 
@@ -107,27 +109,33 @@ class ScheduledOutboxManager:
         was_edited: bool = False,
         initial_delay_range: Tuple[int, int] = (45, 75),
         idempotency_key: Optional[str] = None,
+        status: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Enqueue a reply with automatic anti-ban staggering and atomic idempotency."""
+        """Enqueue a reply: stages safely as 'staged_dry_run' in DRY_RUN, or staggered 'queued' in LIVE."""
         conn = self._get_conn()
         now = datetime.datetime.utcnow()
         gap_min, gap_max = get_send_gap_range_sec(self.redis_conn)
         if idempotency_key is None and feedback_id is not None:
             idempotency_key = f"fb:{int(feedback_id)}"
+        target_status = status or ("staged_dry_run" if is_copilot_dry_run(self.redis_conn) else "queued")
+        is_staged = target_status == "staged_dry_run"
 
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
             cur.execute(
                 """
                 SELECT COUNT(*) AS cnt, MAX(scheduled_for) AS max_ts
                 FROM copilot_scheduled_sends
-                WHERE status = 'queued';
+                WHERE status IN ('queued', 'staged_dry_run');
                 """
             )
             agg = cur.fetchone() or {}
             cnt = int(_col(agg, "cnt", 0) or 0)
             max_ts = _col(agg, "max_ts", None)
 
-            if cnt == 0 or max_ts is None:
+            if is_staged:
+                scheduled_for = now
+                pos = cnt + 1
+            elif cnt == 0 or max_ts is None:
                 lo, hi = initial_delay_range
                 delay = random.uniform(lo, hi)
                 scheduled_for = now + datetime.timedelta(seconds=delay)
@@ -146,7 +154,7 @@ class ScheduledOutboxManager:
                         message_text, secondary_bubble, should_pin, opt_action, was_edited,
                         scheduled_for, status, idempotency_key
                     )
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'queued', %s)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                     ON CONFLICT (idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING
                     RETURNING id;
                     """,
@@ -161,25 +169,31 @@ class ScheduledOutboxManager:
                         str(opt_action or "NONE").upper(),
                         bool(was_edited),
                         scheduled_for,
+                        target_status,
                         str(idempotency_key)[:128],
                     ),
                 )
                 ins_row = cur.fetchone()
                 if ins_row is None:
                     cur.execute(
-                        "SELECT id, scheduled_for FROM copilot_scheduled_sends WHERE idempotency_key = %s LIMIT 1;",
+                        "SELECT id, scheduled_for, status FROM copilot_scheduled_sends WHERE idempotency_key = %s LIMIT 1;",
                         (str(idempotency_key)[:128],),
                     )
                     existing = cur.fetchone() or {}
                     conn.commit()
                     ex_ts = _col(existing, "scheduled_for", scheduled_for)
-                    eta_ex = max(0, int((ex_ts - now).total_seconds())) if isinstance(ex_ts, datetime.datetime) else 0
+                    ex_st = str(_col(existing, "status", target_status) or target_status)
+                    eta_ex = 0 if ex_st == "staged_dry_run" else (
+                        max(0, int((ex_ts - now).total_seconds())) if isinstance(ex_ts, datetime.datetime) else 0
+                    )
                     return {
                         "id": int(_col(existing, "id", 0) or 0),
                         "scheduled_for": ex_ts,
                         "queue_position": pos,
                         "eta_seconds": eta_ex,
                         "duplicate": True,
+                        "status": ex_st,
+                        "staged": ex_st == "staged_dry_run",
                     }
                 item_id = int(_col(ins_row, "id"))
             else:
@@ -190,7 +204,7 @@ class ScheduledOutboxManager:
                         message_text, secondary_bubble, should_pin, opt_action, was_edited,
                         scheduled_for, status
                     )
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'queued')
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                     RETURNING id;
                     """,
                     (
@@ -204,42 +218,60 @@ class ScheduledOutboxManager:
                         str(opt_action or "NONE").upper(),
                         bool(was_edited),
                         scheduled_for,
+                        target_status,
                     ),
                 )
                 item_id = int(_col(cur.fetchone(), "id"))
             conn.commit()
         self._sync_queued_gauge()
 
-        eta_sec = max(0, int((scheduled_for - now).total_seconds()))
+        eta_sec = 0 if is_staged else max(0, int((scheduled_for - now).total_seconds()))
         return {
             "id": item_id,
             "scheduled_for": scheduled_for,
             "queue_position": pos,
             "eta_seconds": eta_sec,
             "duplicate": False,
+            "status": target_status,
+            "staged": is_staged,
         }
 
-    def list_queued(self, limit: int = 15) -> List[Dict[str, Any]]:
+    def list_queued(self, limit: int = 15, include_staged: bool = True) -> List[Dict[str, Any]]:
         conn = self._get_conn()
         if conn is None:
             return []
         now = datetime.datetime.utcnow()
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
-            cur.execute(
-                """
-                SELECT id, conversation_id, feedback_id, telegram_user_id, contact_username,
-                       message_text, should_pin, opt_action, was_edited, scheduled_for, status
-                FROM copilot_scheduled_sends
-                WHERE status = 'queued'
-                ORDER BY scheduled_for ASC, id ASC
-                LIMIT %s;
-                """,
-                (int(limit),),
-            )
+            if include_staged:
+                cur.execute(
+                    """
+                    SELECT id, conversation_id, feedback_id, telegram_user_id, contact_username,
+                           message_text, should_pin, opt_action, was_edited, scheduled_for, status
+                    FROM copilot_scheduled_sends
+                    WHERE status IN ('queued', 'staged_dry_run')
+                    ORDER BY (CASE WHEN status = 'queued' THEN 0 ELSE 1 END), scheduled_for ASC, id ASC
+                    LIMIT %s;
+                    """,
+                    (int(limit),),
+                )
+            else:
+                cur.execute(
+                    """
+                    SELECT id, conversation_id, feedback_id, telegram_user_id, contact_username,
+                           message_text, should_pin, opt_action, was_edited, scheduled_for, status
+                    FROM copilot_scheduled_sends
+                    WHERE status = 'queued'
+                    ORDER BY scheduled_for ASC, id ASC
+                    LIMIT %s;
+                    """,
+                    (int(limit),),
+                )
             rows = [dict(r) for r in cur.fetchall()]
         for r in rows:
             sf = r.get("scheduled_for")
-            if isinstance(sf, datetime.datetime):
+            if r.get("status") == "staged_dry_run":
+                r["eta_seconds"] = 0
+            elif isinstance(sf, datetime.datetime):
                 r["eta_seconds"] = max(0, int((sf - now).total_seconds()))
             else:
                 r["eta_seconds"] = 0
@@ -250,7 +282,23 @@ class ScheduledOutboxManager:
         if conn is None:
             return 0
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute("SELECT COUNT(*) AS cnt FROM copilot_scheduled_sends WHERE status IN ('queued', 'staged_dry_run');")
+            return int(_col(cur.fetchone(), "cnt", 0) or 0)
+
+    def count_live_queued(self) -> int:
+        conn = self._get_conn()
+        if conn is None:
+            return 0
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
             cur.execute("SELECT COUNT(*) AS cnt FROM copilot_scheduled_sends WHERE status = 'queued';")
+            return int(_col(cur.fetchone(), "cnt", 0) or 0)
+
+    def count_staged(self) -> int:
+        conn = self._get_conn()
+        if conn is None:
+            return 0
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute("SELECT COUNT(*) AS cnt FROM copilot_scheduled_sends WHERE status = 'staged_dry_run';")
             return int(_col(cur.fetchone(), "cnt", 0) or 0)
 
     def cancel_item(self, item_id: int, reason: str = "cancelled_by_owner") -> bool:
@@ -262,7 +310,7 @@ class ScheduledOutboxManager:
                 """
                 UPDATE copilot_scheduled_sends
                 SET status = 'cancelled', error_message = %s
-                WHERE id = %s AND status = 'queued'
+                WHERE id = %s AND status IN ('queued', 'staged_dry_run')
                 RETURNING id;
                 """,
                 (reason, int(item_id)),
@@ -281,7 +329,7 @@ class ScheduledOutboxManager:
                 """
                 UPDATE copilot_scheduled_sends
                 SET status = 'cancelled', error_message = %s
-                WHERE conversation_id = %s AND status = 'queued'
+                WHERE conversation_id = %s AND status IN ('queued', 'staged_dry_run')
                 RETURNING id;
                 """,
                 (reason, int(conversation_id)),
@@ -300,7 +348,7 @@ class ScheduledOutboxManager:
                 """
                 UPDATE copilot_scheduled_sends
                 SET status = 'cancelled', error_message = %s
-                WHERE status = 'queued'
+                WHERE status IN ('queued', 'staged_dry_run')
                 RETURNING id;
                 """,
                 (reason,),
@@ -309,6 +357,89 @@ class ScheduledOutboxManager:
             conn.commit()
         self._sync_queued_gauge()
         return len(rows)
+
+    def cancel_staged(self, reason: str = "cleared_staged_on_live") -> int:
+        conn = self._get_conn()
+        if conn is None:
+            return 0
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(
+                """
+                UPDATE copilot_scheduled_sends
+                SET status = 'cancelled', error_message = %s
+                WHERE status = 'staged_dry_run'
+                RETURNING id;
+                """,
+                (reason,),
+            )
+            rows = cur.fetchall()
+            conn.commit()
+        self._sync_queued_gauge()
+        return len(rows)
+
+    def activate_staged_queue(self, initial_delay_range: Tuple[int, int] = (45, 75)) -> Dict[str, int]:
+        """
+        Safely convert staged_dry_run rows to staggered 'queued' rows on DRY_RUN -> LIVE activation.
+        Auto-cancels any row whose conversation became paused/terminal or received a newer inbound reply.
+        """
+        conn = self._get_conn()
+        if conn is None:
+            return {"activated": 0, "cancelled_stale": 0}
+        now = datetime.datetime.utcnow()
+        gap_min, gap_max = get_send_gap_range_sec(self.redis_conn)
+        activated = 0
+        cancelled_stale = 0
+        next_ts: Optional[datetime.datetime] = None
+
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(
+                """
+                SELECT q.id, q.conversation_id, q.created_at,
+                       lc.mode, lc.stage, lc.last_inbound_at
+                FROM copilot_scheduled_sends q
+                LEFT JOIN lead_conversations lc ON lc.id = q.conversation_id
+                WHERE q.status = 'staged_dry_run'
+                ORDER BY q.id ASC;
+                """
+            )
+            rows = [dict(r) for r in cur.fetchall()]
+            for r in rows:
+                qid = int(r["id"])
+                mode = str(r.get("mode") or "copilot").lower()
+                stage = str(r.get("stage") or "").upper()
+                created_at = r.get("created_at")
+                last_in = r.get("last_inbound_at")
+                if isinstance(created_at, datetime.datetime) and created_at.tzinfo is not None:
+                    created_at = created_at.astimezone(datetime.timezone.utc).replace(tzinfo=None)
+                if isinstance(last_in, datetime.datetime) and last_in.tzinfo is not None:
+                    last_in = last_in.astimezone(datetime.timezone.utc).replace(tzinfo=None)
+
+                is_stale = (
+                    mode == "paused_human"
+                    or stage in ("CLOSED_WON", "DECLINED", "DO_NOT_CONTACT")
+                    or (last_in is not None and created_at is not None and last_in > created_at)
+                )
+                if is_stale:
+                    cur.execute(
+                        "UPDATE copilot_scheduled_sends SET status = 'cancelled', error_message = 'stale_client_replied_before_live' WHERE id = %s AND status = 'staged_dry_run';",
+                        (qid,),
+                    )
+                    cancelled_stale += 1
+                    continue
+
+                if next_ts is None:
+                    lo, hi = initial_delay_range
+                    next_ts = now + datetime.timedelta(seconds=random.uniform(lo, hi))
+                else:
+                    next_ts = next_ts + datetime.timedelta(seconds=random.uniform(gap_min, gap_max))
+                cur.execute(
+                    "UPDATE copilot_scheduled_sends SET status = 'queued', scheduled_for = %s WHERE id = %s AND status = 'staged_dry_run';",
+                    (next_ts, qid),
+                )
+                activated += 1
+            conn.commit()
+        self._sync_queued_gauge()
+        return {"activated": activated, "cancelled_stale": cancelled_stale}
 
     def bump_to_now(self, item_id: int) -> bool:
         conn = self._get_conn()
@@ -396,7 +527,7 @@ class ScheduledOutboxManager:
         while not shutdown_event.is_set():
             try:
                 blocked, _ = is_kill_switch_active(self.redis_conn)
-                if not blocked:
+                if not blocked and not is_copilot_dry_run(self.redis_conn):
                     item = self.pop_next_due()
                     if item:
                         await process_item_fn(item)

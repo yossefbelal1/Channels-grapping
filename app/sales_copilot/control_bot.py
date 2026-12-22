@@ -11,6 +11,7 @@ import asyncio
 import json
 import logging
 import os
+import time
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 from app.sales_copilot.bot_ui import (
@@ -251,6 +252,9 @@ class CopilotControlBot:
 
             # 3. Per-chat interactive wizard state (teach, simulate, edit, enroll, pin)
             state = self._chat_states.pop(chat_id, None)
+            if state is not None and state.get("expires_at") and time.time() > float(state["expires_at"]):
+                logger.info(f"[BOT] chat={chat_id} expired wizard={state.get('mode')}")
+                state = None
             if state is not None:
                 logger.info(f"[BOT] chat={chat_id} wizard={state.get('mode')}")
                 if state.get("mode") == "edit_card" and self.on_edit_text and not self.on_text_input:

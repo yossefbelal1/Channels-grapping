@@ -998,6 +998,196 @@ class TestV25Hardening(unittest.IsolatedAsyncioTestCase):
 
         asyncio.run(_run())
 
+    def test_dry_run_stages_in_queue_without_draining_and_activates_on_live(self):
+        from app.sales_copilot.scheduled_outbox import ScheduledOutboxManager
+        from app.sales_copilot.bot_ui import render_queue_screen
+
+        rows = {
+            1: {
+                "id": 1, "conversation_id": 10, "created_at": datetime.datetime(2026, 12, 22, 23, 0, 0),
+                "mode": "copilot", "stage": "POST_OFFER", "last_inbound_at": datetime.datetime(2026, 12, 22, 22, 50, 0),
+                "status": "staged_dry_run", "scheduled_for": datetime.datetime(2026, 12, 22, 23, 0, 0),
+                "contact_username": "MajFxM", "message_text": "بص يغالي عندنا طريقتين", "should_pin": False,
+            },
+            2: {
+                "id": 2, "conversation_id": 11, "created_at": datetime.datetime(2026, 12, 22, 23, 0, 0),
+                "mode": "copilot", "stage": "POST_OFFER", "last_inbound_at": datetime.datetime(2026, 12, 22, 23, 15, 0),
+                "status": "staged_dry_run", "scheduled_for": datetime.datetime(2026, 12, 22, 23, 0, 0),
+                "contact_username": "replied_lead", "message_text": "رد قديم", "should_pin": False,
+            },
+        }
+
+        fake_conn = MagicMock()
+        cur = MagicMock()
+
+        def _exec(sql, params=None):
+            sl = sql.lower()
+            if "from copilot_scheduled_sends q" in sl:
+                cur.fetchall.return_value = [dict(r) for r in rows.values() if r["status"] == "staged_dry_run"]
+            elif "set status = 'cancelled'" in sl and "stale_client_replied_before_live" in sl:
+                rows[params[0]]["status"] = "cancelled"
+            elif "set status = 'queued', scheduled_for = %s" in sl:
+                rows[params[1]]["status"] = "queued"
+                rows[params[1]]["scheduled_for"] = params[0]
+            elif "select count(*) as cnt from copilot_scheduled_sends where status = 'queued'" in sl:
+                cur.fetchone.return_value = {"cnt": sum(1 for r in rows.values() if r["status"] == "queued")}
+            elif "select count(*) as cnt from copilot_scheduled_sends where status = 'staged_dry_run'" in sl:
+                cur.fetchone.return_value = {"cnt": sum(1 for r in rows.values() if r["status"] == "staged_dry_run")}
+
+        cur.execute.side_effect = _exec
+        fake_conn.cursor.return_value.__enter__.return_value = cur
+
+        fake_redis = MagicMock()
+        fake_redis.get.side_effect = lambda k: "true" if k == "copilot:dry_run" else None
+
+        mgr = ScheduledOutboxManager(db_conn=fake_conn, redis_conn=fake_redis)
+        # In DRY_RUN, worker loop must NEVER pop or fake-send staged_dry_run rows!
+        called = []
+
+        async def _check_no_drain():
+            ev = asyncio.Event()
+
+            async def _stop():
+                await asyncio.sleep(0.05)
+                ev.set()
+
+            asyncio.create_task(_stop())
+            await mgr.run_worker_loop(ev, lambda it: called.append(it), poll_interval_sec=0.01)
+
+        asyncio.run(_check_no_drain())
+        self.assertEqual(called, [])
+        self.assertEqual(rows[1]["status"], "staged_dry_run")
+
+        # Queue screen shows staged badge clearly
+        q_txt, q_kb = render_queue_screen([rows[1]], dry_run=True)
+        self.assertIn("مجهّز لـ LIVE", q_txt)
+        self.assertIn("sc:set:live_ask", str(q_kb))
+
+        # Switching to LIVE shows explicit prompt (never auto-sends)
+        async def _check_live_prompt():
+            eng = SalesCopilotEngine(user_client=MagicMock(), redis_conn=fake_redis, db_conn=fake_conn)
+            eng.outbox = mgr
+            eng.control_bot = MagicMock()
+            eng.control_bot.edit_message_text = AsyncMock()
+            await eng._handle_bot_callback("sc:set:live_confirm", {"message": {"message_id": 9, "chat": {"id": 378431580}}})
+            eng.control_bot.edit_message_text.assert_awaited_once()
+            prompt_txt = eng.control_bot.edit_message_text.call_args[0][1]
+            self.assertIn("2", prompt_txt)
+            self.assertEqual(rows[1]["status"], "staged_dry_run")
+
+        asyncio.run(_check_live_prompt())
+
+        # Activating staged queue cancels stale row #2 and queues non-stale row #1
+        res = mgr.activate_staged_queue()
+        self.assertEqual(res["activated"], 1)
+        self.assertEqual(res["cancelled_stale"], 1)
+        self.assertEqual(rows[1]["status"], "queued")
+        self.assertEqual(rows[2]["status"], "cancelled")
+
+    def test_no_auto_pin_by_default_and_oneside_when_explicit(self):
+        async def _run():
+            eng = SalesCopilotEngine(user_client=MagicMock(), redis_conn=None, db_conn=None)
+            eng.learner = MagicMock()
+            eng.learner.get_card.return_value = {
+                "id": 55,
+                "conversation_id": 10,
+                "decision": "pending",
+                "option_1": "بص يغالي عندنا طريقتين",
+                "option_1_action": "NONE",
+                "option_1_pin": True,  # Even if an old card/LLM suggested pin=True, default MUST stay False!
+            }
+            eng.learner.claim_card_atomic.return_value = True
+            eng.get_conversation_by_id = MagicMock(return_value={"id": 10, "telegram_user_id": 5309257541, "contact_username": "MajFxM", "stage": "POST_OFFER"})
+            eng.outbox = MagicMock()
+            eng.outbox.enqueue.return_value = {"id": 1, "queue_position": 1, "eta_seconds": 0, "duplicate": False, "staged": True}
+            eng.control_bot = MagicMock()
+            eng.control_bot.get_pin_override.return_value = None
+            eng.control_bot.sync_card_messages = AsyncMock()
+
+            await eng._handle_bot_callback("sc:send:55:1", {"message": {"message_id": 1, "chat": {"id": 378431580}}})
+            self.assertFalse(eng.outbox.enqueue.call_args.kwargs["should_pin"])
+
+            # Only when operator explicitly toggled pin_override=True should should_pin=True reach outbox
+            eng.control_bot.get_pin_override.return_value = True
+            await eng._handle_bot_callback("sc:send:55:1", {"message": {"message_id": 1, "chat": {"id": 378431580}}})
+            self.assertTrue(eng.outbox.enqueue.call_args.kwargs["should_pin"])
+
+        asyncio.run(_run())
+
+    def test_edit_and_learn_captures_direct_text_without_simulator_misroute(self):
+        async def _run():
+            eng = SalesCopilotEngine(user_client=MagicMock(), redis_conn=None, db_conn=None)
+            eng.learner = MagicMock()
+            eng.learner.get_card.return_value = {
+                "id": 91,
+                "conversation_id": 10,
+                "decision": "pending",
+                "trigger_message_text": "بكام؟",
+                "detected_intent": "RATE_CARD_ASK",
+            }
+            eng.get_conversation_by_id = MagicMock(return_value={"id": 10, "telegram_user_id": 5309257541, "contact_username": "MajFxM", "stage": "INQUIRY"})
+            eng.control_bot = MagicMock()
+            eng.control_bot.send_message = AsyncMock()
+            eng._handle_unmatched_text = AsyncMock()
+            eng._regenerate_with_instruction = AsyncMock()
+
+            # 1. Operator taps [✏️ تصحيح وتعليم]
+            await eng._handle_bot_callback("sc:edit:91", {"message": {"message_id": 10, "chat": {"id": 378431580}}})
+            eng.control_bot.set_chat_state.assert_called()
+            st = eng.control_bot.set_chat_state.call_args[0][1]
+            self.assertEqual(st["mode"], "awaiting_edit_mode_choice")
+            self.assertEqual(st["feedback_id"], 91)
+
+            # 2. Operator types text directly WITHOUT clicking sub-button first -> captured, NOT sent to simulator!
+            await eng._handle_wizard_text(378431580, st, "قوله ابعتلي قناتك الأول عشان نحدد")
+            eng._handle_unmatched_text.assert_not_awaited()
+            sent_kb = str(eng.control_bot.send_message.call_args.kwargs["reply_markup"])
+            self.assertIn("sc:edit_cap_inst:91", sent_kb)
+            self.assertIn("sc:edit_cap_raw:91", sent_kb)
+
+            # 3. Tapping one-tap button routes captured text to _regenerate_with_instruction
+            await eng._handle_bot_callback("sc:edit_cap_inst:91", {"message": {"message_id": 11, "chat": {"id": 378431580}}})
+            eng._regenerate_with_instruction.assert_awaited_once_with(378431580, 91, "قوله ابعتلي قناتك الأول عشان نحدد")
+
+        asyncio.run(_run())
+
+    def test_referral_handoff_detects_user_links_channel_and_blocks_channel_bot(self):
+        from app.sales_copilot.intent_router import detect_owner_referral
+
+        hit = detect_owner_referral("@AYMAN5600\nتواصل خاص", channel_username="abtal_gold", current_stage="PITCH_SENT")
+        self.assertIsNotNone(hit)
+        self.assertEqual(hit["referred_handle"], "AYMAN5600")
+
+        class FakeUser:
+            id = 99887766
+            broadcast = False
+            megagroup = False
+            bot = False
+
+        class FakeChannel:
+            id = 112233
+            broadcast = True
+            megagroup = False
+            bot = False
+
+        async def _run():
+            c_user = MagicMock()
+            c_user.get_entity = AsyncMock(return_value=FakeUser())
+            eng = SalesCopilotEngine(user_client=c_user, redis_conn=None, db_conn=None)
+            ok = await eng.resolve_and_validate_referral("AYMAN5600", {"id": 10, "lead_id": "lead-8870", "channel_username": "abtal_gold"})
+            self.assertTrue(ok["can_message_owner"])
+            self.assertEqual(ok["target_status"], "valid_new_user")
+            self.assertEqual(ok["inherited_lead_id"], "lead-8870")
+
+            c_ch = MagicMock()
+            c_ch.get_entity = AsyncMock(return_value=FakeChannel())
+            eng2 = SalesCopilotEngine(user_client=c_ch, redis_conn=None, db_conn=None)
+            bad = await eng2.resolve_and_validate_referral("abtal_channel", {"id": 10, "lead_id": "lead-8870", "channel_username": "abtal_gold"})
+            self.assertFalse(bad["can_message_owner"])
+            self.assertEqual(bad["target_status"], "not_a_user_channel")
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

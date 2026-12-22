@@ -232,7 +232,7 @@ class _RealDictFakeCursor:
             self._last_all = []
         # ── copilot_scheduled_sends emulation ──
         elif "select count(*) as cnt, max(scheduled_for) as max_ts from copilot_scheduled_sends" in s:
-            queued = [r for r in self.db.outbox.values() if r["status"] == "queued"]
+            queued = [r for r in self.db.outbox.values() if r["status"] in ("queued", "staged_dry_run")]
             self._last_one = {
                 "cnt": len(queued),
                 "max_ts": max((r["scheduled_for"] for r in queued), default=None),
@@ -240,6 +240,7 @@ class _RealDictFakeCursor:
         elif "insert into copilot_scheduled_sends" in s:
             qid = self.db.next_q_id
             self.db.next_q_id += 1
+            st_val = params[10] if len(params) > 10 else "queued"
             self.db.outbox[qid] = {
                 "id": qid,
                 "conversation_id": params[0],
@@ -252,20 +253,28 @@ class _RealDictFakeCursor:
                 "opt_action": params[7],
                 "was_edited": params[8],
                 "scheduled_for": params[9],
-                "status": "queued",
+                "status": st_val,
                 "error_message": None,
             }
             self._last_one = {"id": qid}
+        elif "from copilot_scheduled_sends" in s and "status in ('queued', 'staged_dry_run')" in s and "select count(*)" not in s:
+            rows = [dict(r) for r in self.db.outbox.values() if r["status"] in ("queued", "staged_dry_run")]
+            rows.sort(key=lambda r: (0 if r["status"] == "queued" else 1, r["scheduled_for"]))
+            self._last_all = rows[: params[0]] if params else rows
         elif "from copilot_scheduled_sends where status = 'queued' order by" in s:
             rows = [dict(r) for r in self.db.outbox.values() if r["status"] == "queued"]
             rows.sort(key=lambda r: r["scheduled_for"])
             self._last_all = rows[: params[0]] if params else rows
+        elif "select count(*) as cnt from copilot_scheduled_sends where status in ('queued', 'staged_dry_run')" in s:
+            self._last_one = {"cnt": sum(1 for r in self.db.outbox.values() if r["status"] in ("queued", "staged_dry_run"))}
         elif "select count(*) as cnt from copilot_scheduled_sends where status = 'queued'" in s:
             self._last_one = {"cnt": sum(1 for r in self.db.outbox.values() if r["status"] == "queued")}
+        elif "select count(*) as cnt from copilot_scheduled_sends where status = 'staged_dry_run'" in s:
+            self._last_one = {"cnt": sum(1 for r in self.db.outbox.values() if r["status"] == "staged_dry_run")}
         elif "update copilot_scheduled_sends set status = 'cancelled'" in s and "where id = %s" in s:
             reason, qid = params
             r = self.db.outbox.get(qid)
-            if r and r["status"] == "queued":
+            if r and r["status"] in ("queued", "staged_dry_run"):
                 r["status"] = "cancelled"
                 r["error_message"] = reason
                 self._last_one = {"id": qid}
@@ -273,7 +282,16 @@ class _RealDictFakeCursor:
             reason, cid = params
             res = []
             for r in self.db.outbox.values():
-                if r["conversation_id"] == cid and r["status"] == "queued":
+                if r["conversation_id"] == cid and r["status"] in ("queued", "staged_dry_run"):
+                    r["status"] = "cancelled"
+                    r["error_message"] = reason
+                    res.append({"id": r["id"]})
+            self._last_all = res
+        elif "update copilot_scheduled_sends set status = 'cancelled'" in s and "where status = 'staged_dry_run'" in s:
+            reason = params[0]
+            res = []
+            for r in self.db.outbox.values():
+                if r["status"] == "staged_dry_run":
                     r["status"] = "cancelled"
                     r["error_message"] = reason
                     res.append({"id": r["id"]})
@@ -282,7 +300,7 @@ class _RealDictFakeCursor:
             reason = params[0]
             res = []
             for r in self.db.outbox.values():
-                if r["status"] == "queued":
+                if r["status"] in ("queued", "staged_dry_run"):
                     r["status"] = "cancelled"
                     r["error_message"] = reason
                     res.append({"id": r["id"]})
@@ -524,6 +542,8 @@ class TestCopilotE2EWorkflow(unittest.IsolatedAsyncioTestCase):
         await bot.handle_update({"callback_query": {"id": "g1", "from": {"id": 378431580}, "data": "sc:set:grace:180", "message": {"message_id": 1, "chat": {"id": 378431580}}}})
         self.assertEqual(get_grace_window_sec(self.redis), 180)
 
+        # Test LIVE staggered scheduling explicitly (DRY_RUN staging is tested separately)
+        self.redis.set("copilot:dry_run", "false")
         # Enqueue 3 separate leads -> must be strictly staggered in ascending order
         q1 = self.engine.outbox.enqueue(1, 10, 101, "lead1", "رد 1")
         q2 = self.engine.outbox.enqueue(2, 11, 102, "lead2", "رد 2")

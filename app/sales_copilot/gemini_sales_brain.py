@@ -873,7 +873,8 @@ class GeminiSalesBrain:
                 tag = str(item.get("action_tag", "NONE")).upper().strip()
                 if tag not in _ALLOWED_ACTION_TAGS:
                     tag = "NONE"
-                should_pin = bool(item.get("should_pin", False))
+                # Never auto-pin from LLM output — pinning is strictly explicit operator opt-in!
+                should_pin = False
                 options.append(BrainOption(text=txt or "تمام يغالي، ابعتلي التفاصيل ونكمل 🤝", action_tag=tag, should_pin=should_pin))
             else:
                 for key in ("option_1", "option_2", "option_3"):
@@ -884,7 +885,7 @@ class GeminiSalesBrain:
                     tag = str(item.get("action_tag", "NONE")).upper().strip()
                     if tag not in _ALLOWED_ACTION_TAGS:
                         tag = "NONE"
-                    should_pin = bool(item.get("should_pin", False))
+                    should_pin = False
                     options.append(BrainOption(text=txt or "تمام يغالي، ابعتلي التفاصيل ونكمل 🤝", action_tag=tag, should_pin=should_pin))
 
             # Deterministic Action Guard: block premature SEND_BINANCE_PAYMENT if agreement_status != 'accepted'
