@@ -29,6 +29,22 @@ _DEPRECATED_PATTERNS = (
     (re.compile(r"(?:نشر\s*خارجي|خارجي).{0,20}(?:30\s*\$|\$\s*30|30\s*دولار)", re.IGNORECASE), "سعر خارجي قديم ملغى ($30)"),
 )
 
+_NO_ADMIN_RE = re.compile(
+    r"(?:بدون\s*[أا]دمن|من\s*غير\s*(?:ما\s*ترفعني\s*)?[أا]دمن|مش\s*(?:محتاج|لازم)\s*[أا]دمن|"
+    r"no\s+admin\s+needed|without\s+(?:making\s+me\s+)?admin)",
+    re.IGNORECASE,
+)
+
+_VAGUE_EXTERNAL_ADMIN_RE = re.compile(
+    r"(?:ابعتلي|هات|بعتلي)\s+الصلاحيات",
+    re.IGNORECASE,
+)
+
+_FREE_TRIAL_RE = re.compile(
+    r"(?:فترة\s*تجريبية|تجربة\s*مجاني|شهر\s*مجان|أسبوع\s*مجان|free\s*trial)",
+    re.IGNORECASE,
+)
+
 
 @dataclass
 class ValidationResult:
@@ -109,17 +125,58 @@ class ActionHydrator:
                 res.warnings.append(f"سعر أسبوعي أقل من الحد الأدنى ({egp_val} جنيه < {min_egp} جنيه)")
                 res.is_safe_for_autopilot = False
 
+        # 6. Mandatory Admin Guard (HARD-BLOCK any "no admin needed" claim)
+        if _NO_ADMIN_RE.search(text):
+            res.warnings.append("مخالف لقاعدة الأدمن الإلزامي: لا يُسمح باقتراح الشغل بدون أدمن")
+            res.is_safe_for_autopilot = False
+
         return res
 
     def validate_options(self, options: List[Dict]) -> ValidationResult:
         combined = ValidationResult()
         for idx, opt in enumerate(options, start=1):
-            r = self.validate_text(str(opt.get("text", "")))
+            txt = str(opt.get("text", ""))
+            tag = str(opt.get("action_tag", "NONE") or "NONE").upper()
+            r = self.validate_text(txt)
+            if tag == "REQUEST_ADMIN_EXTERNAL" and _VAGUE_EXTERNAL_ADMIN_RE.search(txt):
+                if "قفل" not in txt and "كل الصلاحيات" not in txt:
+                    r.warnings.append("صياغة مبهمة للنشر الخارجي — يجب طلب قفل كل الصلاحيات حتى النشر")
+                    r.is_safe_for_autopilot = False
             if r.warnings:
                 combined.is_safe_for_autopilot = False
                 for w in r.warnings:
                     combined.warnings.append(f"خيار {idx}: {w}")
         return combined
+
+    def enforce_option_guards(
+        self,
+        options: List[Dict],
+        deal_facts: Optional[Dict] = None,
+        channel_tier: Optional[str] = None,
+    ) -> ValidationResult:
+        """
+        Programmatically enforce hard business guards directly on generated options:
+          1) No Premature Payment: downgrade SEND_BINANCE_PAYMENT -> NONE unless agreement_status == 'accepted'
+          2) Strict External Wording: flag vague 'ابعتلي الصلاحيات'
+          3) Mandatory Admin: block 'بدون أدمن' claims
+          4) Prepaid-Only Strict: flag free-trial mentions on WEAK_PREPAID_ONLY channels
+          5) Confidentiality / Wallet / Price floors
+        """
+        facts = deal_facts or {}
+        agreement_status = str(facts.get("agreement_status") or "negotiating").lower()
+        res = self.validate_options(options)
+
+        for idx, opt in enumerate(options, start=1):
+            tag = str(opt.get("action_tag", "NONE") or "NONE").upper()
+            txt = str(opt.get("text", ""))
+            if tag == "SEND_BINANCE_PAYMENT" and agreement_status != "accepted":
+                opt["action_tag"] = "NONE"
+                res.warnings.append(f"خيار {idx}: تم حظر إرسال الدفع قبل تأكيد الاتفاق على السعر")
+                res.is_safe_for_autopilot = False
+            if str(channel_tier or "").upper() == "WEAK_PREPAID_ONLY" and _FREE_TRIAL_RE.search(txt):
+                res.warnings.append(f"خيار {idx}: قناة WEAK_PREPAID_ONLY — ممنوع عرض تجربة مجانية")
+                res.is_safe_for_autopilot = False
+        return res
 
     def hydrate_action_bubble(self, action_tag: str) -> Optional[str]:
         """Return locked .env secondary bubble text if configured for this action_tag."""

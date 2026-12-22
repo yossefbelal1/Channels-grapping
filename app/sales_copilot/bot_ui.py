@@ -268,8 +268,9 @@ def render_suggestion_card(
         lines.append(f"💡 <b>نصيحة البيع:</b> {esc(coach_tip, 220)}")
 
     lines.append("")
-    for idx, opt in enumerate(options[:3]):
-        title = OPTION_TITLES[idx]
+    valid_opts = [o for o in (options or []) if str(o.get("text", "")).strip()]
+    if len(valid_opts) == 1:
+        opt = valid_opts[0]
         badges: List[str] = []
         act = str(opt.get("action_tag", "NONE") or "NONE").upper()
         if act in ACTION_BADGES:
@@ -277,7 +278,18 @@ def render_suggestion_card(
         if opt.get("should_pin"):
             badges.append("📌 تثبيت")
         suffix = f" · <code>{' + '.join(badges)}</code>" if badges else ""
-        lines.append(f"<b>{title}</b>{suffix}\n<blockquote>{esc(opt.get('text', ''), 340)}</blockquote>")
+        lines.append(f"<b>✅ الرد المقترح</b>{suffix}\n<blockquote>{esc(opt.get('text', ''), 400)}</blockquote>")
+    else:
+        for idx, opt in enumerate(valid_opts[:3]):
+            title = OPTION_TITLES[idx]
+            badges = []
+            act = str(opt.get("action_tag", "NONE") or "NONE").upper()
+            if act in ACTION_BADGES:
+                badges.append(ACTION_BADGES[act])
+            if opt.get("should_pin"):
+                badges.append("📌 تثبيت")
+            suffix = f" · <code>{' + '.join(badges)}</code>" if badges else ""
+            lines.append(f"<b>{title}</b>{suffix}\n<blockquote>{esc(opt.get('text', ''), 340)}</blockquote>")
 
     if dry_run:
         lines.append("\n<i>🟡 وضع تجريبي (DRY_RUN): الضغط يُحاكي الجدولة فقط بدون إرسال فعلي. لتفعيل الإرسال الحقيقي افتح ⚙️ الإعدادات ← 🟢 تفعيل LIVE.</i>")
@@ -293,15 +305,28 @@ def build_suggestion_keyboard(
     pin_override: bool = False,
     dry_run: bool = False,
     unread_next_idx: Optional[int] = None,
+    option_count: int = 1,
 ) -> Dict[str, Any]:
     pin_label = "📌 تثبيت: ✅" if pin_override else "📌 تثبيت: ❌"
     lbl = "🧪 تجريب" if dry_run else "🗓️ جدولة"
-    rows = [
-        [
-            {"text": f"{lbl} 1", "callback_data": f"sc:send:{feedback_id}:1"},
-            {"text": f"{lbl} 2", "callback_data": f"sc:send:{feedback_id}:2"},
-            {"text": f"{lbl} 3", "callback_data": f"sc:send:{feedback_id}:3"},
-        ],
+    if option_count <= 1:
+        top_row = [
+            {"text": f"{lbl} الرد", "callback_data": f"sc:send:{feedback_id}:1"},
+            {"text": "🔄 اقتراح بديل", "callback_data": f"sc:alt:{feedback_id}"},
+        ]
+        rows = [top_row]
+    else:
+        rows = [
+            [
+                {"text": f"{lbl} 1", "callback_data": f"sc:send:{feedback_id}:1"},
+                {"text": f"{lbl} 2", "callback_data": f"sc:send:{feedback_id}:2"},
+                {"text": f"{lbl} 3", "callback_data": f"sc:send:{feedback_id}:3"},
+            ],
+            [
+                {"text": "🔄 اقتراح بديل", "callback_data": f"sc:alt:{feedback_id}"},
+            ],
+        ]
+    rows.extend([
         [
             {"text": pin_label, "callback_data": f"sc:togglepin:{feedback_id}"},
             {"text": "✏️ تصحيح وتعليم", "callback_data": f"sc:edit:{feedback_id}"},
@@ -311,7 +336,7 @@ def build_suggestion_keyboard(
             {"text": "✋ يدوي", "callback_data": f"sc:takeover:{feedback_id}"},
             {"text": "📜 آخر 5 رسائل", "callback_data": f"sc:hist:{feedback_id}"},
         ],
-    ]
+    ])
     if stage in ("PAYMENT_PENDING", "PAYMENT_VERIFY", "ADMIN_PENDING"):
         rows.append([
             {"text": "💰 تأكيد استلام الدفع", "callback_data": f"sc:payok:{feedback_id}"},
@@ -698,13 +723,15 @@ def render_settings_screen(
     ]
     model_row = [
         {"text": f"{'✅ ' if model == 'gemini-3.5-flash-lite' else '⚡ '}Flash-Lite (الأرخص)", "callback_data": "sc:set:model:gemini-3.5-flash-lite"},
-        {"text": f"{'✅ ' if model == 'gemini-3.5-flash' else '🧠 '}3.5-Flash", "callback_data": "sc:set:model:gemini-3.5-flash"},
+        {"text": f"{'✅ ' if model == 'gemini-3.6-flash' else '🧠 '}3.6-Flash", "callback_data": "sc:set:model:gemini-3.6-flash"},
         {"text": f"{'✅ ' if model == 'gemini-3.8-flash' else '🚀 '}3.8-Flash", "callback_data": "sc:set:model:gemini-3.8-flash"},
     ]
     if model == "gemini-3.5-flash-lite":
-        model_tier = "(الأرخص والأسرع للمحادثات · ~$0.001/رد)"
-    elif model in ("gemini-3.5-flash", "gemini-3.8-flash"):
-        model_tier = "(متوازن · ~$0.0016/رد)"
+        model_tier = "(الأرخص والأسرع · ~$0.0007/رد)"
+    elif model == "gemini-3.6-flash":
+        model_tier = "(متوازن · ~$0.0012/رد)"
+    elif model == "gemini-3.8-flash":
+        model_tier = "(احتياطي متقدم · ~$0.0016/رد)"
     elif model == "gemini-helium":
         model_tier = "(مكلف للبرمجة · ~$0.005/رد)"
     else:

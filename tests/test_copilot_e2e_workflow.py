@@ -581,6 +581,7 @@ class TestCopilotE2EWorkflow(unittest.IsolatedAsyncioTestCase):
                 80,
             )
 
+        brain.primary_retry_backoff_sec = 0.01
         with patch.dict(os.environ, {"GEMINI_API_KEY": "AQ.fake", "COPILOT_MODEL": "", "COPILOT_FALLBACK_MODEL": ""}), patch.object(
             brain, "_call_gemini", side_effect=_fake_call
         ):
@@ -591,8 +592,8 @@ class TestCopilotE2EWorkflow(unittest.IsolatedAsyncioTestCase):
                 recent_messages=[{"sender_role": "lead", "content_text": "تمام"}],
                 force_ai=True,
             )
-        self.assertEqual(calls, ["gemini-3.5-flash-lite", "gemini-3.5-flash"])
-        self.assertEqual(out.model_used, "gemini-3.5-flash")
+        self.assertEqual(calls, ["gemini-3.5-flash-lite", "gemini-3.5-flash-lite", "gemini-3.6-flash"])
+        self.assertEqual(out.model_used, "gemini-3.6-flash")
         self.assertEqual(out.route_mode, "llm_ai")
         self.assertEqual(out.updated_summary, "العميل موافق ومستني نبدأ.")
 
@@ -754,8 +755,9 @@ class TestCopilotE2EWorkflow(unittest.IsolatedAsyncioTestCase):
         self.assertLess(flash_lite_cost, 0.0015)
         self.assertGreater(helium_cost / flash_lite_cost, 4.0)
 
-        # Timeout failover: flash-lite hangs -> cleanly fails over to 3.5-flash
+        # Timeout failover: flash-lite hangs -> cleanly retries once then fails over to 3.6-flash
         fresh_brain.per_model_timeout_sec = 0.05
+        fresh_brain.primary_retry_backoff_sec = 0.01
 
         async def _slow_then_ok(api_key, system_instruction, user_prompt, thinking_level, model_name=None):
             if model_name == "gemini-3.5-flash-lite":
@@ -786,15 +788,15 @@ class TestCopilotE2EWorkflow(unittest.IsolatedAsyncioTestCase):
                 recent_messages=[{"sender_role": "lead", "content_text": "السعر غالي"}],
                 force_ai=True,
             )
-        self.assertEqual(out.model_used, "gemini-3.5-flash")
+        self.assertEqual(out.model_used, "gemini-3.6-flash")
 
         # Live settings model switcher updates Redis and active model
         bot = self.engine.control_bot
         await bot.handle_update(
-            {"callback_query": {"id": "m1", "from": {"id": 378431580}, "data": "sc:set:model:gemini-3.5-flash", "message": {"message_id": 1, "chat": {"id": 378431580}}}}
+            {"callback_query": {"id": "m1", "from": {"id": 378431580}, "data": "sc:set:model:gemini-3.6-flash", "message": {"message_id": 1, "chat": {"id": 378431580}}}}
         )
-        self.assertEqual(self.redis.get("copilot:model"), "gemini-3.5-flash")
-        self.assertEqual(self.engine.brain.get_active_model(), "gemini-3.5-flash")
+        self.assertEqual(self.redis.get("copilot:model"), "gemini-3.6-flash")
+        self.assertEqual(self.engine.brain.get_active_model(), "gemini-3.6-flash")
 
         await bot.handle_update(
             {"callback_query": {"id": "m2", "from": {"id": 378431580}, "data": "sc:set:model:gemini-3.5-flash-lite", "message": {"message_id": 1, "chat": {"id": 378431580}}}}

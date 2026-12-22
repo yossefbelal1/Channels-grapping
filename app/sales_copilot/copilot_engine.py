@@ -842,6 +842,15 @@ class SalesCopilotEngine:
         conv["history_synced_at"] = synced_ts
         conv["pinned_message_id"] = pinned_id
         conv["pinned_message_text"] = pinned_text
+        if len(list(hist or [])) >= int(max_messages):
+            existing_df = conv.get("deal_facts") if isinstance(conv.get("deal_facts"), dict) else {}
+            existing_df = dict(existing_df)
+            existing_df["is_partial_history"] = True
+            conv["deal_facts"] = existing_df
+            try:
+                self.update_conversation(conv_id, deal_facts=json.dumps(existing_df, ensure_ascii=False))
+            except Exception:
+                pass
         return conv
 
     # Back-compat alias
@@ -1083,7 +1092,11 @@ class SalesCopilotEngine:
         )
 
         opt_dicts = brain_out.to_option_dicts()
-        validation = self.hydrator.validate_options(opt_dicts)
+        validation = self.hydrator.enforce_option_guards(
+            opt_dicts,
+            deal_facts=brain_out.deal_facts_update,
+            channel_tier=(ch_audit.get("channel_tier") if ch_audit else None),
+        )
 
         if brain_out.deal_facts_update:
             self.update_conversation(conversation_id, deal_facts=json.dumps(brain_out.deal_facts_update, ensure_ascii=False))
@@ -1128,7 +1141,7 @@ class SalesCopilotEngine:
         )
         default_pin = any(o.get("should_pin") for o in opt_dicts)
         dry_run = is_copilot_dry_run(self.redis_conn)
-        kb = build_suggestion_keyboard(feedback_id, brain_out.suggested_stage, pin_override=default_pin, dry_run=dry_run)
+        kb = build_suggestion_keyboard(feedback_id, brain_out.suggested_stage, pin_override=default_pin, dry_run=dry_run, option_count=len(opt_dicts))
         sent_map = await self.control_bot.broadcast_message(card_text, reply_markup=kb)
         if sent_map:
             self._save_card_msgs(feedback_id, sent_map)
@@ -1333,7 +1346,11 @@ class SalesCopilotEngine:
             deal_facts=conv.get("deal_facts"),
         )
         opt_dicts = brain_out.to_option_dicts()
-        validation = self.hydrator.validate_options(opt_dicts)
+        validation = self.hydrator.enforce_option_guards(
+            opt_dicts,
+            deal_facts=brain_out.deal_facts_update,
+            channel_tier=(ch_audit.get("channel_tier") if ch_audit else None),
+        )
 
         if brain_out.deal_facts_update:
             self.update_conversation(conv_id, deal_facts=json.dumps(brain_out.deal_facts_update, ensure_ascii=False))
@@ -1381,7 +1398,7 @@ class SalesCopilotEngine:
         default_pin = any(o.get("should_pin") for o in opt_dicts)
         next_idx = idx + 1 if idx + 1 < len(queue) else None
         kb = build_suggestion_keyboard(
-            feedback_id, brain_out.suggested_stage, pin_override=default_pin, dry_run=dry_run, unread_next_idx=next_idx
+            feedback_id, brain_out.suggested_stage, pin_override=default_pin, dry_run=dry_run, unread_next_idx=next_idx, option_count=len(opt_dicts)
         )
         sent_map = await self.control_bot.broadcast_message(card_text, reply_markup=kb)
         if sent_map:
@@ -1464,7 +1481,7 @@ class SalesCopilotEngine:
             saved_instructions=saved_instructions,
         )
         opt_dicts = brain_out.to_option_dicts()
-        validation = self.hydrator.validate_options(opt_dicts)
+        validation = self.hydrator.enforce_option_guards(opt_dicts, deal_facts=brain_out.deal_facts_update)
         self._last_sim_prompt[chat_id] = {"text": sample_msg, "intent": brain_out.detected_intent}
         txt, kb = render_simulator_result(
             sample_msg=sample_msg,
@@ -1544,9 +1561,10 @@ class SalesCopilotEngine:
             saved_instructions=saved_instructions,
             turn_instruction=instruction_text,
             deal_facts=conv.get("deal_facts"),
+            num_options=3,
         )
         opt_dicts = brain_out.to_option_dicts()
-        validation = self.hydrator.validate_options(opt_dicts)
+        validation = self.hydrator.enforce_option_guards(opt_dicts, deal_facts=brain_out.deal_facts_update)
 
         # Supersede old card and create a brand-new pending card
         old_msgs = self._get_card_msgs(feedback_id, chat_id, card.get("control_bot_msg_id"))
@@ -1592,7 +1610,93 @@ class SalesCopilotEngine:
         default_pin = any(o.get("should_pin") for o in opt_dicts)
         unread_idx = self._unread_fb_idx.get(new_fid)
         next_idx = unread_idx + 1 if unread_idx is not None else None
-        kb = build_suggestion_keyboard(new_fid, brain_out.suggested_stage, pin_override=default_pin, dry_run=dry_run, unread_next_idx=next_idx)
+        kb = build_suggestion_keyboard(new_fid, brain_out.suggested_stage, pin_override=default_pin, dry_run=dry_run, unread_next_idx=next_idx, option_count=len(opt_dicts))
+        sent_map = await self.control_bot.broadcast_message(card_text, reply_markup=kb)
+        if sent_map:
+            self._save_card_msgs(new_fid, sent_map)
+            self.learner.set_control_bot_msg_id(new_fid, next(iter(sent_map.values())))
+
+    async def _generate_alternative_reply(self, chat_id: int, feedback_id: int) -> None:
+        """On-demand 🔄 اقتراح بديل: generates 1 different angle ONLY when tapped."""
+        card = self.learner.get_card(feedback_id)
+        if not card:
+            return
+        conv = self.get_conversation_by_id(card["conversation_id"]) if card.get("conversation_id") else None
+        if not conv:
+            return
+        conv_id = int(conv["id"])
+        trigger_msg = str(card.get("trigger_message_text") or "")
+        prev_reply = str(card.get("option_1") or "").strip()[:180]
+        recent_msgs = self.get_conversation_history(conv_id, max_messages=200)
+        decision = self.router.route(trigger_msg)
+        recent_corrections = self.learner.get_recent_corrections(decision.intent, limit=3)
+        saved_instructions = self.learner.get_active_instructions(limit=8)
+
+        brain_out = await self.brain.generate(
+            decision=decision,
+            current_stage=conv.get("stage", card.get("stage", "INQUIRY")),
+            latest_lead_message=trigger_msg,
+            recent_messages=recent_msgs,
+            pinned_message_text=conv.get("pinned_message_text"),
+            summary_notes=conv.get("summary_notes"),
+            recent_corrections=recent_corrections,
+            lead_meta={
+                "contact_username": conv.get("contact_username"),
+                "channel_username": conv.get("channel_username"),
+            },
+            force_ai=True,
+            saved_instructions=saved_instructions,
+            turn_instruction=f"اقترح رداً بديلاً مختلفاً بزاوية إقناع أخرى غير الرد السابق: {prev_reply}",
+            deal_facts=conv.get("deal_facts"),
+            num_options=1,
+        )
+        opt_dicts = brain_out.to_option_dicts()
+        validation = self.hydrator.enforce_option_guards(opt_dicts, deal_facts=brain_out.deal_facts_update)
+
+        old_msgs = self._get_card_msgs(feedback_id, chat_id, card.get("control_bot_msg_id"))
+        self.learner.resolve_card(feedback_id, decision="superseded")
+        if old_msgs:
+            await self.control_bot.sync_card_messages(old_msgs, "🔄 <i>تم توليد اقتراح بديل جديد.</i>")
+
+        new_fid = self.learner.create_pending_card(
+            conversation_id=conv_id,
+            trigger_message_text=trigger_msg,
+            detected_intent=brain_out.detected_intent,
+            stage=brain_out.suggested_stage,
+            route_mode=brain_out.route_mode,
+            coach_tip=brain_out.coach_tip,
+            options=opt_dicts,
+            guardrail_warning=validation.warning_badge,
+            model_used=brain_out.model_used,
+            thinking_level=brain_out.thinking_level,
+            input_tokens=brain_out.input_tokens,
+            cached_tokens=brain_out.cached_tokens,
+            output_tokens=brain_out.output_tokens,
+            estimated_cost_usd=brain_out.estimated_cost_usd,
+        )
+        if feedback_id in self._unread_fb_idx:
+            self._unread_fb_idx[new_fid] = self._unread_fb_idx[feedback_id]
+
+        lead_label = f"@{conv.get('contact_username')}" if conv.get("contact_username") else str(conv.get("telegram_user_id"))
+        dry_run = is_copilot_dry_run(self.redis_conn)
+        card_text = render_suggestion_card(
+            lead_label=lead_label,
+            stage=brain_out.suggested_stage,
+            route_mode=brain_out.route_mode,
+            incoming_text=trigger_msg,
+            coach_tip=brain_out.coach_tip,
+            options=opt_dicts,
+            guardrail_warning=validation.warning_badge,
+            pinned_text=conv.get("pinned_message_text"),
+            channel_username=conv.get("channel_username"),
+            dry_run=dry_run,
+            ai_understanding=brain_out.updated_summary or None,
+            model_used=brain_out.model_used,
+        )
+        default_pin = any(o.get("should_pin") for o in opt_dicts)
+        unread_idx = self._unread_fb_idx.get(new_fid)
+        next_idx = unread_idx + 1 if unread_idx is not None else None
+        kb = build_suggestion_keyboard(new_fid, brain_out.suggested_stage, pin_override=default_pin, dry_run=dry_run, unread_next_idx=next_idx, option_count=len(opt_dicts))
         sent_map = await self.control_bot.broadcast_message(card_text, reply_markup=kb)
         if sent_map:
             self._save_card_msgs(new_fid, sent_map)
@@ -1950,7 +2054,8 @@ class SalesCopilotEngine:
             )
             default_pin = bool(card.get("option_1_pin") or card.get("option_2_pin") or card.get("option_3_pin"))
             dry_run = is_copilot_dry_run(self.redis_conn)
-            kb = build_suggestion_keyboard(feedback_id, card.get("stage", "INQUIRY"), pin_override=default_pin, dry_run=dry_run)
+            opt_cnt = sum(1 for k in ("option_1", "option_2", "option_3") if str(card.get(k) or "").strip()) or 1
+            kb = build_suggestion_keyboard(feedback_id, card.get("stage", "INQUIRY"), pin_override=default_pin, dry_run=dry_run, option_count=opt_cnt)
             mid = await self.control_bot.send_message(txt, reply_markup=kb, chat_id=chat_id)
             if mid:
                 card_msgs[chat_id] = mid
@@ -1969,10 +2074,15 @@ class SalesCopilotEngine:
         if action == "togglepin":
             default_pin = bool(card.get("option_1_pin") or card.get("option_2_pin") or card.get("option_3_pin"))
             new_pin = self.control_bot.toggle_pin_override(feedback_id, default_val=default_pin)
+            opt_cnt = sum(1 for k in ("option_1", "option_2", "option_3") if str(card.get(k) or "").strip()) or 1
             kb = build_suggestion_keyboard(
-                feedback_id, card.get("stage", "INQUIRY"), pin_override=new_pin, dry_run=is_copilot_dry_run(self.redis_conn)
+                feedback_id, card.get("stage", "INQUIRY"), pin_override=new_pin, dry_run=is_copilot_dry_run(self.redis_conn), option_count=opt_cnt
             )
             await self.control_bot.sync_card_markup(card_msgs, kb)
+            return
+
+        if action == "alt":
+            await self._generate_alternative_reply(chat_id, feedback_id)
             return
 
         if action == "send" and len(parts) >= 4:

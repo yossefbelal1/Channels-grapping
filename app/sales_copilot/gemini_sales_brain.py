@@ -47,20 +47,45 @@ _ALLOWED_STAGES = {
 }
 
 DEFAULT_PRIMARY_MODEL = "gemini-3.5-flash-lite"
-DEFAULT_FALLBACK_MODEL = "gemini-3.5-flash"
+DEFAULT_FALLBACK_MODEL = "gemini-3.6-flash"
 COPILOT_MODEL_REDIS_KEY = "copilot:model"
-SELECTABLE_MODELS = ("gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-3.8-flash")
+SELECTABLE_MODELS = ("gemini-3.5-flash-lite", "gemini-3.6-flash", "gemini-3.8-flash")
+_DEPRECATED_MODEL_MAP = {
+    "gemini-3.5-flash": "gemini-3.6-flash",
+}
 
-# Approximate Gemini pricing per 1M tokens (used for telemetry only)
-_PRICING_PER_M = {
+# Paid Gemini pricing per 1M tokens (input, cached_input, output).
+# Override anytime via COPILOT_PRICING_JSON env var (e.g. for Jan 1, 2027 rate updates).
+_PRICING_PER_M: Dict[str, Tuple[float, float, float]] = {
     "gemini-3.5-flash-lite": (0.30, 0.03, 2.50),
-    "gemini-3.1-flash-lite": (0.25, 0.025, 1.50),
-    "gemini-3.5-flash": (0.50, 0.05, 3.00),
     "gemini-3.6-flash": (0.50, 0.05, 3.00),
     "gemini-3.7-flash": (0.50, 0.05, 3.00),
-    "gemini-3.8-flash": (0.50, 0.05, 3.00),
+    "gemini-3.8-flash": (0.75, 0.075, 3.75),
     "gemini-helium": (1.50, 0.075, 7.50),
 }
+
+
+def _get_pricing_rates(model: str) -> Tuple[float, float, float]:
+    raw_override = os.getenv("COPILOT_PRICING_JSON", "").strip()
+    if raw_override:
+        try:
+            ov = json.loads(raw_override)
+            if isinstance(ov, dict) and model in ov and len(ov[model]) == 3:
+                return (float(ov[model][0]), float(ov[model][1]), float(ov[model][2]))
+        except Exception:
+            pass
+    return _PRICING_PER_M.get(model, (0.75, 0.075, 3.75))
+
+
+def _is_retryable_error(exc: Exception) -> bool:
+    """Retry transient 503/ServerError/TimeoutError ONLY; skip retry on 4xx/ClientError."""
+    cls_name = exc.__class__.__name__.lower()
+    msg = str(exc).lower()
+    if "clienterror" in cls_name or any(code in msg for code in ("400", "401", "403", "404", "422")):
+        return False
+    if "timeout" in cls_name or "servererror" in cls_name or "503" in msg or "500" in msg or "unavailable" in msg:
+        return True
+    return False
 
 _HANDLE_RE = re.compile(r"@[A-Za-z0-9_]{3,}")
 _TME_RE = re.compile(r"https?://t\.me/[A-Za-z0-9_+/]+|t\.me/[A-Za-z0-9_+/]+", re.IGNORECASE)
@@ -166,7 +191,7 @@ class BrainOutput:
 
 
 def estimate_cost(model: str, input_toks: int, cached_toks: int, output_toks: int) -> float:
-    in_rate, cache_rate, out_rate = _PRICING_PER_M.get(model, (1.50, 0.075, 7.50))
+    in_rate, cache_rate, out_rate = _get_pricing_rates(model)
     uncached = max(0, input_toks - cached_toks)
     return round((uncached * in_rate + cached_toks * cache_rate + output_toks * out_rate) / 1_000_000, 6)
 
@@ -228,56 +253,118 @@ def _format_time_gap(prev_ts: Any, cur_ts: Any) -> Optional[str]:
 def extract_deal_facts(
     turns: List[Dict[str, Any]],
     existing_facts: Optional[Dict[str, Any]] = None,
+    is_partial_history: bool = False,
 ) -> Dict[str, Any]:
-    """Deterministically fold conversation turns into a compact Structured Deal Facts dict."""
+    """
+    Deterministically fold conversation turns into explicit Structured Deal Facts.
+    Separates quoted_price vs accepted_price vs rejected_price and tracks
+    agreement_status, trial_status, payment_status (NEVER auto-verified!),
+    public_channel_shared vs invite_link_shared, source_message_id, updated_at.
+    """
     base = dict(existing_facts) if isinstance(existing_facts, dict) else {}
+    existing_pay = str(base.get("payment_status") or "none")
+    if existing_pay not in ("none", "receipt_sent_unverified", "verified_by_human"):
+        existing_pay = "none"
+
     facts: Dict[str, Any] = {
+        "quoted_price": str(base.get("quoted_price") or ""),
+        "accepted_price": str(base.get("accepted_price") or ""),
+        "rejected_price": str(base.get("rejected_price") or ""),
+        "agreement_status": str(base.get("agreement_status") or "negotiating"),
+        "trial_status": str(base.get("trial_status") or "not_offered"),
+        "payment_status": existing_pay,
+        "public_channel_shared": bool(base.get("public_channel_shared", False)),
+        "invite_link_shared": bool(base.get("invite_link_shared", False)),
         "channel_shared": bool(base.get("channel_shared", False)),
         "channel_tier": str(base.get("channel_tier") or ""),
-        "quoted_prices": list(base.get("quoted_prices") or []),
-        "trial_offered_or_used": bool(base.get("trial_offered_or_used", False)),
         "admin_status": str(base.get("admin_status") or "none"),
         "agreed_terms": str(base.get("agreed_terms") or ""),
         "past_objections": list(base.get("past_objections") or []),
-        "payment_status": str(base.get("payment_status") or "none"),
+        "is_partial_history": bool(base.get("is_partial_history", False) or is_partial_history),
+        "source_message_id": base.get("source_message_id"),
+        "updated_at": datetime.datetime.utcnow().isoformat() + "Z",
     }
 
     price_re = re.compile(r"(?:\$\s?\d{2,4}|\d{2,4}\s?\$|\d{3,4}\s?(?:جنيه|egp))", re.IGNORECASE)
+    hesitate_words = ("غالي", "كتير", "هفكر", "أفكر", "افكر", "لسه", "expensive", "too much", "think about")
+    accept_words = ("موافق", "متفقين", "يلا نبدأ", "يلا نبدا", "هنبدأ", "agreed", "deal", "let's start")
+    decline_words = ("مش مهتم", "لا شكرا", "لا شكراً", "بلاش تبعت", "not interested", "no thanks")
+
     for t in turns or []:
+        role = _norm_role(t.get("role") or t.get("sender_role") or "lead")
         txt = str(t.get("text") or t.get("content_text") or "")
         if not txt:
             continue
         low = txt.lower()
-        if ("t.me/" in low) or ("[link_" in low) or ("[lead_channel]" in low):
+        msg_id = t.get("telegram_msg_id") or t.get("source_message_id")
+        if msg_id is not None:
+            facts["source_message_id"] = msg_id
+
+        if "t.me/+" in low or "joinchat" in low:
+            facts["invite_link_shared"] = True
             facts["channel_shared"] = True
-        for m in price_re.findall(txt):
-            clean_p = re.sub(r"\s+", " ", m).strip()
-            if clean_p not in facts["quoted_prices"]:
-                facts["quoted_prices"].append(clean_p)
+        elif ("t.me/" in low) or ("[link_" in low) or ("[lead_channel]" in low):
+            facts["public_channel_shared"] = True
+            facts["channel_shared"] = True
+
+        found_prices = [re.sub(r"\s+", " ", m).strip() for m in price_re.findall(txt)]
+        if found_prices:
+            last_p = found_prices[-1]
+            facts["quoted_price"] = last_p
+
+        is_hesitation = any(w in low for w in hesitate_words)
+        is_decline = any(w in low for w in decline_words)
+        is_accept = any(w in low for w in accept_words) and not is_hesitation and not is_decline
+
+        if role == "user":
+            if is_decline:
+                facts["agreement_status"] = "rejected"
+                if facts["quoted_price"]:
+                    facts["rejected_price"] = facts["quoted_price"]
+            elif is_hesitation and found_prices:
+                facts["rejected_price"] = found_prices[-1]
+                facts["agreement_status"] = "negotiating"
+                facts["accepted_price"] = ""
+            elif is_hesitation and ("price" in facts["past_objections"] or facts["quoted_price"]):
+                facts["agreement_status"] = "negotiating"
+                facts["accepted_price"] = ""
+            elif is_accept and (facts["quoted_price"] or "خارجي" in low or "تبادل" in low):
+                facts["agreement_status"] = "accepted"
+                if found_prices:
+                    facts["accepted_price"] = found_prices[-1]
+                elif facts["quoted_price"]:
+                    facts["accepted_price"] = facts["quoted_price"]
+
         if any(w in low for w in ("تجرب", "مجاني", "مجاناً", "مجانا", "free trial", "trial")):
-            facts["trial_offered_or_used"] = True
+            if facts["trial_status"] == "not_offered":
+                facts["trial_status"] = "offered"
+        if any(w in low for w in ("جربت قبل", "اشتغلت معاك قبل", "خلصت التجربة")):
+            facts["trial_status"] = "used"
+
         if any(w in low for w in ("رفعتك أدمن", "رفعتك ادمن", "تم رفع", "admin granted", "أضفتك أدمن", "اضفتك ادمن")):
             facts["admin_status"] = "granted"
         elif any(w in low for w in ("ارفعني أدمن", "ارفعني ادمن", "صلاحية النشر", "make me admin")) and facts["admin_status"] == "none":
             facts["admin_status"] = "requested"
         elif any(w in low for w in ("أدمن", "ادمن", "مشرف", "admin")) and facts["admin_status"] == "none":
             facts["admin_status"] = "discussed"
-        if any(w in low for w in ("غالي", "كتير عليا", "expensive", "خصم")) and "price" not in facts["past_objections"]:
+
+        if any(w in low for w in ("غالي", "كتير عليا", "expensive", "خصم", "كتير")) and "price" not in facts["past_objections"]:
             facts["past_objections"].append("price")
         if any(w in low for w in ("رشق", "وهمي", "بوتات", "fake", "scam")) and "trust" not in facts["past_objections"]:
             facts["past_objections"].append("trust")
         if any(w in low for w in ("إعلانات كتير", "اعلانات كتير", "بيخرجوا", "too many ads")) and "ad_frequency" not in facts["past_objections"]:
             facts["past_objections"].append("ad_frequency")
-        if any(w in low for w in ("حولت", "تم الدفع", "تم التحويل", "paid", "txid")):
-            facts["payment_status"] = "claimed"
-        elif any(w in low for w in ("بايننس", "usdt", "trc20", "binance")) and facts["payment_status"] == "none":
-            facts["payment_status"] = "pending"
+
+        # NEVER mark payment verified automatically from a client message/screenshot!
+        if role == "user" and facts["payment_status"] != "verified_by_human":
+            if any(w in low for w in ("حولت", "تم الدفع", "تم التحويل", "paid", "txid", "إيصال", "ايصال", "image/screenshot")):
+                facts["payment_status"] = "receipt_sent_unverified"
+
         if "نشر خارجي" in low and "نشر خارجي" not in facts["agreed_terms"]:
             facts["agreed_terms"] = (facts["agreed_terms"] + " | نشر خارجي").strip(" |")
-        elif "تبادل" in low and "تبادل" not in facts["agreed_terms"] and any(w in low for w in ("موافق", "تمام", "يلا", "نبدا", "نبدأ")):
+        elif "تبادل" in low and "تبادل" not in facts["agreed_terms"] and is_accept:
             facts["agreed_terms"] = (facts["agreed_terms"] + " | تبادل").strip(" |")
 
-    facts["quoted_prices"] = facts["quoted_prices"][-8:]
     facts["past_objections"] = facts["past_objections"][-6:]
     facts["agreed_terms"] = facts["agreed_terms"][:160]
     return facts
@@ -297,11 +384,20 @@ class GeminiSalesBrain:
         self.redis_conn = redis_conn
         self.style_memory = style_memory
         self.scrubber = PIIScrubber()
-        self.model = os.getenv("COPILOT_MODEL", DEFAULT_PRIMARY_MODEL).strip() or DEFAULT_PRIMARY_MODEL
-        self.fallback_model = os.getenv("COPILOT_FALLBACK_MODEL", DEFAULT_FALLBACK_MODEL).strip() or DEFAULT_FALLBACK_MODEL
-        self.extra_fallbacks = ["gemini-3.8-flash", "gemini-3.6-flash"]
-        self.per_model_timeout_sec = float(os.getenv("COPILOT_MODEL_TIMEOUT_SEC", "14"))
-        self.total_timeout_sec = float(os.getenv("COPILOT_TOTAL_TIMEOUT_SEC", "28"))
+        raw_model = os.getenv("COPILOT_MODEL", DEFAULT_PRIMARY_MODEL).strip() or DEFAULT_PRIMARY_MODEL
+        if raw_model in _DEPRECATED_MODEL_MAP:
+            logger.warning(f"GeminiSalesBrain: deprecated model {raw_model!r} mapped to {_DEPRECATED_MODEL_MAP[raw_model]!r}")
+            raw_model = _DEPRECATED_MODEL_MAP[raw_model]
+        self.model = raw_model
+        raw_fb = os.getenv("COPILOT_FALLBACK_MODEL", DEFAULT_FALLBACK_MODEL).strip() or DEFAULT_FALLBACK_MODEL
+        if raw_fb in _DEPRECATED_MODEL_MAP:
+            logger.warning(f"GeminiSalesBrain: deprecated fallback {raw_fb!r} mapped to {_DEPRECATED_MODEL_MAP[raw_fb]!r}")
+            raw_fb = _DEPRECATED_MODEL_MAP[raw_fb]
+        self.fallback_model = raw_fb
+        self.extra_fallbacks = ["gemini-3.8-flash"]
+        self.per_model_timeout_sec = float(os.getenv("COPILOT_MODEL_TIMEOUT_SEC", "12"))
+        self.total_timeout_sec = float(os.getenv("COPILOT_TOTAL_TIMEOUT_SEC", "25"))
+        self.primary_retry_backoff_sec = float(os.getenv("COPILOT_RETRY_BACKOFF_SEC", "2.2"))
         # Smart sliding window thresholds (Zero-Amnesia for normal chats, bounded for 200+ turn chats)
         self.max_full_turns = int(os.getenv("COPILOT_MAX_FULL_TURNS", "50"))
         self.max_history_est_tokens = int(os.getenv("COPILOT_MAX_HISTORY_TOKENS", "4500"))
@@ -317,6 +413,9 @@ class GeminiSalesBrain:
                 if raw:
                     val = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
                     val = val.strip()
+                    if val in _DEPRECATED_MODEL_MAP:
+                        logger.warning(f"GeminiSalesBrain: deprecated Redis model {val!r} mapped to {_DEPRECATED_MODEL_MAP[val]!r}")
+                        return _DEPRECATED_MODEL_MAP[val]
                     if val:
                         return val
             except Exception:
@@ -350,6 +449,7 @@ class GeminiSalesBrain:
         retrieved_examples: Optional[List[Dict[str, Any]]] = None,
         channel_audit_card: Optional[str] = None,
         deal_facts: Optional[Dict[str, Any]] = None,
+        num_options: int = 1,
     ) -> Tuple[str, List[Dict[str, str]], Dict[str, str], Dict[str, Any]]:
         """
         Assemble Zero-Amnesia native multi-turn Gemini payload:
@@ -404,18 +504,20 @@ class GeminiSalesBrain:
         elif scrubbed_latest:
             raw_turns.append({"role": "user", "text": wrapped_latest})
 
-        # 2. Smart Sliding Window + Structured Deal Facts folding for ultra-long chats
-        est_hist_tokens = sum(len(t["text"]) for t in raw_turns) / 3.0
+        # 2. Smart Sliding Window: enforce BOTH turn cap (<=50) AND token cap (<=4,500) independently!
         merged_facts = extract_deal_facts(raw_turns, existing_facts=deal_facts)
         overflow_folded = False
-        if len(raw_turns) > self.max_full_turns or est_hist_tokens > self.max_history_est_tokens:
+        contents = list(raw_turns)
+        if len(contents) > self.max_full_turns:
             keep_n = max(6, self.window_keep_recent_turns)
-            older = raw_turns[:-keep_n]
-            merged_facts = extract_deal_facts(older, existing_facts=merged_facts)
-            contents = raw_turns[-keep_n:]
+            older = contents[:-keep_n]
+            merged_facts = extract_deal_facts(older, existing_facts=merged_facts, is_partial_history=True)
+            contents = contents[-keep_n:]
             overflow_folded = True
-        else:
-            contents = raw_turns
+        while len(contents) > 2 and (sum(len(t["text"]) for t in contents) / 3.0) > self.max_history_est_tokens:
+            dropped = contents.pop(0)
+            merged_facts = extract_deal_facts([dropped], existing_facts=merged_facts, is_partial_history=True)
+            overflow_folded = True
 
         # 3. Guarantee strict Gemini alternation: starts with "user", alternates, ends with "user"
         if not contents:
@@ -503,32 +605,44 @@ class GeminiSalesBrain:
             if c_lines:
                 sys_parts.append("Edits:\n" + "\n".join(c_lines))
 
-        # Structured Deal State + Pinned + Summary (omit empty defaults to stay compact)
+        # Structured Deal State + Pinned + Summary (scrubbed before leaving the server!)
         state_meta_lines = [f"S:{current_stage}|I:{decision.intent}|L:{decision.language}"]
-        compact_facts = {k: v for k, v in merged_facts.items() if v not in (False, "", [], "none")}
+        compact_facts = {k: v for k, v in merged_facts.items() if v not in (False, "", [], "none", None) and k != "updated_at"}
         if compact_facts:
-            state_meta_lines.append(f"Structured Deal Facts: {json.dumps(compact_facts, ensure_ascii=False)}")
+            raw_facts_json = json.dumps(compact_facts, ensure_ascii=False)
+            scrubbed_facts_json, mp_facts = self.scrubber.scrub(raw_facts_json, lead_handle, lead_channel, lead_name)
+            scrub_map.update(mp_facts)
+            state_meta_lines.append(f"Structured Deal Facts: {scrubbed_facts_json}")
         if pinned_message_text:
             sp, mp_pin = self.scrubber.scrub(pinned_message_text[:200], lead_handle, lead_channel, lead_name)
             scrub_map.update(mp_pin)
             state_meta_lines.append(f"Pin: {sp}")
         if summary_notes:
-            state_meta_lines.append(f"Sum: {summary_notes[:220]}")
+            ss, mp_sum = self.scrubber.scrub(summary_notes[:220], lead_handle, lead_channel, lead_name)
+            scrub_map.update(mp_sum)
+            state_meta_lines.append(f"Sum: {ss}")
         sys_parts.append("\n".join(state_meta_lines))
 
         if turn_instruction and str(turn_instruction).strip():
             sys_parts.append(
-                "DIRECT INSTRUCTION FROM TAMER FOR THIS REPLY NOW (OBEY 100% — generate 3 distinct Arabic options following this exact guidance):\n"
+                "DIRECT INSTRUCTION FROM TAMER FOR THIS REPLY NOW (OBEY 100%):\n"
                 f">>> {str(turn_instruction).strip()[:500]}"
             )
 
-        sys_parts.append(
-            'JSON:{"detected_intent":str,"suggested_stage":str,"updated_summary":str,"coach_tip":str,'
-            '"option_1":{"text":str,"action_tag":str,"should_pin":bool},'
-            '"option_2":{"text":str,"action_tag":str,"should_pin":bool},'
-            '"option_3":{"text":str,"action_tag":str,"should_pin":bool}} '
-            "tags:NONE,SEND_BINANCE_PAYMENT,REQUEST_ADMIN_EXCHANGE,REQUEST_ADMIN_EXTERNAL,SEND_NETWORK_FOLDER,ALERT_TAMER_PAYMENT,MARK_DECLINED"
-        )
+        if int(num_options) == 1:
+            sys_parts.append(
+                'JSON:{"detected_intent":str,"suggested_stage":str,"updated_summary":str,"coach_tip":str,'
+                '"reply":{"text":str,"action_tag":str,"should_pin":bool}} '
+                "tags:NONE,SEND_BINANCE_PAYMENT,REQUEST_ADMIN_EXCHANGE,REQUEST_ADMIN_EXTERNAL,SEND_NETWORK_FOLDER,ALERT_TAMER_PAYMENT,MARK_DECLINED"
+            )
+        else:
+            sys_parts.append(
+                'JSON:{"detected_intent":str,"suggested_stage":str,"updated_summary":str,"coach_tip":str,'
+                '"option_1":{"text":str,"action_tag":str,"should_pin":bool},'
+                '"option_2":{"text":str,"action_tag":str,"should_pin":bool},'
+                '"option_3":{"text":str,"action_tag":str,"should_pin":bool}} '
+                "tags:NONE,SEND_BINANCE_PAYMENT,REQUEST_ADMIN_EXCHANGE,REQUEST_ADMIN_EXTERNAL,SEND_NETWORK_FOLDER,ALERT_TAMER_PAYMENT,MARK_DECLINED"
+            )
         system_instruction = "\n".join(p for p in sys_parts if p)
         return system_instruction, strict_contents, scrub_map, merged_facts
 
@@ -583,6 +697,7 @@ class GeminiSalesBrain:
         retrieved_examples: Optional[List[Dict[str, Any]]] = None,
         channel_audit_card: Optional[str] = None,
         deal_facts: Optional[Dict[str, Any]] = None,
+        num_options: int = 1,
     ) -> BrainOutput:
         # Phase 2 Zero-Token Explicit Rejection Fast-Path (0 LLM calls!)
         if decision.route_mode == "zero_token_reject":
@@ -643,6 +758,7 @@ class GeminiSalesBrain:
             retrieved_examples=rag_examples,
             channel_audit_card=channel_audit_card,
             deal_facts=deal_facts,
+            num_options=num_options,
         )
 
         try:
@@ -656,14 +772,32 @@ class GeminiSalesBrain:
                 timeout=self.total_timeout_sec,
             )
             options = []
-            for key in ("option_1", "option_2", "option_3"):
-                item = parsed.get(key) or {}
+            if int(num_options) == 1:
+                item = parsed.get("reply") or parsed.get("option_1") or {}
                 txt = self.scrubber.rehydrate(str(item.get("text", "")).strip(), scrub_map)
                 tag = str(item.get("action_tag", "NONE")).upper().strip()
                 if tag not in _ALLOWED_ACTION_TAGS:
                     tag = "NONE"
                 should_pin = bool(item.get("should_pin", False))
-                options.append(BrainOption(text=txt or "تمام يغالي، ابعتلي رابط قناتك ونكمل 🤝", action_tag=tag, should_pin=should_pin))
+                options.append(BrainOption(text=txt or "تمام يغالي، ابعتلي التفاصيل ونكمل 🤝", action_tag=tag, should_pin=should_pin))
+            else:
+                for key in ("option_1", "option_2", "option_3"):
+                    item = parsed.get(key) or {}
+                    txt = self.scrubber.rehydrate(str(item.get("text", "")).strip(), scrub_map)
+                    tag = str(item.get("action_tag", "NONE")).upper().strip()
+                    if tag not in _ALLOWED_ACTION_TAGS:
+                        tag = "NONE"
+                    should_pin = bool(item.get("should_pin", False))
+                    options.append(BrainOption(text=txt or "تمام يغالي، ابعتلي التفاصيل ونكمل 🤝", action_tag=tag, should_pin=should_pin))
+
+            # Deterministic Action Guard: block premature SEND_BINANCE_PAYMENT if agreement_status != 'accepted'
+            opt_dicts = [{"text": o.text, "action_tag": o.action_tag, "should_pin": o.should_pin} for o in options]
+            from app.sales_copilot.action_hydrator import ActionHydrator
+            ActionHydrator(self.config_store).enforce_option_guards(opt_dicts, deal_facts=merged_facts)
+            options = [
+                BrainOption(text=d["text"], action_tag=d["action_tag"], should_pin=bool(d.get("should_pin", False)))
+                for d in opt_dicts
+            ]
 
             return BrainOutput(
                 detected_intent=str(parsed.get("detected_intent") or decision.intent).upper(),
@@ -703,36 +837,48 @@ class GeminiSalesBrain:
         """Cheap Flash-only resilient cascade with per-model timeout guard."""
         candidates: List[str] = []
         for m in [self.get_active_model(), DEFAULT_PRIMARY_MODEL, self.fallback_model] + list(self.extra_fallbacks):
-            if m and m not in candidates:
-                candidates.append(m)
+            clean_m = _DEPRECATED_MODEL_MAP.get(m, m)
+            if clean_m and clean_m not in candidates:
+                candidates.append(clean_m)
 
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self.total_timeout_sec
         last_exc: Optional[Exception] = None
         for idx, model_name in enumerate(candidates):
-            remaining = deadline - loop.time()
-            if remaining <= 0.2:
-                raise asyncio.TimeoutError(f"Total fallback timeout ({self.total_timeout_sec}s) exceeded")
-            try:
-                parsed, in_t, c_t, out_t = await asyncio.wait_for(
-                    self._call_gemini(
-                        api_key=api_key,
-                        system_instruction=system_instruction,
-                        user_prompt=user_prompt,
-                        thinking_level=thinking_level,
-                        model_name=model_name,
-                    ),
-                    timeout=min(self.per_model_timeout_sec, remaining),
-                )
-                return parsed, in_t, c_t, out_t, model_name
-            except Exception as exc:
-                last_exc = exc
-                if idx + 1 < len(candidates) and (deadline - loop.time()) > 1.0:
-                    logger.warning(
-                        f"GeminiSalesBrain: {model_name} failed ({type(exc).__name__}); "
-                        f"failing over to {candidates[idx + 1]}..."
+            max_attempts = 2 if idx == 0 else 1  # 1 short retry on primary Flash-Lite transient 503/ServerError
+            for attempt in range(max_attempts):
+                remaining = deadline - loop.time()
+                if remaining <= 0.2:
+                    raise asyncio.TimeoutError(f"Total fallback timeout ({self.total_timeout_sec}s) exceeded")
+                try:
+                    parsed, in_t, c_t, out_t = await asyncio.wait_for(
+                        self._call_gemini(
+                            api_key=api_key,
+                            system_instruction=system_instruction,
+                            user_prompt=user_prompt,
+                            thinking_level=thinking_level,
+                            model_name=model_name,
+                        ),
+                        timeout=min(self.per_model_timeout_sec, remaining),
                     )
-                    await asyncio.sleep(0.5)
+                    return parsed, in_t, c_t, out_t, model_name
+                except Exception as exc:
+                    last_exc = exc
+                    retryable = _is_retryable_error(exc)
+                    if retryable and attempt + 1 < max_attempts and (deadline - loop.time()) > (self.primary_retry_backoff_sec + 0.5):
+                        logger.warning(
+                            f"GeminiSalesBrain: {model_name} transient {type(exc).__name__}; "
+                            f"retrying once after {self.primary_retry_backoff_sec:.1f}s..."
+                        )
+                        await asyncio.sleep(self.primary_retry_backoff_sec)
+                        continue
+                    if idx + 1 < len(candidates) and (deadline - loop.time()) > 0.5:
+                        logger.warning(
+                            f"GeminiSalesBrain: {model_name} failed ({type(exc).__name__}); "
+                            f"failing over to {candidates[idx + 1]}..."
+                        )
+                        await asyncio.sleep(0.3)
+                    break
         raise last_exc or RuntimeError("All Gemini models failed")
 
     async def _call_gemini(

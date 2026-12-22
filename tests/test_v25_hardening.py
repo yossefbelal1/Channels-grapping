@@ -428,13 +428,180 @@ class TestV25Hardening(unittest.IsolatedAsyncioTestCase):
     def test_external_promo_requires_zero_perm_admin_rule(self):
         store = CopilotConfigStore()
         self.assertIn("الأدمن إلزامي", store.skill_md)
-        self.assertIn("تقفل عني كل الصلاحيات", store.skill_md)
+        self.assertIn("اقفل عني كل الصلاحيات", store.skill_md)
         self.assertIn("REQUEST_ADMIN_EXTERNAL", store.skill_md)
         self.assertIn("الأدمن إلزامي حتى في الخارجي", store.decision_matrix_md)
         self.assertIn("اقفل عني كل الصلاحيات حتى النشر", store.decision_matrix_md)
         # AutoTele remains strictly blocked from client-facing replies
         hydrator = ActionHydrator(store)
         self.assertFalse(hydrator.validate_text("محتاج أدمن عشان برنامج AutoTele").is_safe_for_autopilot)
+
+    async def test_quoted_price_not_accepted_blocks_premature_payment(self):
+        store = CopilotConfigStore()
+        brain = GeminiSalesBrain(config_store=store)
+        base_dt = datetime.datetime(2026, 12, 18, 12, 0, 0)
+        history = [
+            {"sender_role": "tamer_human", "content_text": "النشر الخارجي بـ 50$", "created_at": base_dt},
+            {"sender_role": "lead", "content_text": "50$ كتير هفكر", "created_at": base_dt + datetime.timedelta(minutes=5)},
+            {"sender_role": "lead", "content_text": "ينفع تبدأ امتى؟", "created_at": base_dt + datetime.timedelta(days=2)},
+        ]
+
+        async def _fake_gemini(api_key, system_instruction, user_prompt, thinking_level, model_name=None):
+            # Simulate an overly eager model trying to emit SEND_BINANCE_PAYMENT prematurely!
+            return (
+                {
+                    "detected_intent": "TRIAL_SETUP",
+                    "suggested_stage": "PAYMENT_PENDING",
+                    "updated_summary": "العميل يسأل متى يبدأ بعد تردد في السعر.",
+                    "coach_tip": "أكد الاتفاق على السعر قبل الدفع.",
+                    "reply": {"text": "تمام نبدأ بعد التحويل على بايننس", "action_tag": "SEND_BINANCE_PAYMENT", "should_pin": False},
+                },
+                950,
+                0,
+                90,
+            )
+
+        brain._call_gemini = _fake_gemini
+        dec = brain.router.route("ينفع تبدأ امتى؟")
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "fake-key"}):
+            out = await brain.generate(
+                decision=dec,
+                current_stage="PRICE_NEGOTIATION",
+                latest_lead_message="ينفع تبدأ امتى؟",
+                recent_messages=history,
+            )
+        self.assertEqual(out.deal_facts_update["quoted_price"], "50$")
+        self.assertEqual(out.deal_facts_update["rejected_price"], "50$")
+        self.assertEqual(out.deal_facts_update["accepted_price"], "")
+        self.assertEqual(out.deal_facts_update["agreement_status"], "negotiating")
+        # Premature SEND_BINANCE_PAYMENT MUST be programmatically stripped to NONE!
+        self.assertEqual(out.options[0].action_tag, "NONE")
+
+    def test_hydrator_programmatically_blocks_no_admin_claims(self):
+        store = CopilotConfigStore()
+        hydrator = ActionHydrator(store)
+        for bad in (
+            "ممكن نشتغل بدون أدمن عادي",
+            "من غير ما ترفعني أدمن هبدألك",
+            "مش محتاج أدمن في قناتك",
+            "We can run it with no admin needed",
+            "No problem without making me admin",
+        ):
+            r = hydrator.validate_text(bad)
+            self.assertFalse(r.is_safe_for_autopilot, bad)
+
+        # Vague external admin wording must be flagged; explicit closed-perms passes!
+        r_vague = hydrator.validate_options([{"text": "ابعتلي الصلاحيات ونبدأ", "action_tag": "REQUEST_ADMIN_EXTERNAL"}])
+        self.assertFalse(r_vague.is_safe_for_autopilot)
+        r_clear = hydrator.validate_options([{"text": "ارفعني أدمن واقفل عني كل الصلاحيات حتى النشر عشان السيستم", "action_tag": "REQUEST_ADMIN_EXTERNAL"}])
+        self.assertTrue(r_clear.is_safe_for_autopilot)
+
+    async def test_single_best_reply_default_and_on_demand_alternative(self):
+        store = CopilotConfigStore()
+        brain = GeminiSalesBrain(config_store=store)
+        seen_sys = []
+
+        async def _fake_gemini(api_key, system_instruction, user_prompt, thinking_level, model_name=None):
+            seen_sys.append(system_instruction)
+            return (
+                {
+                    "detected_intent": "PRICE_OBJECTION",
+                    "suggested_stage": "PRICE_NEGOTIATION",
+                    "updated_summary": "اعتراض سعر",
+                    "coach_tip": "قدّم مرونة أسبوعية.",
+                    "reply": {"text": "ممكن نبدأ بأسبوع 520 جنيه وتجرب بنفسك 🤝", "action_tag": "NONE", "should_pin": False},
+                },
+                800,
+                0,
+                85,
+            )
+
+        brain._call_gemini = _fake_gemini
+        dec = brain.router.route("السعر غالي عليا")
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "fake-key"}):
+            out = await brain.generate(
+                decision=dec,
+                current_stage="PRICE_NEGOTIATION",
+                latest_lead_message="السعر غالي عليا",
+                recent_messages=[{"sender_role": "lead", "content_text": "السعر غالي عليا"}],
+            )
+        self.assertEqual(len(out.options), 1)
+        self.assertIn('"reply":', seen_sys[-1])
+
+        from app.sales_copilot.bot_ui import build_suggestion_keyboard, render_suggestion_card
+        card_html = render_suggestion_card("@lead", "PRICE_NEGOTIATION", "llm_medium", "غالي", "نصيحة", out.to_option_dicts(), dry_run=True)
+        self.assertIn("الرد المقترح", card_html)
+        kb = build_suggestion_keyboard(10, "PRICE_NEGOTIATION", option_count=1)
+        self.assertIn("sc:alt:10", str(kb))
+        self.assertIn("اقتراح بديل", str(kb))
+
+    async def test_flash_lite_retries_once_and_no_deprecated_35_flash(self):
+        from app.sales_copilot.gemini_sales_brain import SELECTABLE_MODELS, DEFAULT_FALLBACK_MODEL, estimate_cost
+        self.assertNotIn("gemini-3.5-flash", SELECTABLE_MODELS)
+        self.assertEqual(DEFAULT_FALLBACK_MODEL, "gemini-3.6-flash")
+        self.assertGreater(estimate_cost("gemini-3.8-flash", 1_000_000, 0, 1_000_000), 4.4)
+
+        brain = GeminiSalesBrain(config_store=CopilotConfigStore())
+        brain.primary_retry_backoff_sec = 0.01
+        calls = []
+
+        class ServerError(Exception):
+            pass
+
+        async def _flaky(api_key, system_instruction, user_prompt, thinking_level, model_name=None):
+            calls.append(model_name)
+            if len(calls) == 1:
+                raise ServerError("503 UNAVAILABLE")
+            return ({"reply": {"text": "تمام", "action_tag": "NONE", "should_pin": False}}, 500, 0, 60)
+
+        brain._call_gemini = _flaky
+        parsed, _, _, _, used = await brain._call_gemini_with_failover("fake", "sys", [{"role": "user", "text": "hi"}], "low")
+        # Retried primary Flash-Lite once BEFORE escalating!
+        self.assertEqual(calls, ["gemini-3.5-flash-lite", "gemini-3.5-flash-lite"])
+        self.assertEqual(used, "gemini-3.5-flash-lite")
+
+        # Non-retryable ClientError skips retry and escalates straight to gemini-3.6-flash (NOT deprecated 3.5!)
+        calls.clear()
+
+        class ClientError(Exception):
+            pass
+
+        async def _bad_4xx(api_key, system_instruction, user_prompt, thinking_level, model_name=None):
+            calls.append(model_name)
+            if model_name == "gemini-3.5-flash-lite":
+                raise ClientError("400 INVALID_ARGUMENT")
+            return ({"reply": {"text": "ok", "action_tag": "NONE", "should_pin": False}}, 500, 0, 60)
+
+        brain._call_gemini = _bad_4xx
+        _, _, _, _, used2 = await brain._call_gemini_with_failover("fake", "sys", [{"role": "user", "text": "hi"}], "low")
+        self.assertEqual(calls, ["gemini-3.5-flash-lite", "gemini-3.6-flash"])
+        self.assertEqual(used2, "gemini-3.6-flash")
+
+    def test_pii_scrubbed_on_deal_facts_and_token_cap_enforced(self):
+        store = CopilotConfigStore()
+        brain = GeminiSalesBrain(config_store=store)
+        brain.max_full_turns = 50
+        brain.max_history_est_tokens = 250  # Force token cap with < 50 turns!
+        long_msgs = [
+            {"sender_role": "lead" if i % 2 == 0 else "tamer_human", "content_text": ("كلام طويل جداً عن التداول " * 20)}
+            for i in range(12)
+        ]
+        dec = brain.router.route("تمام")
+        sys_inst, contents, _, facts = brain.build_multiturn_payload(
+            decision=dec,
+            current_stage="INQUIRY",
+            latest_lead_message="تمام",
+            recent_messages=long_msgs,
+            lead_meta={"contact_username": "secret_owner_99", "channel_username": "secret_ch_99"},
+            deal_facts={"agreed_terms": "قناة @secret_owner_99 ورابط https://t.me/secret_ch_99"},
+            summary_notes="ملخص فيه @secret_owner_99",
+        )
+        # PII MUST be scrubbed from deal_facts and summary_notes inside system_instruction!
+        self.assertNotIn("secret_owner_99", sys_inst)
+        self.assertNotIn("secret_ch_99", sys_inst)
+        # Token cap MUST fold older turns and mark is_partial_history=True
+        self.assertTrue(facts["is_partial_history"])
+        self.assertLess(len(contents), len(long_msgs))
 
 
 if __name__ == "__main__":

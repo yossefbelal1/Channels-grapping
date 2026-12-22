@@ -42,13 +42,41 @@ def record_account_floodwait(redis_conn, seconds: int = 0, cooldown_minutes: int
         pass
 
 
-def should_pause_background_work(redis_conn, db_conn=None) -> Tuple[bool, str]:
+def get_host_ram_usage_pct() -> float:
+    """Read Linux /proc/meminfo RAM usage % safely (returns 0.0 on non-Linux hosts)."""
+    try:
+        mem_total = 0
+        mem_avail = 0
+        with open("/proc/meminfo", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("MemTotal:"):
+                    mem_total = int(line.split()[1])
+                elif line.startswith("MemAvailable:"):
+                    mem_avail = int(line.split()[1])
+        if mem_total > 0 and mem_avail >= 0:
+            return round(((mem_total - mem_avail) / float(mem_total)) * 100.0, 1)
+    except Exception:
+        pass
+    return 0.0
+
+
+def should_pause_background_work(
+    redis_conn,
+    db_conn=None,
+    max_ram_pct: Optional[float] = None,
+) -> Tuple[bool, str]:
     """
-    Strict priority preemption governor on @tamerads1:
+    Strict priority preemption & VPS load governor on @tamerads1:
     Pause Campaign Dispatcher & Validation/Rescan whenever:
-      1) A FloodWait occurred within the last 60 minutes, OR
-      2) copilot_scheduled_sends has pending queued replies.
+      1) A FloodWait occurred within the last 60 minutes,
+      2) copilot_scheduled_sends has pending queued replies, OR
+      3) Host/container RAM usage exceeds 80% (VPS_RAM_PAUSE_PCT).
     """
+    ram_limit = float(max_ram_pct if max_ram_pct is not None else os.getenv("VPS_RAM_PAUSE_PCT", "80"))
+    ram_pct = get_host_ram_usage_pct()
+    if ram_pct > ram_limit:
+        return True, f"ram_high_{ram_pct:.1f}pct"
+
     if redis_conn is not None:
         try:
             raw_fw = redis_conn.get(FLOODWAIT_UNTIL_KEY)
