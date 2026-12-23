@@ -613,22 +613,27 @@ class GeminiSalesBrain:
         )
         if effective_allow_trial:
             sys_parts.append(
-                "ALLOW_TRIAL_OFFER=True (العميل متردد/خايف — طمّنه بهدوء واقترح «نجرب أسبوع» بدون ضغط، بدون شهر مجاني أو إيموجي)."
+                "ALLOW_TRIAL_OFFER=True (العميل متردد/خايف — طمّنه بثقة بدون «بنضمن لك» أو وعود قاطعة، واقترح «عشان تطمن بنفسك نجرب أسبوع خفيف الأول» بدون شهر مجاني أو إيموجي)."
             )
         else:
             sys_parts.append(
-                "ALLOW_TRIAL_OFFER=False (ممنوع تجربة مجانية/أسبوع/شهر مجاني في الرد أو coach_tip! وجّهه لباقة مدفوعة)."
+                "ALLOW_TRIAL_OFFER=False (ممنوع تجربة مجانية/أسبوع/شهر مجاني في الرد أو coach_tip! قبل عرض الأسعار والباقات لا تسأل «بأي باقة؟» — اسأل عن هدفه الأول)."
             )
         if turn_mode != "owner_referral_handoff" and not effective_allow_trial and decision.intent in (
             "NETWORK_CHANNELS_ASK", "HOW_IT_WORKS", "GENERAL_NEGOTIATION", "RATE_CARD_ASK"
         ):
+            extra_no_pkg = (
+                "\nممنوع تسأل «تحب نبدأ بأي باقة؟» قبل ما تعرض الباقات والأسعار."
+                if decision.intent == "NETWORK_CHANNELS_ASK"
+                else ""
+            )
             sys_parts.append(
-                f'سيء: "هذي قائمتنا الدائمة وإجمالي 200+ قناة: {net_url}. هدفك الأساسي حالياً؟ 🤝 تجربة مجانية؟"\n'
+                f'سيء: "هذي قائمتنا الدائمة وإجمالي 200+ قناة: {net_url}. تحب نبدأ بأي باقة؟ 🤝 تجربة مجانية؟"\n'
                 'ممتاز:\n'
                 'دي قنواتنا الخاصة اللي بننشر عليها:\n'
                 f'{net_url}\n'
                 f'وبعيد عن القائمة دي، بننشر كمان مع شبكة معلنين متعاونين تانيين فالإجمالي بيعدي {PERMANENT_NETWORK_TOTAL_CHANNELS} قناة في المجال.\n'
-                'حابب تزود مشتركين جدد ولا تركز على التفاعل والمشاهدات؟'
+                f'شوفهم كده وقولي محتاج تركز على زيادة أعضاء ولا مشاهدات وتفاعل عشان أقولك أنسب نظام.{extra_no_pkg}'
             )
 
         sys_parts.append(f"GROUNDING RULE: {_ANTI_HALLUCINATION_RULE}")
@@ -983,7 +988,7 @@ class GeminiSalesBrain:
 
             coach_tip_clean = clean_ai_tone_artifacts(str(parsed.get("coach_tip", "")).strip())[:240]
             if not effective_allow_trial and re.search(r"تجرب[ةه]\s*مجاني|فترة\s*تجريبية|أسبوع\s*مجان|شهر\s*مجان|free\s*trial", coach_tip_clean, re.IGNORECASE):
-                coach_tip_clean = "جاوب سؤال العميل مباشرة وأهّله نحو باقة مدفوعة (تبادل أو نشر خارجي) بدون عرض تجربة مجانية الآن."
+                coach_tip_clean = "جاوب سؤال العميل مباشرة واسأل عن هدفه (زيادة أعضاء ولا تفاعل) قبل عرض الباقات والأسعار — بدون تجربة مجانية الآن."
 
             out_intent = "OWNER_REFERRAL" if turn_mode == "owner_referral_handoff" else str(parsed.get("detected_intent") or decision.intent).upper()
             out_stage = "REFERRED_TO_OWNER" if turn_mode == "owner_referral_handoff" else clamp_stage(current_stage, str(parsed.get("suggested_stage") or current_stage))

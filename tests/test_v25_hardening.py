@@ -1338,6 +1338,23 @@ class TestV25Hardening(unittest.IsolatedAsyncioTestCase):
             ).is_safe_for_autopilot
         )
 
+        # 6. Soft reassurance (no 'بنضمن لك') & Stage 1 asks goal instead of premature package question
+        self.assertFalse(hyd.validate_text("وإحنا بنضمن لك شغل نضيف").is_safe_for_autopilot)
+        self.assertTrue(hyd.validate_text("عشان تطمن بنفسك نجرب أسبوع خفيف الأول.").is_safe_for_autopilot)
+        brain = GeminiSalesBrain(config_store=store)
+        ch_msg = "وعليكم السلام ورحمة الله وايش القنوات الي تشتغلهم"
+        ch_dec = IntentRouter(store).route(ch_msg)
+        sys_ch, _, _, _ = brain.build_multiturn_payload(
+            decision=ch_dec,
+            current_stage="POST_OFFER",
+            latest_lead_message=ch_msg,
+            recent_messages=[{"sender_role": "lead", "content_text": ch_msg}],
+            channel_tier="STRONG_FREE_MONTH_ELIGIBLE",
+            allow_trial_offer=False,
+        )
+        self.assertIn("زيادة أعضاء ولا مشاهدات وتفاعل", sys_ch)
+        self.assertIn("ممنوع تسأل «تحب نبدأ بأي باقة؟»", sys_ch)
+
 
 if __name__ == "__main__":
     unittest.main()

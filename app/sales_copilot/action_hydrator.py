@@ -67,7 +67,7 @@ _UNAUTH_DISCOUNT_RE = re.compile(
 )
 
 _UNVERIFIED_GUARANTEE_RE = re.compile(
-    r"(?:[أا]ضمنلك|مضمون\s*100\s*%|guaranteed\s+\d+\s*(?:members?|subs?|subscribers?))",
+    r"(?:[أا]ضمن\s*لك|بنضمن(?:\s*لك)?|نضمن\s*لك|مضمون\s*100\s*%|guaranteed\s+\d+\s*(?:members?|subs?|subscribers?))",
     re.IGNORECASE,
 )
 
