@@ -1557,6 +1557,7 @@ class TestV25Hardening(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(classify_model_cb_ttl(RuntimeError("504 Gateway Timeout")), CB_TTL_TIMEOUT_OR_5XX)
         self.assertEqual(classify_model_cb_ttl(RuntimeError("429 RESOURCE_EXHAUSTED quota")), CB_TTL_RATE_LIMIT)
         self.assertEqual(classify_model_cb_ttl(RuntimeError("404 NOT_FOUND model")), CB_TTL_NOT_FOUND)
+        self.assertIsNone(classify_model_cb_ttl(RuntimeError("400 INVALID_ARGUMENT Manually set deadline 8s is too short")))
         self.assertIsNone(classify_model_cb_ttl(ValueError("bad json")))
 
         # 2. Ordered model chain config (COPILOT_COACH_MODELS + backward compat COPILOT_COACH_MODEL)

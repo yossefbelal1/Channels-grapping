@@ -58,7 +58,8 @@ DEFAULT_PRIMARY_MODEL = "gemini-3.5-flash-lite"
 DEFAULT_FALLBACK_MODEL = "gemini-3.6-flash"
 DEFAULT_COACH_MODEL = "gemini-3.8-flash"
 DEFAULT_COACH_MODELS = ("gemini-3.8-flash", "gemini-3.5-flash-lite")
-DEFAULT_COACH_TIMEOUT_SEC = 8.0
+DEFAULT_COACH_TIMEOUT_SEC = 12.0
+MIN_GEMINI_HTTP_TIMEOUT_SEC = 10.0
 COPILOT_MODEL_REDIS_KEY = "copilot:model"
 MODEL_CB_PREFIX = "copilot:model_cb:"
 CB_TTL_TIMEOUT_OR_5XX = 300
@@ -77,6 +78,9 @@ def classify_model_cb_ttl(exc: Exception) -> Optional[int]:
     """Map Gemini API error types/codes to Redis circuit-breaker cooldown TTL in seconds."""
     cls_name = exc.__class__.__name__.lower()
     msg = str(exc or "").lower()
+    # Never trip model breaker on caller/config 400 INVALID_ARGUMENT errors (even if message contains 'deadline')
+    if "400" in msg or "invalid_argument" in msg:
+        return None
     if any(k in msg for k in ("404", "not_found", "not found", "unsupported model", "no longer available")):
         return CB_TTL_NOT_FOUND
     if any(k in msg for k in ("429", "resource_exhausted", "quota", "rate limit", "too many requests")):
@@ -84,7 +88,7 @@ def classify_model_cb_ttl(exc: Exception) -> Optional[int]:
     if (
         isinstance(exc, (TimeoutError, asyncio.TimeoutError))
         or any(k in cls_name for k in ("timeout", "servererror"))
-        or any(k in msg for k in ("500", "502", "503", "504", "unavailable", "deadline", "internal error"))
+        or any(k in msg for k in ("500", "502", "503", "504", "unavailable", "deadline_exceeded", "deadline exceeded", "internal error"))
     ):
         return CB_TTL_TIMEOUT_OR_5XX
     return None
@@ -1225,7 +1229,10 @@ class GeminiSalesBrain:
 
         ordered_chain = get_coach_model_chain()
         candidates, _ = self.select_healthy_chain(ordered_chain)
-        coach_timeout = max(2.0, float(os.getenv("COPILOT_COACH_TIMEOUT_SEC", str(DEFAULT_COACH_TIMEOUT_SEC))))
+        coach_timeout = max(
+            MIN_GEMINI_HTTP_TIMEOUT_SEC,
+            float(os.getenv("COPILOT_COACH_TIMEOUT_SEC", str(DEFAULT_COACH_TIMEOUT_SEC))),
+        )
 
         last_exc: Optional[Exception] = None
         for model_name in candidates:
@@ -1361,7 +1368,7 @@ class GeminiSalesBrain:
 
         target_model = model_name or self.model
         eff_timeout_sec = _HTTP_TIMEOUT_OVERRIDE_SEC.get() or self.per_model_timeout_sec
-        timeout_ms = max(1000, int(round(float(eff_timeout_sec) * 1000)))
+        timeout_ms = max(int(MIN_GEMINI_HTTP_TIMEOUT_SEC * 1000), int(round(float(eff_timeout_sec) * 1000)))
         client_kwargs: Dict[str, Any] = {"api_key": api_key}
         try:
             retry_opts = types.HttpRetryOptions(attempts=1) if hasattr(types, "HttpRetryOptions") else None
