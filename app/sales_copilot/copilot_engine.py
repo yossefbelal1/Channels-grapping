@@ -14,7 +14,7 @@ import logging
 import os
 import random
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from psycopg2.extras import RealDictCursor
 
@@ -60,10 +60,41 @@ from app.sales_copilot.scheduled_outbox import (
 )
 from app.sales_copilot.style_memory import StyleMemoryStore
 from app.sales_copilot.styles import detect_language
-from app.sales_copilot.unread_scanner import UnreadLeadScanner, classify_dialog_turn_mode
+from app.sales_copilot.unread_scanner import TelegramTemporaryError, UnreadLeadScanner, classify_dialog_turn_mode
 from app.sales_copilot.voice_transcriber import VoiceTranscriber
 
 logger = logging.getLogger(__name__)
+
+
+def format_reload_info_ar(info: Any) -> str:
+    """Format CopilotConfigStore.reload() summary dict as clean, readable Arabic lines."""
+    if not isinstance(info, dict):
+        return esc(info)
+    lines = [
+        f"• نسخة Playbook: <b>{esc(info.get('playbook_version', 'n/a'))}</b>",
+        f"• القوالب الثابتة: <b>{int(info.get('templates_count', 0))}</b> | الأمثلة الذهبية: <b>{int(info.get('golden_count', 0))}</b>",
+        f"• ملف المهارة (Skill): <b>{int(info.get('skill_chars', 0))}</b> حرف",
+        f"• مصفوفة القرار: <b>{int(info.get('matrix_chars', 0))}</b> حرف",
+        f"• بصمة الأسلوب: <b>{int(info.get('fingerprint_chars', 0))}</b> حرف",
+        f"• الأخطاء الممنوعة: <b>{int(info.get('anti_patterns_chars', 0))}</b> حرف",
+    ]
+    return "\n".join(lines)
+
+
+def _render_tg_temp_error_screen() -> Tuple[str, Dict[str, Any]]:
+    text = (
+        "<b>⏳ تيليجرام يواجه بطئاً مؤقتاً الآن</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        "تعذر جلب المحادثات حالياً بسبب ضغط مؤقت من سيرفرات تيليجرام.\n"
+        "جرّب إعادة الفحص بعد ثوانٍ قليلة."
+    )
+    kb = {
+        "inline_keyboard": [
+            [{"text": "🔄 إعادة الفحص الآن", "callback_data": "sc:unread:rescan"}],
+            [{"text": "🔙 الرئيسية", "callback_data": "sc:nav:home"}],
+        ]
+    }
+    return text, kb
 
 MAX_AI_TURNS_PER_CHAT = int(os.getenv("COPILOT_MAX_AI_TURNS", "20"))
 TERMINAL_STAGES = {"CLOSED_WON", "DECLINED", "DO_NOT_CONTACT"}
@@ -1998,22 +2029,36 @@ class SalesCopilotEngine:
             if mode == "followup_24h":
                 q = self.unread_scanner.query_db_followup_queue(self._conn())
                 self._save_unread_queue(q, mode="followup_24h")
+                text, kb = render_unread_overview_screen(
+                    q,
+                    filter_mode=mode,
+                    page=0,
+                    skipped_waiting_count=getattr(self.unread_scanner, "last_scan_skipped_waiting", 0),
+                )
             else:
                 q = self._load_unread_queue(mode)
+                tg_temp_err = False
                 if not q:
-                    items_nc = await self.unread_scanner.scan_unread_leads(
-                        self.user_client, self._conn(), filter_mode="non_contacts"
+                    try:
+                        items_nc = await self.unread_scanner.scan_unread_leads(
+                            self.user_client, self._conn(), filter_mode="non_contacts"
+                        )
+                        self._save_unread_queue(items_nc, mode="non_contacts")
+                        items_cp = [x for x in items_nc if x.get("source_tag") == "campaign"]
+                        self._save_unread_queue(items_cp, mode="campaign_only")
+                        q = items_cp if mode == "campaign_only" else items_nc
+                    except TelegramTemporaryError as tg_err:
+                        logger.warning(f"Copilot unread section temporary Telegram error: {tg_err}")
+                        tg_temp_err = True
+                if tg_temp_err:
+                    text, kb = _render_tg_temp_error_screen()
+                else:
+                    text, kb = render_unread_overview_screen(
+                        q,
+                        filter_mode=mode,
+                        page=0,
+                        skipped_waiting_count=getattr(self.unread_scanner, "last_scan_skipped_waiting", 0),
                     )
-                    self._save_unread_queue(items_nc, mode="non_contacts")
-                    items_cp = [x for x in items_nc if x.get("source_tag") == "campaign"]
-                    self._save_unread_queue(items_cp, mode="campaign_only")
-                    q = items_cp if mode == "campaign_only" else items_nc
-            text, kb = render_unread_overview_screen(
-                q,
-                filter_mode=mode,
-                page=0,
-                skipped_waiting_count=getattr(self.unread_scanner, "last_scan_skipped_waiting", 0),
-            )
         elif section == "inbox":
             text, kb = render_inbox_screen(self.learner.get_pending_cards(limit=8))
         elif section == "queue":
@@ -2456,19 +2501,23 @@ class SalesCopilotEngine:
                 else:
                     if bot_msg_id:
                         await self.control_bot.edit_message_text(bot_msg_id, "🔍 جارٍ فحص كل الرسائل غير المقروءة (0 توكنز — يستبعد أصحابك 100%)...", chat_id=chat_id)
-                    items_nc = await self.unread_scanner.scan_unread_leads(
-                        self.user_client, self._conn(), filter_mode="non_contacts"
-                    )
-                    self._save_unread_queue(items_nc, mode="non_contacts")
-                    items_cp = [x for x in items_nc if x.get("source_tag") == "campaign"]
-                    self._save_unread_queue(items_cp, mode="campaign_only")
-                    active_list = items_cp if mode == "campaign_only" else items_nc
-                    t, kb = render_unread_overview_screen(
-                        active_list,
-                        filter_mode=mode,
-                        page=0,
-                        skipped_waiting_count=getattr(self.unread_scanner, "last_scan_skipped_waiting", 0),
-                    )
+                    try:
+                        items_nc = await self.unread_scanner.scan_unread_leads(
+                            self.user_client, self._conn(), filter_mode="non_contacts"
+                        )
+                        self._save_unread_queue(items_nc, mode="non_contacts")
+                        items_cp = [x for x in items_nc if x.get("source_tag") == "campaign"]
+                        self._save_unread_queue(items_cp, mode="campaign_only")
+                        active_list = items_cp if mode == "campaign_only" else items_nc
+                        t, kb = render_unread_overview_screen(
+                            active_list,
+                            filter_mode=mode,
+                            page=0,
+                            skipped_waiting_count=getattr(self.unread_scanner, "last_scan_skipped_waiting", 0),
+                        )
+                    except TelegramTemporaryError as tg_err:
+                        logger.warning(f"Copilot unread rescan temporary Telegram error: {tg_err}")
+                        t, kb = _render_tg_temp_error_screen()
                 if bot_msg_id:
                     await self.control_bot.edit_message_text(bot_msg_id, t, reply_markup=kb, chat_id=chat_id)
                 else:
@@ -2619,7 +2668,7 @@ class SalesCopilotEngine:
             elif sub == "reload":
                 info = self.config_store.reload()
                 await self.control_bot.send_message(
-                    f"🔄 <b>تم تحديث القوالب والأسلوب!</b>\n<code>{esc(info)}</code>",
+                    f"🔄 <b>تم تحديث القوالب والأسلوب!</b>\n{format_reload_info_ar(info)}",
                     chat_id=chat_id,
                 )
             return
@@ -3149,7 +3198,7 @@ class SalesCopilotEngine:
             return None
         if cmd == "/reload_playbook":
             info = self.config_store.reload()
-            return f"🔄 تم تحديث القوالب: <code>{esc(info)}</code>"
+            return f"🔄 <b>تم تحديث القوالب والأسلوب!</b>\n{format_reload_info_ar(info)}"
         if cmd == "/distill":
             rep = self.learner.generate_distillation_report(limit=30)
             return f"<b>🧠 تقرير التحليل</b>\n<pre>{esc(rep, 3400)}</pre>"

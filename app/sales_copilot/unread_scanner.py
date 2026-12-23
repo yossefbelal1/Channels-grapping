@@ -10,12 +10,30 @@ Strictly read-only Unread / Unreplied Business Chat Scanner.
 - Fetches strictly last 5 messages + pinned message lazily when Tamer opens 1 specific lead.
 """
 
+import asyncio
 import datetime
 import logging
 from typing import Any, Dict, List, Optional, Set, Tuple
 from psycopg2.extras import RealDictCursor
 
 logger = logging.getLogger(__name__)
+
+
+class TelegramTemporaryError(RuntimeError):
+    """Raised when Telegram transiently fails GetDialogsRequest (e.g. RpcCallFailError / Telethon ValueError)."""
+
+
+def is_transient_telegram_error(exc: Exception) -> bool:
+    """Detect transient Telegram RPC failures including Telethon's raw ValueError('Request was unsuccessful ...')."""
+    cls_name = exc.__class__.__name__.lower()
+    msg = str(exc or "").lower()
+    if any(k in cls_name for k in ("rpccallfail", "servererror", "timedout", "floodwait")):
+        return True
+    if isinstance(exc, ValueError) and "request was unsuccessful" in msg:
+        return True
+    if "telegram is having internal issues" in msg:
+        return True
+    return False
 
 
 def classify_dialog_turn_mode(
@@ -343,16 +361,38 @@ class UnreadLeadScanner:
 
         # Use iter_dialogs(archived=False) when available (real Telethon paginates ALL dialogs!).
         # Fallback to get_dialogs() for simple unit test fakes.
+        # Guard against transient Telethon ValueError('Request was unsuccessful N time(s)') / RpcCallFailError.
         dialogs: List[Any] = []
-        if hasattr(user_client, "iter_dialogs"):
+        last_tg_err: Optional[Exception] = None
+        for attempt in range(2):
+            dialogs = []
             try:
-                async for dlg in user_client.iter_dialogs(limit=limit_dialogs, archived=False):
-                    dialogs.append(dlg)
-            except TypeError:
-                async for dlg in user_client.iter_dialogs(limit=limit_dialogs):
-                    dialogs.append(dlg)
-        else:
-            dialogs = await user_client.get_dialogs(limit=limit_dialogs or 500)
+                if hasattr(user_client, "iter_dialogs"):
+                    try:
+                        async for dlg in user_client.iter_dialogs(limit=limit_dialogs, archived=False):
+                            dialogs.append(dlg)
+                    except TypeError:
+                        dialogs = []
+                        async for dlg in user_client.iter_dialogs(limit=limit_dialogs):
+                            dialogs.append(dlg)
+                else:
+                    dialogs = await user_client.get_dialogs(limit=limit_dialogs or 500)
+                last_tg_err = None
+                break
+            except Exception as exc:
+                if not is_transient_telegram_error(exc):
+                    raise
+                last_tg_err = exc
+                logger.warning(
+                    f"UnreadLeadScanner: transient Telegram error on GetDialogs "
+                    f"(attempt {attempt + 1}/2): {type(exc).__name__}: {exc}"
+                )
+                if attempt == 0:
+                    await asyncio.sleep(2.0)
+        if last_tg_err is not None:
+            raise TelegramTemporaryError(
+                "تيليجرام يواجه بطئاً مؤقتاً الآن (GetDialogsRequest). جرّب إعادة الفحص بعد ثوانٍ."
+            ) from last_tg_err
 
         results: List[Dict[str, Any]] = []
         seen_ids: Set[int] = set()

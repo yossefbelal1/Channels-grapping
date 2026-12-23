@@ -3750,8 +3750,15 @@ class LeadValidator:
         while not self.shutdown_event.is_set():
             try:
                 logging.info("Auto Dialog Scanner: Starting scan of Tamer Ads account dialogs (including archive)...")
-                # Fetch active dialogs
-                dialogs_active = await self.user_client.get_dialogs(limit=None)
+                # Fetch active dialogs (guard transient Telethon RpcCallFailError / ValueError)
+                try:
+                    dialogs_active = await self.user_client.get_dialogs(limit=None)
+                except ValueError as dg_val_err:
+                    if "request was unsuccessful" in str(dg_val_err).lower():
+                        logging.warning(f"Auto Dialog Scanner: Transient Telegram GetDialogs failure ({dg_val_err}). Skipping this cycle.")
+                        await asyncio.sleep(60)
+                        continue
+                    raise
                 
                 # Fetch archived dialogs (folder=1 is Telegram's archive folder)
                 dialogs_archived = []

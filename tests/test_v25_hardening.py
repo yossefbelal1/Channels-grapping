@@ -1355,6 +1355,82 @@ class TestV25Hardening(unittest.IsolatedAsyncioTestCase):
         self.assertIn("زيادة أعضاء ولا مشاهدات وتفاعل", sys_ch)
         self.assertIn("ممنوع تسأل «تحب نبدأ بأي باقة؟»", sys_ch)
 
+    def test_unread_scanner_handles_telethon_value_error_and_reload_formatting(self):
+        from app.sales_copilot.unread_scanner import TelegramTemporaryError, UnreadLeadScanner, is_transient_telegram_error
+        from app.sales_copilot.copilot_engine import format_reload_info_ar
+        from app.sales_copilot.control_bot import CopilotControlBot
+
+        self.assertTrue(is_transient_telegram_error(ValueError("Request was unsuccessful 6 time(s)")))
+        self.assertFalse(is_transient_telegram_error(ValueError("invalid literal for int()")))
+
+        class FlakyClient:
+            def __init__(self, fail_times):
+                self.fail_times = fail_times
+                self.calls = 0
+
+            async def iter_dialogs(self, limit=None, archived=False):
+                self.calls += 1
+                if self.calls <= self.fail_times:
+                    raise ValueError("Request was unsuccessful 6 time(s)")
+                if False:
+                    yield None
+
+        async def _run():
+            scanner = UnreadLeadScanner()
+            fake_conn = MagicMock()
+            cur = MagicMock()
+            cur.fetchall.return_value = []
+            fake_conn.cursor.return_value.__enter__.return_value = cur
+
+            # Succeeds on 2nd attempt after transient ValueError
+            c1 = FlakyClient(fail_times=1)
+            with patch("app.sales_copilot.unread_scanner.asyncio.sleep", new=AsyncMock()):
+                res = await scanner.scan_unread_leads(c1, fake_conn)
+            self.assertEqual(res, [])
+            self.assertEqual(c1.calls, 2)
+
+            # Fails both attempts -> raises typed TelegramTemporaryError (NOT raw ValueError)
+            c2 = FlakyClient(fail_times=5)
+            with patch("app.sales_copilot.unread_scanner.asyncio.sleep", new=AsyncMock()):
+                with self.assertRaises(TelegramTemporaryError):
+                    await scanner.scan_unread_leads(c2, fake_conn)
+
+            # Engine _show_section("unread") renders friendly Arabic screen instead of crashing
+            eng = SalesCopilotEngine(user_client=c2, redis_conn=None, db_conn=fake_conn)
+            eng.unread_scanner = scanner
+            eng.control_bot = MagicMock()
+            eng.control_bot.edit_message_text = AsyncMock()
+            eng._load_unread_queue = MagicMock(return_value=[])
+            with patch("app.sales_copilot.unread_scanner.asyncio.sleep", new=AsyncMock()):
+                await eng._show_section(378431580, "unread", edit_msg_id=123)
+            shown = eng.control_bot.edit_message_text.call_args[0][1]
+            self.assertIn("بطئاً مؤقتاً", shown)
+            self.assertNotIn("ValueError", shown)
+
+        asyncio.run(_run())
+
+        # Reload summary renders clean Arabic lines (no raw dict braces)
+        formatted = format_reload_info_ar({
+            "playbook_version": "2.8",
+            "templates_count": 3,
+            "golden_count": 12,
+            "skill_chars": 700,
+            "matrix_chars": 600,
+            "fingerprint_chars": 250,
+            "anti_patterns_chars": 180,
+        })
+        self.assertNotIn("{", formatted)
+        self.assertIn("نسخة Playbook", formatted)
+        self.assertIn("2.8", formatted)
+
+        # Control bot error context includes callback/chat/update_id
+        ctx = CopilotControlBot._describe_update_context({
+            "update_id": 999,
+            "callback_query": {"data": "sc:nav:unread", "from": {"id": 5626871252}},
+        })
+        self.assertIn("callback=sc:nav:unread", ctx)
+        self.assertIn("5626871252", ctx)
+
 
 if __name__ == "__main__":
     unittest.main()

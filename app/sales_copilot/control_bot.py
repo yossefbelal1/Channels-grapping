@@ -296,6 +296,26 @@ class CopilotControlBot:
         except Exception as exc:
             logger.debug(f"CopilotControlBot setMyCommands skipped: {exc}")
 
+    @staticmethod
+    def _describe_update_context(update: Dict[str, Any]) -> str:
+        """Return compact handler/callback context for fast error debugging."""
+        if not isinstance(update, dict):
+            return "invalid_update"
+        upd_id = update.get("update_id")
+        if "callback_query" in update:
+            cq = update.get("callback_query") or {}
+            data = str(cq.get("data", ""))[:64]
+            uid = (cq.get("from") or {}).get("id")
+            return f"update_id={upd_id} callback={data} user={uid}"
+        msg = update.get("message") or {}
+        if msg:
+            chat_id = (msg.get("chat") or {}).get("id")
+            text = str(msg.get("text", "") or "").strip()
+            if text.startswith("/"):
+                return f"update_id={upd_id} cmd={text.split()[0][:32]} chat={chat_id}"
+            return f"update_id={upd_id} msg_len={len(text)} chat={chat_id}"
+        return f"update_id={upd_id} keys={list(update.keys())}"
+
     async def run_polling_loop(self, shutdown_event: asyncio.Event) -> None:
         if not self.is_configured:
             logger.info("CopilotControlBot: COPILOT_BOT_TOKEN or owner IDs not set; polling dormant.")
@@ -323,7 +343,11 @@ class CopilotControlBot:
                             try:
                                 await self.handle_update(upd)
                             except Exception as u_err:
-                                logger.error(f"CopilotControlBot update error: {u_err}", exc_info=True)
+                                upd_ctx = self._describe_update_context(upd)
+                                logger.error(
+                                    f"CopilotControlBot update error [{upd_ctx}]: {type(u_err).__name__}: {u_err}",
+                                    exc_info=True,
+                                )
                                 err_chat_id = self._extract_authorized_chat_id(upd)
                                 if err_chat_id:
                                     self.set_chat_state(err_chat_id, None)
