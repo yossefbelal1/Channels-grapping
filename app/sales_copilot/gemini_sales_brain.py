@@ -6,6 +6,7 @@ and graceful zero-token fallback.
 """
 
 import asyncio
+import contextvars
 import datetime
 import json
 import logging
@@ -56,11 +57,60 @@ _ALLOWED_STAGES = {
 DEFAULT_PRIMARY_MODEL = "gemini-3.5-flash-lite"
 DEFAULT_FALLBACK_MODEL = "gemini-3.6-flash"
 DEFAULT_COACH_MODEL = "gemini-3.8-flash"
+DEFAULT_COACH_MODELS = ("gemini-3.8-flash", "gemini-3.5-flash-lite")
+DEFAULT_COACH_TIMEOUT_SEC = 8.0
 COPILOT_MODEL_REDIS_KEY = "copilot:model"
+MODEL_CB_PREFIX = "copilot:model_cb:"
+CB_TTL_TIMEOUT_OR_5XX = 300
+CB_TTL_RATE_LIMIT = 900
+CB_TTL_NOT_FOUND = 86400
+_HTTP_TIMEOUT_OVERRIDE_SEC: contextvars.ContextVar[Optional[float]] = contextvars.ContextVar(
+    "_HTTP_TIMEOUT_OVERRIDE_SEC", default=None
+)
 SELECTABLE_MODELS = ("gemini-3.5-flash-lite", "gemini-3.6-flash", "gemini-3.8-flash")
 _DEPRECATED_MODEL_MAP = {
     "gemini-3.5-flash": "gemini-3.6-flash",
 }
+
+
+def classify_model_cb_ttl(exc: Exception) -> Optional[int]:
+    """Map Gemini API error types/codes to Redis circuit-breaker cooldown TTL in seconds."""
+    cls_name = exc.__class__.__name__.lower()
+    msg = str(exc or "").lower()
+    if any(k in msg for k in ("404", "not_found", "not found", "unsupported model", "no longer available")):
+        return CB_TTL_NOT_FOUND
+    if any(k in msg for k in ("429", "resource_exhausted", "quota", "rate limit", "too many requests")):
+        return CB_TTL_RATE_LIMIT
+    if (
+        isinstance(exc, (TimeoutError, asyncio.TimeoutError))
+        or any(k in cls_name for k in ("timeout", "servererror"))
+        or any(k in msg for k in ("500", "502", "503", "504", "unavailable", "deadline", "internal error"))
+    ):
+        return CB_TTL_TIMEOUT_OR_5XX
+    return None
+
+
+def get_coach_model_chain() -> List[str]:
+    """Resolve ordered Coach model chain from COPILOT_COACH_MODELS (or legacy COPILOT_COACH_MODEL)."""
+    chain: List[str] = []
+    raw_list = os.getenv("COPILOT_COACH_MODELS", "").strip()
+    if raw_list:
+        for part in raw_list.split(","):
+            m = _DEPRECATED_MODEL_MAP.get(part.strip(), part.strip())
+            if m and m not in chain:
+                chain.append(m)
+    else:
+        legacy = os.getenv("COPILOT_COACH_MODEL", "").strip()
+        if legacy:
+            m = _DEPRECATED_MODEL_MAP.get(legacy, legacy)
+            chain.append(m)
+            if DEFAULT_PRIMARY_MODEL not in chain:
+                chain.append(DEFAULT_PRIMARY_MODEL)
+        else:
+            chain.extend(DEFAULT_COACH_MODELS)
+    if not chain:
+        chain.extend(DEFAULT_COACH_MODELS)
+    return chain
 
 # Paid Gemini pricing per 1M tokens (input, cached_input, output).
 # Override anytime via COPILOT_PRICING_JSON env var (e.g. for Jan 1, 2027 rate updates).
@@ -459,6 +509,70 @@ class GeminiSalesBrain:
             except Exception:
                 pass
         return clean
+
+    # ── Redis-Backed Per-Model Circuit Breaker (Fail-Open) ────────────────────
+
+    def is_model_tripped(self, model_name: str) -> Tuple[bool, int]:
+        """Return (is_tripped, ttl_remaining_sec). Fail-open if Redis is unavailable."""
+        if self.redis_conn is None or not model_name:
+            return (False, 0)
+        key = f"{MODEL_CB_PREFIX}{model_name}"
+        try:
+            exists = self.redis_conn.get(key)
+            if not exists:
+                return (False, 0)
+            ttl = 0
+            try:
+                raw_ttl = self.redis_conn.ttl(key)
+                ttl = int(raw_ttl) if raw_ttl is not None else 0
+            except Exception:
+                ttl = 0
+            return (True, max(0, ttl))
+        except Exception as exc:
+            logger.debug(f"ModelCB: Redis read failed for {model_name} (fail-open): {exc}")
+            return (False, 0)
+
+    def trip_model_cb(self, model_name: str, exc: Exception) -> Optional[int]:
+        """Trip Redis cooldown key with error-specific TTL. Returns TTL set or None."""
+        ttl = classify_model_cb_ttl(exc)
+        if ttl is None or not model_name:
+            return None
+        key = f"{MODEL_CB_PREFIX}{model_name}"
+        if self.redis_conn is not None:
+            try:
+                self.redis_conn.set(key, f"{type(exc).__name__}", ex=ttl)
+                logger.warning(f"ModelCB: tripped '{model_name}' for {ttl}s ({type(exc).__name__}).")
+            except Exception as r_exc:
+                logger.debug(f"ModelCB: Redis write failed for {model_name} (ignored): {r_exc}")
+        return ttl
+
+    def select_healthy_chain(self, ordered_models: List[str]) -> Tuple[List[str], bool]:
+        """
+        Filter out models currently in Redis cooldown (0ms skip).
+        If ALL models are tripped, bypass the breaker and return the fastest fallback
+        so the bot never dead-ends.
+        Returns (models_to_try, all_tripped_override).
+        """
+        healthy: List[str] = []
+        for m in ordered_models:
+            tripped, rem_ttl = self.is_model_tripped(m)
+            if tripped:
+                logger.info(f"ModelCB: skipping '{m}' (cooldown active, ttl={rem_ttl}s).")
+                continue
+            healthy.append(m)
+        if healthy:
+            return (healthy, False)
+        if not ordered_models:
+            return ([], True)
+        # All tripped: prefer fastest fallback (flash-lite / last entry) first, then rest
+        fallback_first = (
+            DEFAULT_PRIMARY_MODEL
+            if DEFAULT_PRIMARY_MODEL in ordered_models
+            else ordered_models[-1]
+        )
+        bypass = [fallback_first] + [m for m in ordered_models if m != fallback_first]
+        logger.warning(f"ModelCB: ALL models tripped {ordered_models}; bypassing breaker -> trying {bypass[0]} first.")
+        return (bypass, True)
 
     def build_multiturn_payload(
         self,
@@ -1109,13 +1223,13 @@ class GeminiSalesBrain:
             f"=== القواعد النشطة في قاعدة البيانات حالياً ===\n{rules_block}"
         )
 
-        primary_coach = os.getenv("COPILOT_COACH_MODEL", "").strip() or DEFAULT_COACH_MODEL
-        candidates = [primary_coach]
-        if DEFAULT_PRIMARY_MODEL not in candidates:
-            candidates.append(DEFAULT_PRIMARY_MODEL)
+        ordered_chain = get_coach_model_chain()
+        candidates, _ = self.select_healthy_chain(ordered_chain)
+        coach_timeout = max(2.0, float(os.getenv("COPILOT_COACH_TIMEOUT_SEC", str(DEFAULT_COACH_TIMEOUT_SEC))))
 
         last_exc: Optional[Exception] = None
         for model_name in candidates:
+            tok = _HTTP_TIMEOUT_OVERRIDE_SEC.set(coach_timeout)
             try:
                 parsed, in_t, c_t, out_t = await asyncio.wait_for(
                     self._call_gemini(
@@ -1125,7 +1239,7 @@ class GeminiSalesBrain:
                         thinking_level="low",
                         model_name=model_name,
                     ),
-                    timeout=20.0,
+                    timeout=coach_timeout + 1.5,
                 )
                 scope = str(parsed.get("scope") or "both").strip().lower()
                 if scope not in ("this_chat_only", "global_rule", "both"):
@@ -1158,7 +1272,10 @@ class GeminiSalesBrain:
                 )
             except Exception as exc:
                 last_exc = exc
+                self.trip_model_cb(model_name, exc)
                 logger.warning(f"CoachDistiller: {model_name} failed ({type(exc).__name__}: {exc})")
+            finally:
+                _HTTP_TIMEOUT_OVERRIDE_SEC.reset(tok)
 
         logger.warning(f"CoachDistiller: all models failed ({last_exc}); refusing to save raw feedback globally.")
         return CoachDistillResult(
@@ -1179,11 +1296,12 @@ class GeminiSalesBrain:
         thinking_level: str,
     ) -> Tuple[Dict[str, Any], int, int, int, str]:
         """Cheap Flash-only resilient cascade with per-model timeout guard."""
-        candidates: List[str] = []
+        raw_candidates: List[str] = []
         for m in [self.get_active_model(), DEFAULT_PRIMARY_MODEL, self.fallback_model] + list(self.extra_fallbacks):
             clean_m = _DEPRECATED_MODEL_MAP.get(m, m)
-            if clean_m and clean_m not in candidates:
-                candidates.append(clean_m)
+            if clean_m and clean_m not in raw_candidates:
+                raw_candidates.append(clean_m)
+        candidates, _ = self.select_healthy_chain(raw_candidates)
 
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self.total_timeout_sec
@@ -1194,6 +1312,8 @@ class GeminiSalesBrain:
                 remaining = deadline - loop.time()
                 if remaining <= 0.2:
                     raise asyncio.TimeoutError(f"Total fallback timeout ({self.total_timeout_sec}s) exceeded")
+                per_call_timeout = min(self.per_model_timeout_sec, remaining)
+                tok = _HTTP_TIMEOUT_OVERRIDE_SEC.set(per_call_timeout)
                 try:
                     parsed, in_t, c_t, out_t = await asyncio.wait_for(
                         self._call_gemini(
@@ -1203,7 +1323,7 @@ class GeminiSalesBrain:
                             thinking_level=thinking_level,
                             model_name=model_name,
                         ),
-                        timeout=min(self.per_model_timeout_sec, remaining),
+                        timeout=per_call_timeout,
                     )
                     return parsed, in_t, c_t, out_t, model_name
                 except Exception as exc:
@@ -1216,6 +1336,7 @@ class GeminiSalesBrain:
                         )
                         await asyncio.sleep(self.primary_retry_backoff_sec)
                         continue
+                    self.trip_model_cb(model_name, exc)
                     if idx + 1 < len(candidates) and (deadline - loop.time()) > 0.5:
                         logger.warning(
                             f"GeminiSalesBrain: {model_name} failed ({type(exc).__name__}); "
@@ -1223,6 +1344,8 @@ class GeminiSalesBrain:
                         )
                         await asyncio.sleep(0.3)
                     break
+                finally:
+                    _HTTP_TIMEOUT_OVERRIDE_SEC.reset(tok)
         raise last_exc or RuntimeError("All Gemini models failed")
 
     async def _call_gemini(
@@ -1237,7 +1360,21 @@ class GeminiSalesBrain:
         from google.genai import types
 
         target_model = model_name or self.model
-        client = genai.Client(api_key=api_key)
+        eff_timeout_sec = _HTTP_TIMEOUT_OVERRIDE_SEC.get() or self.per_model_timeout_sec
+        timeout_ms = max(1000, int(round(float(eff_timeout_sec) * 1000)))
+        client_kwargs: Dict[str, Any] = {"api_key": api_key}
+        try:
+            retry_opts = types.HttpRetryOptions(attempts=1) if hasattr(types, "HttpRetryOptions") else None
+            http_kw: Dict[str, Any] = {"timeout": timeout_ms}
+            if retry_opts is not None:
+                http_kw["retry_options"] = retry_opts
+            client_kwargs["http_options"] = types.HttpOptions(**http_kw)
+        except Exception:
+            try:
+                client_kwargs["http_options"] = types.HttpOptions(timeout=timeout_ms)
+            except Exception:
+                pass
+        client = genai.Client(**client_kwargs)
         cfg_kwargs: Dict[str, Any] = {
             "system_instruction": system_instruction,
             "response_mime_type": "application/json",

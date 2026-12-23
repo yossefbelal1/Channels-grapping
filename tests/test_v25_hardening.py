@@ -1539,6 +1539,106 @@ class TestV25Hardening(unittest.IsolatedAsyncioTestCase):
 
         asyncio.run(_run_pipeline())
 
+    def test_redis_model_circuit_breaker_and_coach_chain(self):
+        from app.sales_copilot.gemini_sales_brain import (
+            CB_TTL_NOT_FOUND,
+            CB_TTL_RATE_LIMIT,
+            CB_TTL_TIMEOUT_OR_5XX,
+            MODEL_CB_PREFIX,
+            classify_model_cb_ttl,
+            get_coach_model_chain,
+        )
+
+        # 1. Smart error-specific TTL classification
+        self.assertEqual(classify_model_cb_ttl(asyncio.TimeoutError("deadline")), CB_TTL_TIMEOUT_OR_5XX)
+        self.assertEqual(classify_model_cb_ttl(RuntimeError("503 UNAVAILABLE")), CB_TTL_TIMEOUT_OR_5XX)
+        self.assertEqual(classify_model_cb_ttl(RuntimeError("500 internal error")), CB_TTL_TIMEOUT_OR_5XX)
+        self.assertEqual(classify_model_cb_ttl(RuntimeError("502 Bad Gateway")), CB_TTL_TIMEOUT_OR_5XX)
+        self.assertEqual(classify_model_cb_ttl(RuntimeError("504 Gateway Timeout")), CB_TTL_TIMEOUT_OR_5XX)
+        self.assertEqual(classify_model_cb_ttl(RuntimeError("429 RESOURCE_EXHAUSTED quota")), CB_TTL_RATE_LIMIT)
+        self.assertEqual(classify_model_cb_ttl(RuntimeError("404 NOT_FOUND model")), CB_TTL_NOT_FOUND)
+        self.assertIsNone(classify_model_cb_ttl(ValueError("bad json")))
+
+        # 2. Ordered model chain config (COPILOT_COACH_MODELS + backward compat COPILOT_COACH_MODEL)
+        with patch.dict(os.environ, {"COPILOT_COACH_MODELS": "gemini-3.8-flash, gemini-3.6-flash, gemini-3.5-flash-lite"}):
+            self.assertEqual(get_coach_model_chain(), ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite"])
+        with patch.dict(os.environ, {"COPILOT_COACH_MODELS": "", "COPILOT_COACH_MODEL": "gemini-3.8-flash"}):
+            self.assertEqual(get_coach_model_chain(), ["gemini-3.8-flash", "gemini-3.5-flash-lite"])
+
+        # 3. Full CB lifecycle with fake TTL Redis
+        class FakeTTLRedis:
+            def __init__(self):
+                self.data = {}
+                self.ttls = {}
+
+            def get(self, k):
+                return self.data.get(k)
+
+            def set(self, k, v, ex=None):
+                self.data[k] = v
+                self.ttls[k] = int(ex) if ex is not None else -1
+                return True
+
+            def ttl(self, k):
+                return self.ttls.get(k, -2)
+
+        async def _run():
+            fake_r = FakeTTLRedis()
+            brain = GeminiSalesBrain(config_store=CopilotConfigStore(), redis_conn=fake_r)
+            calls = []
+
+            async def _fake_call(api_key, system_instruction, user_prompt, thinking_level, model_name=None):
+                calls.append(model_name)
+                if model_name == "gemini-3.8-flash":
+                    raise RuntimeError("503 UNAVAILABLE")
+                return (
+                    {
+                        "owner_ack": "فهمتك",
+                        "scope": "both",
+                        "distilled_rule": "ممنوع الأعذار الشخصية.",
+                        "deactivate_rule_ids": [],
+                        "rewrite_directive": "اعتذر باحترافية.",
+                    },
+                    100, 0, 80,
+                )
+
+            brain._call_gemini = _fake_call
+
+            with patch.dict(os.environ, {"GEMINI_API_KEY": "fake-key", "COPILOT_COACH_MODELS": "gemini-3.8-flash,gemini-3.5-flash-lite"}):
+                # Call #1: primary fails 503 -> trips Redis CB with 300s TTL -> falls back immediately to flash-lite
+                r1 = await brain.distill_coaching_feedback("ملاحظة", "عميل", "مسودة", "سياق", [])
+                self.assertEqual(calls, ["gemini-3.8-flash", "gemini-3.5-flash-lite"])
+                self.assertEqual(r1.model_used, "gemini-3.5-flash-lite")
+                self.assertEqual(fake_r.ttls.get(f"{MODEL_CB_PREFIX}gemini-3.8-flash"), 300)
+
+                # Call #2 while cooldown active: skips primary in 0ms (NOT called!) -> straight to secondary
+                calls.clear()
+                r2 = await brain.distill_coaching_feedback("ملاحظة", "عميل", "مسودة", "سياق", [])
+                self.assertEqual(calls, ["gemini-3.5-flash-lite"])
+                self.assertEqual(r2.model_used, "gemini-3.5-flash-lite")
+
+                # When ALL models are tripped -> bypasses breaker and tries fastest fallback (never deadlocks)
+                fake_r.set(f"{MODEL_CB_PREFIX}gemini-3.5-flash-lite", "RateLimit", ex=900)
+                calls.clear()
+                r3 = await brain.distill_coaching_feedback("ملاحظة", "عميل", "مسودة", "سياق", [])
+                self.assertEqual(calls, ["gemini-3.5-flash-lite"])
+                self.assertEqual(r3.model_used, "gemini-3.5-flash-lite")
+
+                # Once cooldown expires -> primary is automatically probed again
+                fake_r.data.clear()
+                fake_r.ttls.clear()
+                calls.clear()
+                await brain.distill_coaching_feedback("ملاحظة", "عميل", "مسودة", "سياق", [])
+                self.assertEqual(calls[0], "gemini-3.8-flash")
+
+                # 429 trips 900s, 404 trips 86400s
+                self.assertEqual(brain.trip_model_cb("m429", RuntimeError("429 quota exceeded")), 900)
+                self.assertEqual(fake_r.ttls.get(f"{MODEL_CB_PREFIX}m429"), 900)
+                self.assertEqual(brain.trip_model_cb("m404", RuntimeError("404 NOT_FOUND")), 86400)
+                self.assertEqual(fake_r.ttls.get(f"{MODEL_CB_PREFIX}m404"), 86400)
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()
