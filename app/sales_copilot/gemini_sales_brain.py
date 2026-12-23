@@ -383,6 +383,40 @@ class CoachDistillResult:
 
 
 @dataclass
+class ManualChatStudyResult:
+    target_label: str
+    chat_summary_ar: str
+    why_owner_replied_ar: str
+    style_signals_ar: str
+    golden_examples: List[Dict[str, str]] = field(default_factory=list)
+    proposed_rule: Optional[str] = None
+    deactivate_rule_ids: List[int] = field(default_factory=list)
+    pii_or_oneoff_warning: Optional[str] = None
+    model_used: str = ""
+    input_tokens: int = 0
+    output_tokens: int = 0
+    estimated_cost_usd: float = 0.0
+    used_fallback: bool = False
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "target_label": self.target_label,
+            "chat_summary_ar": self.chat_summary_ar,
+            "why_owner_replied_ar": self.why_owner_replied_ar,
+            "style_signals_ar": self.style_signals_ar,
+            "golden_examples": list(self.golden_examples),
+            "proposed_rule": self.proposed_rule,
+            "deactivate_rule_ids": list(self.deactivate_rule_ids),
+            "pii_or_oneoff_warning": self.pii_or_oneoff_warning,
+            "model_used": self.model_used,
+            "input_tokens": int(self.input_tokens),
+            "output_tokens": int(self.output_tokens),
+            "estimated_cost_usd": float(self.estimated_cost_usd),
+            "used_fallback": bool(self.used_fallback),
+        }
+
+
+@dataclass
 class BrainOutput:
     detected_intent: str
     suggested_stage: str
@@ -1574,6 +1608,186 @@ class GeminiSalesBrain:
             deactivate_rule_ids=[],
             rewrite_directive="أعد صياغة الرد بشكل احترافي ومهني وهادئ يناسب رسالة العميل الحالية بدون أي تبريرات شخصية أو مبالغة.",
             model_used="coach_fallback",
+            used_fallback=True,
+        )
+
+    async def study_manual_chat_turns(
+        self,
+        target_label: str,
+        turns: List[Dict[str, Any]],
+        active_rules: List[Dict[str, Any]],
+        owner_correction: Optional[str] = None,
+        lead_meta: Optional[Dict[str, Any]] = None,
+    ) -> ManualChatStudyResult:
+        """
+        AI Sales Agent Apprenticeship Analyzer:
+        Reads a chronological manual chat transcript and explains WHY the owner replied that way,
+        extracts concrete style signals, 1-3 clean golden examples for `copilot_style_memory`,
+        optional reusable global_rule (+ conflicting deactivate_rule_ids), and personal/one-off warning.
+        Uses the exact same Coach chain, Multi-Key Pool, Split Redis CB, and Budget Guard.
+        """
+        key_pool = get_gemini_api_key_pool()
+        if not key_pool or not turns:
+            return ManualChatStudyResult(
+                target_label=target_label,
+                chat_summary_ar="لا توجد رسائل كافية للتحليل." if not turns else "مفتاح الذكاء غير متاح حالياً.",
+                why_owner_replied_ar="",
+                style_signals_ar="",
+                used_fallback=True,
+            )
+
+        lead_meta = lead_meta or {}
+        lh, lc, ln = lead_meta.get("contact_username"), lead_meta.get("channel_username"), lead_meta.get("lead_name")
+        transcript_lines = []
+        for idx, t in enumerate(turns[-25:], start=1):
+            role = "العميل" if str(t.get("sender_role") or "").lower() == "lead" else "تامر (المالك)"
+            raw_txt = str(t.get("content_text") or t.get("text") or "").strip()
+            if not raw_txt:
+                continue
+            sc_txt, _ = self.scrubber.scrub(raw_txt[:450], lh, lc, ln)
+            b_cnt = int(t.get("bubble_count") or 1)
+            b_note = f" ({b_cnt} رسائل متتالية)" if b_cnt > 1 else ""
+            transcript_lines.append(f"[{idx}] {role}{b_note}: {sc_txt}")
+        transcript_block = "\n".join(transcript_lines)
+
+        valid_ids = set()
+        rules_lines = []
+        for r in (active_rules or [])[:30]:
+            rid = r.get("id")
+            rtxt = str(r.get("text") or "").strip()
+            if rid is None or not rtxt:
+                continue
+            try:
+                rid_int = int(rid)
+            except (TypeError, ValueError):
+                continue
+            valid_ids.add(rid_int)
+            rules_lines.append(f"- #{rid_int} [{r.get('intent', 'GLOBAL_RULE')}]: {rtxt[:200]}")
+        rules_block = "\n".join(rules_lines) if rules_lines else "(لا توجد قواعد محفوظة حالياً)"
+
+        study_sys = (
+            "أنت محلل مبيعات خبير وتلميذ ذكي يدرس محادثة حقيقية رد فيها المالك (تامر) يدوياً على عميل تداول/فوركس في تيليجرام.\n"
+            "مهمتك فهم المنطق البيعي الحقيقي وراء ردود تامر، وليس مجرد تلخيص الكلام.\n"
+            "قواعد صارمة:\n"
+            "- ممنوع حفظ أسماء أشخاص أو أرقام محافظ أو روابط خاصة أو مجاملات شخصية كأمثلة أو قواعد عامة.\n"
+            "- لو الشات شكله شخصي أو مع صديق أو استثناء لمرة واحدة، اكتب تحذيراً واضحاً في pii_or_oneoff_warning وقلل أو ألغِ proposed_rule.\n"
+            "- في golden_examples استخرج من 1 إلى 3 أزواج نظيفة فقط (client_turn -> owner_reply) تستحق فعلاً التقليد في المبيعات.\n"
+            "- proposed_rule تكون null إلا إذا ظهرت قاعدة بيع عامة متكررة تستحق التعميم. لو اقترحت قاعدة وتعارضت مع رقم قاعدة قديمة، ضعه في deactivate_rule_ids.\n"
+            "- لا تذكر كلمة AutoTele أبداً.\n"
+            "أرجع JSON فقط بهذا الشكل الدقيق:\n"
+            '{"chat_summary_ar":str,"why_owner_replied_ar":str,"style_signals_ar":str,'
+            '"golden_examples":[{"client_turn":str,"owner_reply":str,"intent":str,"scenario_note":str}],'
+            '"proposed_rule":str|null,"deactivate_rule_ids":[int],"pii_or_oneoff_warning":str|null}'
+        )
+        correction_block = ""
+        if owner_correction and str(owner_correction).strip():
+            correction_block = (
+                "\n\n<owner_correction>\n"
+                f"تصحيح مباشر من تامر لفهمك السابق (التزم به 100%): {str(owner_correction).strip()[:500]}\n"
+                "</owner_correction>"
+            )
+        study_user = (
+            f"=== المحادثة مع {target_label} ===\n{transcript_block}\n\n"
+            f"=== القواعد النشطة في قاعدة البيانات ===\n{rules_block}"
+            f"{correction_block}"
+        )
+
+        ordered_chain = get_coach_model_chain()
+        pairs, _ = self.select_healthy_pairs(ordered_chain, key_pool)
+        tier, study_thinking = select_thinking_tier(is_coach=True)
+        throttled, _, _ = self.is_budget_throttled()
+        if throttled:
+            study_thinking = "low"
+        study_timeout = get_timeout_for_thinking_level(study_thinking)
+
+        import time as _t_mod
+        skipped_global = set()
+        last_exc: Optional[Exception] = None
+        for model_name, key_fp, active_key in pairs:
+            if model_name in skipped_global:
+                continue
+            tok = _HTTP_TIMEOUT_OVERRIDE_SEC.set(study_timeout)
+            t0 = _t_mod.monotonic()
+            try:
+                parsed, in_t, c_t, out_t = await asyncio.wait_for(
+                    self._call_gemini(
+                        api_key=active_key,
+                        system_instruction=study_sys,
+                        user_prompt=study_user,
+                        thinking_level=study_thinking,
+                        model_name=model_name,
+                    ),
+                    timeout=study_timeout + 1.5,
+                )
+                latency_s = _t_mod.monotonic() - t0
+                est_cost = estimate_cost(model_name, in_t, c_t, out_t)
+                self.record_spend_usd(est_cost)
+                logger.info(
+                    f"ManualChatStudy: TIER={tier} KEY={key_fp} MODEL={model_name} THINKING_LEVEL={study_thinking} "
+                    f"LATENCY={latency_s:.2f}s EST_COST_USD=${est_cost:.6f} (in={in_t}, out={out_t})"
+                )
+
+                clean_examples: List[Dict[str, str]] = []
+                for ex in (parsed.get("golden_examples") or [])[:3]:
+                    if not isinstance(ex, dict):
+                        continue
+                    ct = str(ex.get("client_turn") or "").strip()[:360]
+                    or_ = str(ex.get("owner_reply") or "").strip()[:480]
+                    if ct and or_:
+                        clean_examples.append({
+                            "client_turn": ct,
+                            "owner_reply": or_,
+                            "intent": str(ex.get("intent") or "GENERAL_NEGOTIATION").upper().strip()[:48],
+                            "scenario_note": str(ex.get("scenario_note") or "").strip()[:180],
+                        })
+
+                raw_rule = parsed.get("proposed_rule")
+                prop_rule = str(raw_rule).strip()[:300] if raw_rule and str(raw_rule).strip().lower() != "null" else None
+                clean_ids: List[int] = []
+                for x in (parsed.get("deactivate_rule_ids") or []):
+                    try:
+                        xi = int(x)
+                    except (TypeError, ValueError):
+                        continue
+                    if xi in valid_ids and xi not in clean_ids:
+                        clean_ids.append(xi)
+
+                raw_warn = parsed.get("pii_or_oneoff_warning")
+                warn_txt = str(raw_warn).strip()[:240] if raw_warn and str(raw_warn).strip().lower() != "null" else None
+
+                return ManualChatStudyResult(
+                    target_label=target_label,
+                    chat_summary_ar=str(parsed.get("chat_summary_ar") or "").strip()[:320],
+                    why_owner_replied_ar=str(parsed.get("why_owner_replied_ar") or "").strip()[:650],
+                    style_signals_ar=str(parsed.get("style_signals_ar") or "").strip()[:420],
+                    golden_examples=clean_examples,
+                    proposed_rule=prop_rule,
+                    deactivate_rule_ids=clean_ids,
+                    pii_or_oneoff_warning=warn_txt,
+                    model_used=model_name,
+                    input_tokens=in_t,
+                    output_tokens=out_t,
+                    estimated_cost_usd=est_cost,
+                    used_fallback=False,
+                )
+            except Exception as exc:
+                last_exc = exc
+                cb_scope, _ = classify_model_cb_scope_and_ttl(exc)
+                self.trip_model_cb(model_name, exc, key_fp=key_fp)
+                if cb_scope != "key":
+                    skipped_global.add(model_name)
+                logger.warning(f"ManualChatStudy: ({key_fp}, {model_name}) failed ({type(exc).__name__}: {exc})")
+            finally:
+                _HTTP_TIMEOUT_OVERRIDE_SEC.reset(tok)
+
+        logger.warning(f"ManualChatStudy: all models failed ({last_exc}).")
+        return ManualChatStudyResult(
+            target_label=target_label,
+            chat_summary_ar="تعذر تحليل الشات مؤقتاً بسبب ضغط على موديلات الذكاء.",
+            why_owner_replied_ar="",
+            style_signals_ar="",
+            pii_or_oneoff_warning="لم يتم حفظ أي شيء — جرّب إعادة التحليل بعد قليل.",
+            model_used="study_fallback",
             used_fallback=True,
         )
 

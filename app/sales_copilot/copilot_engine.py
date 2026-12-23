@@ -32,6 +32,7 @@ from app.sales_copilot.bot_ui import (
     render_home_screen,
     render_inbox_screen,
     render_learning_center_screen,
+    render_manual_study_card,
     render_queue_screen,
     render_referral_handoff_card,
     render_settings_screen,
@@ -213,6 +214,9 @@ class SalesCopilotEngine:
         self._unread_fb_idx: Dict[int, int] = {}
         self._pending_captured_edit: Dict[int, Dict[str, Any]] = {}
         self._rule_undo_map: Dict[str, Dict[str, Any]] = {}
+        self._study_cache: Dict[str, Dict[str, Any]] = {}
+        self._manual_nudge_tasks: Dict[int, asyncio.Task] = {}
+        self._manual_nudge_cooldown: Dict[int, float] = {}
 
     def _conn(self):
         if self.db_helper is not None:
@@ -234,6 +238,320 @@ class SalesCopilotEngine:
                     self.redis_conn.expire(key, 86400 * 7)
             except Exception:
                 pass
+
+    # ── AI Sales Agent Apprenticeship (/learn @username + Smart Nudge) ────────
+
+    @staticmethod
+    def merge_raw_messages_into_turns(raw_msgs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Merge consecutive multi-bubble messages from the same sender into clean chronological turns."""
+        turns: List[Dict[str, Any]] = []
+        for rm in raw_msgs or []:
+            txt = str(rm.get("content_text") or rm.get("text") or "").strip()
+            if not txt:
+                continue
+            low = txt.lower()
+            if low in ("[empty]", "[sticker]", "[client sent a sticker]", "[tamer sent a sticker]"):
+                continue
+            role_raw = str(rm.get("sender_role") or rm.get("role") or "lead").lower()
+            norm = "lead" if role_raw in ("lead", "user", "client", "inbound") else "tamer"
+            canonical_role = "lead" if norm == "lead" else "tamer_human"
+            if turns and turns[-1]["_norm"] == norm:
+                turns[-1]["content_text"] += "\n" + txt
+                turns[-1]["bubble_count"] += 1
+            else:
+                turns.append({
+                    "_norm": norm,
+                    "sender_role": canonical_role,
+                    "content_text": txt,
+                    "bubble_count": 1,
+                    "created_at": str(rm.get("created_at") or ""),
+                })
+        return [{k: v for k, v in t.items() if k != "_norm"} for t in turns[-25:]]
+
+    def _stash_study_payload(self, study_key: str, payload: Dict[str, Any]) -> None:
+        self._study_cache[study_key] = payload
+        if self.redis_conn is not None:
+            try:
+                self.redis_conn.set(f"copilot:study:{study_key}", json.dumps(payload, ensure_ascii=False), ex=7200)
+            except Exception:
+                pass
+
+    def _load_study_payload(self, study_key: str) -> Optional[Dict[str, Any]]:
+        if study_key in self._study_cache:
+            return self._study_cache[study_key]
+        if self.redis_conn is not None:
+            try:
+                raw = self.redis_conn.get(f"copilot:study:{study_key}")
+                if raw:
+                    data = json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else raw)
+                    self._study_cache[study_key] = data
+                    return data
+            except Exception:
+                pass
+        return None
+
+    def _drop_study_payload(self, study_key: str) -> None:
+        self._study_cache.pop(study_key, None)
+        if self.redis_conn is not None:
+            try:
+                self.redis_conn.delete(f"copilot:study:{study_key}")
+            except Exception:
+                pass
+
+    def _schedule_manual_study_nudge(self, conv_id: int, label: str, delay_sec: float = 180.0) -> None:
+        """Debounced 3-min quiet-period study nudge (rate-limited 1/2h per chat, NEVER silent-save)."""
+        now = time.time()
+        cd_key = f"copilot:study_nudge_cd:{int(conv_id)}"
+        last_nudge = self._manual_nudge_cooldown.get(int(conv_id), 0.0)
+        if (now - last_nudge) < 7200:
+            return
+        if self.redis_conn is not None:
+            try:
+                if self.redis_conn.get(cd_key):
+                    return
+            except Exception:
+                pass
+
+        old_task = self._manual_nudge_tasks.get(int(conv_id))
+        if old_task and not old_task.done():
+            old_task.cancel()
+
+        async def _delayed_nudge() -> None:
+            try:
+                await asyncio.sleep(delay_sec)
+                if self.shutdown_event is not None and self.shutdown_event.is_set():
+                    return
+                hist = self.get_conversation_history(conv_id, max_messages=10)
+                if not any(str(m.get("sender_role", "")).lower() == "lead" for m in hist):
+                    return
+                self._manual_nudge_cooldown[int(conv_id)] = time.time()
+                if self.redis_conn is not None:
+                    try:
+                        self.redis_conn.set(cd_key, "1", ex=7200)
+                    except Exception:
+                        pass
+                clean_lbl = f"@{str(label).lstrip('@')}" if not str(label).lstrip("@").isdigit() else str(label)
+                await self.control_bot.broadcast_message(
+                    f"🎓 شوفتك رديت بنفسك على <b>{esc(clean_lbl)}</b> — تحب أدرس الشات ده وأتعلم منه؟",
+                    reply_markup={
+                        "inline_keyboard": [[
+                            {"text": "🎓 ادرسه الآن", "callback_data": f"sc:study_conv:{int(conv_id)}"},
+                            {"text": "تجاهل", "callback_data": f"sc:study_nudge_skip:{int(conv_id)}"},
+                        ]]
+                    },
+                    disable_notification=True,
+                )
+            except asyncio.CancelledError:
+                pass
+            except Exception as exc:
+                logger.debug(f"Manual study nudge skipped for conv {conv_id}: {exc}")
+
+        try:
+            self._manual_nudge_tasks[int(conv_id)] = asyncio.create_task(_delayed_nudge())
+        except RuntimeError:
+            pass
+
+    async def study_manual_chat(
+        self,
+        chat_id: int,
+        target: str,
+        conv_id: Optional[int] = None,
+        owner_correction: Optional[str] = None,
+        reuse_study_key: Optional[str] = None,
+    ) -> Optional[str]:
+        """
+        Read last 25 messages of a Telegram chat (read-only), analyze WHY the owner replied that way
+        via Smart Coach, stash result in Redis (TTL 2h) WITHOUT saving anything to memory yet,
+        and send the Human-in-the-Loop Approval Card.
+        """
+        if owner_correction and reuse_study_key:
+            cached = self._load_study_payload(reuse_study_key)
+            if not cached:
+                await self.control_bot.send_message("⚠️ انتهت صلاحية بيانات الدراسة — أعد إرسال /learn @username.", chat_id=chat_id)
+                return None
+            turns = cached.get("turns") or []
+            target_label = str(cached.get("target_label") or target)
+            conv_id = cached.get("conv_id")
+            lead_meta = cached.get("lead_meta") or {}
+        else:
+            raw_target = str(target or "").strip()
+            clean_target = raw_target
+            if "t.me/" in clean_target.lower():
+                clean_target = clean_target.split("t.me/", 1)[1].split("?", 1)[0].strip("/")
+            clean_target = clean_target.lstrip("@")
+            conv = self.get_conversation_by_id(int(conv_id)) if conv_id else None
+            if conv is None and clean_target:
+                conn = self._conn()
+                if conn is not None:
+                    try:
+                        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                            if clean_target.isdigit():
+                                cur.execute("SELECT * FROM lead_conversations WHERE telegram_user_id = %s LIMIT 1;", (int(clean_target),))
+                            else:
+                                cur.execute("SELECT * FROM lead_conversations WHERE LOWER(contact_username) = LOWER(%s) LIMIT 1;", (clean_target,))
+                            row = cur.fetchone()
+                            if row:
+                                conv = dict(row)
+                                conv_id = int(conv["id"])
+                    except Exception:
+                        pass
+
+            target_label = (
+                f"@{conv.get('contact_username')}" if conv and conv.get("contact_username")
+                else (clean_target if clean_target.isdigit() else f"@{clean_target}")
+            )
+            lead_meta = {
+                "contact_username": (conv.get("contact_username") if conv else (None if clean_target.isdigit() else clean_target)),
+                "channel_username": (conv.get("channel_username") if conv else None),
+            }
+
+            raw_msgs: List[Dict[str, Any]] = []
+            if self.user_client is not None and hasattr(self.user_client, "get_entity") and hasattr(self.user_client, "get_messages"):
+                entity_ref: Any = int(conv["telegram_user_id"]) if (conv and conv.get("telegram_user_id")) else (
+                    int(clean_target) if clean_target.isdigit() else clean_target
+                )
+                try:
+                    entity = await self.user_client.get_entity(entity_ref)
+                    if getattr(entity, "broadcast", False) or getattr(entity, "megagroup", False) or getattr(entity, "bot", False):
+                        await self.control_bot.send_message(
+                            f"⚠️ <b>{esc(target_label)}</b> ليست محادثة شخصية مع عميل (قناة/جروب/بوت) — اختر حساب عميل شخصي.",
+                            chat_id=chat_id,
+                        )
+                        return None
+                    if getattr(entity, "username", None):
+                        target_label = f"@{entity.username}"
+                    tg_msgs = await self.user_client.get_messages(entity, limit=25)
+                    for m in reversed(list(tg_msgs or [])):
+                        txt = (getattr(m, "raw_text", None) or getattr(m, "message", None) or "").strip()
+                        if not txt:
+                            continue
+                        raw_msgs.append({
+                            "sender_role": "tamer_human" if bool(getattr(m, "out", False)) else "lead",
+                            "content_text": txt,
+                            "created_at": str(getattr(m, "date", "") or ""),
+                        })
+                except Exception as tg_err:
+                    logger.warning(f"ManualChatStudy: Telethon read failed for {target_label}: {type(tg_err).__name__}: {tg_err}")
+
+            if not raw_msgs and conv_id:
+                raw_msgs = self.get_conversation_history(int(conv_id), max_messages=25)
+
+            turns = self.merge_raw_messages_into_turns(raw_msgs)
+            if not turns:
+                await self.control_bot.send_message(
+                    f"⚠️ لم أجد رسائل كافية لدراسة الشات <b>{esc(target_label)}</b>.",
+                    chat_id=chat_id,
+                )
+                return None
+
+        active_rules = (
+            self.learner.get_active_instructions_detailed(limit=30)
+            if hasattr(self.learner, "get_active_instructions_detailed")
+            else []
+        )
+        await self.control_bot.send_message(
+            f"🔍 جارٍ قراءة وتحليل ردودك في <b>{esc(target_label)}</b> ({len(turns)} دور محادثة)...",
+            chat_id=chat_id,
+        )
+        study_res = await self.brain.study_manual_chat_turns(
+            target_label=target_label,
+            turns=turns,
+            active_rules=active_rules,
+            owner_correction=owner_correction,
+            lead_meta=lead_meta,
+        )
+        study_key = reuse_study_key or f"{int(time.time())}_{abs(hash(target_label)) % 99999}"
+        payload = {
+            "target_label": target_label,
+            "conv_id": conv_id,
+            "turns": turns,
+            "lead_meta": lead_meta,
+            "study": study_res.to_dict(),
+        }
+        self._stash_study_payload(study_key, payload)
+        card_text, card_kb = render_manual_study_card(study_key, payload["study"], target_label)
+        await self.control_bot.send_message(card_text, reply_markup=card_kb, chat_id=chat_id)
+        return study_key
+
+    async def _apply_manual_study_approval(self, chat_id: int, study_key: str, save_rule: bool, bot_msg_id: Optional[int] = None) -> None:
+        payload = self._load_study_payload(study_key)
+        if not payload:
+            await self.control_bot.send_message("⚠️ انتهت صلاحية بطاقة الدراسة (TTL ساعتان) — أعد إرسال /learn @username.", chat_id=chat_id)
+            return
+        study = payload.get("study") or {}
+        target_label = str(payload.get("target_label") or "")
+        examples = study.get("golden_examples") or []
+
+        saved_mem = 0
+        saved_fb = 0
+        for ex in examples[:3]:
+            ct = str(ex.get("client_turn") or "").strip()
+            rep = str(ex.get("owner_reply") or "").strip()
+            intent = str(ex.get("intent") or "GENERAL_NEGOTIATION").upper().strip()
+            note = str(ex.get("scenario_note") or "")
+            if not ct or not rep:
+                continue
+            ok_mem = False
+            try:
+                ok_mem = await self.style_memory.upsert_episode(
+                    client_turn_context=ct,
+                    tamer_reply=rep,
+                    intent_tag=intent,
+                    language=detect_language(ct),
+                    outcome="OWNER_TAUGHT",
+                    why_it_worked=note or str(study.get("why_owner_replied_ar") or "")[:240],
+                    outcome_weight=4.5,
+                    source="manual_learn",
+                )
+            except Exception as exc:
+                logger.warning(f"ManualChatStudy: style_memory upsert failed: {exc}")
+            if ok_mem:
+                saved_mem += 1
+            else:
+                fid = self.learner.add_taught_example(ct, rep, intent=intent)
+                if fid:
+                    saved_fb += 1
+
+        new_rule_id = 0
+        deactivated_ids: List[int] = []
+        prop_rule = str(study.get("proposed_rule") or "").strip()
+        if save_rule and prop_rule:
+            new_rule_id = self.learner.add_gemini_instruction(
+                instruction_text=prop_rule,
+                trigger_context=f"تعلم يدوي من {target_label}",
+                intent="GLOBAL_RULE",
+            )
+            deact_req = study.get("deactivate_rule_ids") or []
+            if deact_req and hasattr(self.learner, "deactivate_instructions"):
+                deactivated_ids = self.learner.deactivate_instructions(deact_req, reason=f"superseded_by:#{new_rule_id}")
+
+        self._drop_study_payload(study_key)
+
+        done_lines = [f"✅ <b>تم حفظ التعلّم من {esc(target_label)}!</b>"]
+        done_lines.append(f"• أمثلة أسلوب محفوظة في الذاكرة (Style-RAG): <b>{saved_mem}</b>" + (f" (+{saved_fb} في السجل الاحتياطي)" if saved_fb else ""))
+        if save_rule and new_rule_id:
+            done_lines.append(f"• قاعدة عامة جديدة (#{new_rule_id}): {esc(prop_rule, 240)}")
+            if deactivated_ids:
+                done_lines.append(f"• تم إيقاف قواعد متعارضة: {'، '.join(f'#{i}' for i in deactivated_ids)}")
+        elif not save_rule and prop_rule:
+            done_lines.append("• تم حفظ أمثلة الأسلوب فقط بدون قاعدة عامة.")
+
+        kb = None
+        if new_rule_id or deactivated_ids:
+            undo_key = f"study_{study_key}"
+            undo_payload = {"new_rule_id": int(new_rule_id), "reactivate_ids": list(deactivated_ids)}
+            self._rule_undo_map[undo_key] = undo_payload
+            if self.redis_conn is not None:
+                try:
+                    self.redis_conn.set(f"copilot:rule_undo:{undo_key}", json.dumps(undo_payload), ex=86400)
+                except Exception:
+                    pass
+            kb = {"inline_keyboard": [[{"text": "↩️ تراجع عن القاعدة", "callback_data": f"sc:rule_undo:{undo_key}"}]]}
+
+        if bot_msg_id:
+            await self.control_bot.edit_message_text(bot_msg_id, "\n".join(done_lines), reply_markup=kb, chat_id=chat_id)
+        else:
+            await self.control_bot.send_message("\n".join(done_lines), reply_markup=kb, chat_id=chat_id)
 
     def _get_card_msgs(self, feedback_id: int, fallback_chat_id: Optional[int] = None, fallback_msg_id: Optional[int] = None) -> Dict[int, int]:
         out: Dict[int, int] = dict(self._card_msgs_mem.get(int(feedback_id), {}))
@@ -545,6 +863,10 @@ class SalesCopilotEngine:
 
     def shutdown(self) -> None:
         self.debouncer.cancel_all()
+        for t in list(self._manual_nudge_tasks.values()):
+            if t and not t.done():
+                t.cancel()
+        self._manual_nudge_tasks.clear()
         if self._outbox_task and not self._outbox_task.done():
             self._outbox_task.cancel()
         if self._scan_trigger_task and not self._scan_trigger_task.done():
@@ -1166,11 +1488,15 @@ class SalesCopilotEngine:
                     f"✋ تم اكتشاف رد يدوي منك للعميل <b>{label}</b> — تم إيقاف المساعد مؤقتاً.{q_note}",
                     reply_markup={
                         "inline_keyboard": [
-                            [{"text": "▶️ إعادة تفعيل المساعد", "callback_data": f"sc:resume:{conv_id}"}]
+                            [{"text": "▶️ إعادة تفعيل المساعد", "callback_data": f"sc:resume:{conv_id}"}],
+                            [{"text": "🎓 ادرسه الآن وتعلّم منه", "callback_data": f"sc:study_conv:{conv_id}"}],
                         ]
                     },
                     disable_notification=True,
                 )
+            # Schedule non-intrusive 3-min quiet-period study nudge (NEVER silent-save!)
+            if txt:
+                self._schedule_manual_study_nudge(conv_id, conv.get("contact_username") or str(chat_id))
         except Exception as exc:
             logger.error(f"SalesCopilotEngine outgoing takeover error: {exc}", exc_info=True)
 
@@ -2567,6 +2893,13 @@ class SalesCopilotEngine:
                 chat_id=chat_id,
             )
             return
+        if mode == "learn_target":
+            await self.study_manual_chat(chat_id, text)
+            return
+        if mode == "study_correction":
+            s_key = str(state.get("study_key") or "")
+            await self.study_manual_chat(chat_id, "", owner_correction=text, reuse_study_key=s_key)
+            return
         if mode == "pin_note":
             cid = int(state["conversation_id"])
             self.update_conversation(cid, pinned_message_text=text[:400])
@@ -2735,8 +3068,51 @@ class SalesCopilotEngine:
                 return
 
         # Learning Center actions
+        if action == "study_conv" and len(parts) >= 3:
+            await self.study_manual_chat(chat_id, "", conv_id=int(parts[2]))
+            return
+
+        if action == "study_nudge_skip" and len(parts) >= 3:
+            if bot_msg_id:
+                await self.control_bot.edit_message_text(bot_msg_id, "👍 تمام، تم تجاهل اقتراح دراسة الشات.", chat_id=chat_id)
+            return
+
+        if action == "study_ok" and len(parts) >= 3:
+            await self._apply_manual_study_approval(chat_id, parts[2], save_rule=True, bot_msg_id=bot_msg_id)
+            return
+
+        if action == "study_style" and len(parts) >= 3:
+            await self._apply_manual_study_approval(chat_id, parts[2], save_rule=False, bot_msg_id=bot_msg_id)
+            return
+
+        if action == "study_fix" and len(parts) >= 3:
+            s_key = parts[2]
+            self.control_bot.set_chat_state(chat_id, {"mode": "study_correction", "study_key": s_key, "expires_at": time.time() + 300})
+            await self.control_bot.send_message(
+                "✏️ <b>صحّح فهمي في سطر واحد:</b>\n"
+                "<i>(مثال: لأ أنا قلتله كده عشان قناته ضعيفة مش عشان السعر)</i>",
+                reply_markup={"inline_keyboard": [[{"text": "❌ إلغاء", "callback_data": "sc:cancel"}]]},
+                chat_id=chat_id,
+            )
+            return
+
+        if action == "study_skip" and len(parts) >= 3:
+            self._drop_study_payload(parts[2])
+            if bot_msg_id:
+                await self.control_bot.edit_message_text(bot_msg_id, "❌ <i>تم تجاهل الدراسة — لم يُحفظ أي شيء.</i>", chat_id=chat_id)
+            return
+
         if action == "learn" and len(parts) >= 3:
             sub = parts[2]
+            if sub == "study_prompt":
+                self.control_bot.set_chat_state(chat_id, {"mode": "learn_target", "expires_at": time.time() + 300})
+                await self.control_bot.send_message(
+                    "🎓 <b>أرسل يوزرنيم العميل أو رابط المحادثة أو الـ ID</b>\n"
+                    "<i>(مثال: <code>@Global_goold</code>)</i> — هقرأ آخر 25 رسالة وأشرح لك ليه رديت كده قبل ما أحفظ أي حاجة.",
+                    reply_markup={"inline_keyboard": [[{"text": "❌ إلغاء", "callback_data": "sc:cancel"}]]},
+                    chat_id=chat_id,
+                )
+                return
             if sub == "inst_add":
                 self.control_bot.set_chat_state(chat_id, {"mode": "global_instruction"})
                 await self.control_bot.send_message(
@@ -3316,7 +3692,10 @@ class SalesCopilotEngine:
             await self._show_section(target, "chats")
             return None
         if cmd == "/learn":
-            await self._show_section(target, "learn")
+            if arg and arg.strip():
+                await self.study_manual_chat(target, arg.strip())
+            else:
+                await self._show_section(target, "learn")
             return None
         if cmd == "/test":
             await self._show_section(target, "test")

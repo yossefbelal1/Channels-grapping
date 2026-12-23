@@ -688,6 +688,7 @@ def render_chat_detail_screen(conv: Dict[str, Any], last_5_msgs: List[Dict[str, 
     )
     kb = {"inline_keyboard": [
         [toggle_btn, {"text": "📌 تحديث ملاحظة مثبتة", "callback_data": f"sc:chat_pin:{cid}"}],
+        [{"text": "🎓 تعلّم من ردي اليدوي", "callback_data": f"sc:study_conv:{cid}"}],
         [{"text": "🏁 إغلاق كعميل حالي", "callback_data": f"sc:chat_close:{cid}"}],
         [{"text": "🔙 المحادثات", "callback_data": "sc:nav:chats"}, {"text": "🏠 الرئيسية", "callback_data": "sc:nav:home"}],
     ]}
@@ -718,6 +719,9 @@ def render_learning_center_screen(stats: Dict[str, Any], recent_edits: List[Dict
 
     kb = {"inline_keyboard": [
         [
+            {"text": "🎓 دراسة شات يدوي (/learn @user)", "callback_data": "sc:learn:study_prompt"},
+        ],
+        [
             {"text": "🧠 توجيه جديد للذكاء", "callback_data": "sc:learn:inst_add"},
             {"text": "➕ علّمني مثال رد", "callback_data": "sc:learn:teach"},
         ],
@@ -734,6 +738,61 @@ def render_learning_center_screen(stats: Dict[str, Any], recent_edits: List[Dict
         ],
     ]}
     return "\n".join(lines), kb
+
+
+def render_manual_study_card(study_key: str, study: Dict[str, Any], target_label: str) -> tuple:
+    """Render the Human-in-the-Loop Apprenticeship Approval Card before persisting ANY learning."""
+    model_used = esc(study.get("model_used") or "coach")
+    cost = float(study.get("estimated_cost_usd") or 0.0)
+    lines = [
+        f"<b>🎓 تحليل ردك اليدوي — {esc(target_label)}</b>",
+        f"⚡ <code>{model_used}</code>  |  💰 <code>${cost:.5f}</code>",
+        "━━━━━━━━━━━━━━━━━━",
+    ]
+    warn = study.get("pii_or_oneoff_warning")
+    if warn:
+        lines.append(f"⚠️ <b>تحذير:</b> {esc(warn, 240)}\n")
+
+    if study.get("chat_summary_ar"):
+        lines.append(f"📌 <b>ملخص الشات:</b>\n{esc(study['chat_summary_ar'], 320)}\n")
+    if study.get("why_owner_replied_ar"):
+        lines.append(f"🧠 <b>ليه رديت كده (تحليل التكتيك):</b>\n{esc(study['why_owner_replied_ar'], 620)}\n")
+    if study.get("style_signals_ar"):
+        lines.append(f"🎨 <b>بصمة الأسلوب:</b>\n{esc(study['style_signals_ar'], 400)}\n")
+
+    examples = study.get("golden_examples") or []
+    lines.append(f"✨ <b>الأمثلة الذهبية للحفظ ({len(examples)}):</b>")
+    if examples:
+        for i, ex in enumerate(examples[:3], start=1):
+            ct = esc(ex.get("client_turn", ""), 180)
+            rep = esc(ex.get("owner_reply", ""), 260)
+            intent = esc(ex.get("intent", "GENERAL"))
+            note = esc(ex.get("scenario_note", ""), 120)
+            note_ln = f"\n   <i>💡 {note}</i>" if note else ""
+            lines.append(f"{i}) <code>{intent}</code>\n   👤 <i>{ct}</i>\n   🧑‍💼 <b>{rep}</b>{note_ln}")
+    else:
+        lines.append("<i>لم تُستخرج أمثلة بيعية صالحة للحفظ.</i>")
+
+    prop_rule = study.get("proposed_rule")
+    deact_ids = study.get("deactivate_rule_ids") or []
+    lines.append("")
+    if prop_rule:
+        lines.append(f"📏 <b>القاعدة العامة المقترحة:</b>\n<blockquote>{esc(prop_rule, 280)}</blockquote>")
+        if deact_ids:
+            lines.append(f"🧹 <b>ستوقف قواعد متعارضة:</b> {'، '.join(f'#{int(x)}' for x in deact_ids)}")
+    else:
+        lines.append("📏 <b>القاعدة العامة:</b> <i>لا توجد قاعدة جديدة — أمثلة أسلوب فقط.</i>")
+
+    rows: List[List[Dict[str, str]]] = []
+    if not study.get("used_fallback") and (examples or prop_rule):
+        rows.append([{"text": "✅ بالظبط كده — احفظ واتعلم", "callback_data": f"sc:study_ok:{study_key}"}])
+        if prop_rule and examples:
+            rows.append([{"text": "💾 احفظ الأسلوب بس (بدون قاعدة عامة)", "callback_data": f"sc:study_style:{study_key}"}])
+    rows.append([
+        {"text": "✏️ صحّح فهمي", "callback_data": f"sc:study_fix:{study_key}"},
+        {"text": "❌ تجاهل", "callback_data": f"sc:study_skip:{study_key}"},
+    ])
+    return "\n".join(lines), {"inline_keyboard": rows}
 
 
 def render_edits_list_screen(edits: List[Dict[str, Any]]) -> tuple:

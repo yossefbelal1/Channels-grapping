@@ -1877,6 +1877,157 @@ class TestV25Hardening(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             rotate_gemini_keys_env("COPILOT_DRY_RUN=true\n", "new_primary_987654")
 
+    def test_manual_chat_study_approval_correction_skip_and_rag_retrieval(self):
+        from app.sales_copilot.bot_ui import render_chat_detail_screen, render_manual_study_card
+        from app.sales_copilot.gemini_sales_brain import ManualChatStudyResult
+        from app.sales_copilot.style_memory import StyleMemoryStore
+
+        # 1. Multi-bubble merging skips sticker noise and groups consecutive messages cleanly
+        merged = SalesCopilotEngine.merge_raw_messages_into_turns([
+            {"sender_role": "lead", "content_text": "بكام الإعلان؟"},
+            {"sender_role": "lead", "content_text": "[Client sent a sticker]"},
+            {"sender_role": "lead", "content_text": "وقناتي 300 مشترك"},
+            {"sender_role": "tamer_human", "content_text": "الدفع مقدم 50$ خارجي"},
+            {"sender_role": "tamer_human", "content_text": "وأقفل عني كل الصلاحيات"},
+        ])
+        self.assertEqual(len(merged), 2)
+        self.assertEqual(merged[0]["sender_role"], "lead")
+        self.assertEqual(merged[0]["bubble_count"], 2)
+        self.assertIn("وقناتي 300 مشترك", merged[0]["content_text"])
+        self.assertEqual(merged[1]["sender_role"], "tamer_human")
+        self.assertEqual(merged[1]["bubble_count"], 2)
+
+        # Chat detail screen includes the Learn button
+        _, detail_kb = render_chat_detail_screen({"id": 7, "contact_username": "Global_goold", "stage": "INQUIRY"}, [])
+        self.assertIn("sc:study_conv:7", str(detail_kb))
+
+        async def _run():
+            fake_r_store = {}
+
+            class FakeStudyRedis:
+                def get(self, k):
+                    return fake_r_store.get(k)
+
+                def set(self, k, v, ex=None):
+                    fake_r_store[k] = v
+                    return True
+
+                def delete(self, k):
+                    fake_r_store.pop(k, None)
+                    return 1
+
+                def ttl(self, k):
+                    return 7200 if k in fake_r_store else -2
+
+            fake_r = FakeStudyRedis()
+            eng = SalesCopilotEngine(user_client=MagicMock(), redis_conn=fake_r, db_conn=None)
+            eng.user_client.get_entity = AsyncMock(return_value=SimpleNamespace(id=555, username="Global_goold", broadcast=False, megagroup=False, bot=False))
+            eng.user_client.get_messages = AsyncMock(return_value=[
+                SimpleNamespace(out=True, raw_text="الدفع مقدم 50$", message="الدفع مقدم 50$", date="2026-12-23"),
+                SimpleNamespace(out=False, raw_text="مفيش تجربة؟", message="مفيش تجربة؟", date="2026-12-23"),
+                SimpleNamespace(out=False, raw_text="قناتي 300 مشترك", message="قناتي 300 مشترك", date="2026-12-23"),
+            ])
+            eng.learner = MagicMock()
+            eng.learner.get_active_instructions_detailed.return_value = [{"id": 14, "intent": "TRUST_OBJECTION", "text": "قاعدة قديمة"}]
+            eng.learner.add_gemini_instruction.return_value = 50
+            eng.learner.deactivate_instructions.return_value = [14]
+            eng.style_memory = MagicMock()
+            eng.style_memory.upsert_episode = AsyncMock(return_value=True)
+            eng.control_bot = MagicMock()
+            eng.control_bot.send_message = AsyncMock()
+            eng.control_bot.edit_message_text = AsyncMock()
+
+            study_obj = ManualChatStudyResult(
+                target_label="@Global_goold",
+                chat_summary_ar="عميل قناته صغيرة طلب تجربة مجانية.",
+                why_owner_replied_ar="تامر رفض التجربة لأن القناة ضعيفة وطلب الدفع المقدم بثقة.",
+                style_signals_ar="مختصر، حاسم، بدون إيموجي.",
+                golden_examples=[{
+                    "client_turn": "قناتي 300 مشترك مفيش تجربة؟",
+                    "owner_reply": "الدفع مقدم 50$ خارجي",
+                    "intent": "TRIAL_ASK",
+                    "scenario_note": "قناة صغيرة غير مؤهلة للتجربة",
+                }],
+                proposed_rule="القنوات الصغيرة أقل من 1000 مشترك: دفع مقدم بدون تجربة مجانية.",
+                deactivate_rule_ids=[14],
+                model_used="gemini-helium",
+                estimated_cost_usd=0.0021,
+            )
+            eng.brain.study_manual_chat_turns = AsyncMock(return_value=study_obj)
+
+            # A) Study via /learn @Global_goold -> STASHES in Redis, SAVES NOTHING to DB/memory yet!
+            s_key = await eng.study_manual_chat(378431580, "@Global_goold")
+            self.assertIsNotNone(s_key)
+            self.assertIn(f"copilot:study:{s_key}", fake_r_store)
+            eng.style_memory.upsert_episode.assert_not_awaited()
+            eng.learner.add_gemini_instruction.assert_not_called()
+            card_txt = eng.control_bot.send_message.call_args[0][0]
+            self.assertIn("ليه رديت كده", card_txt)
+            self.assertIn("الأمثلة الذهبية", card_txt)
+
+            # B) Correct understanding -> re-runs study with owner_correction using cached turns (NO extra Telethon fetch!)
+            eng.user_client.get_messages.reset_mock()
+            await eng.study_manual_chat(378431580, "", owner_correction="لأ أنا قلتله كده عشان قناته ضعيفة مش عشان السعر", reuse_study_key=s_key)
+            eng.user_client.get_messages.assert_not_awaited()
+            self.assertEqual(eng.brain.study_manual_chat_turns.call_args.kwargs["owner_correction"], "لأ أنا قلتله كده عشان قناته ضعيفة مش عشان السعر")
+
+            # C) Style-only button -> saves golden example ONLY, skips global rule & deactivation
+            await eng._handle_bot_callback(f"sc:study_style:{s_key}", {"message": {"message_id": 10, "chat": {"id": 378431580}}})
+            eng.style_memory.upsert_episode.assert_awaited_once()
+            self.assertEqual(eng.style_memory.upsert_episode.call_args.kwargs["source"], "manual_learn")
+            self.assertEqual(eng.style_memory.upsert_episode.call_args.kwargs["outcome_weight"], 4.5)
+            eng.learner.add_gemini_instruction.assert_not_called()
+            eng.learner.deactivate_instructions.assert_not_called()
+
+            # D) Re-study & full approve (save all) -> saves style + proposed_rule + deactivates #14
+            eng.style_memory.upsert_episode.reset_mock()
+            s_key2 = await eng.study_manual_chat(378431580, "@Global_goold")
+            await eng._handle_bot_callback(f"sc:study_ok:{s_key2}", {"message": {"message_id": 11, "chat": {"id": 378431580}}})
+            eng.style_memory.upsert_episode.assert_awaited_once()
+            eng.learner.add_gemini_instruction.assert_called_once()
+            eng.learner.deactivate_instructions.assert_called_once_with([14], reason="superseded_by:#50")
+
+            # E) Re-study & skip -> clears Redis stash with ZERO DB writes
+            eng.style_memory.upsert_episode.reset_mock()
+            eng.learner.add_gemini_instruction.reset_mock()
+            s_key3 = await eng.study_manual_chat(378431580, "@Global_goold")
+            await eng._handle_bot_callback(f"sc:study_skip:{s_key3}", {"message": {"message_id": 12, "chat": {"id": 378431580}}})
+            self.assertNotIn(f"copilot:study:{s_key3}", fake_r_store)
+            eng.style_memory.upsert_episode.assert_not_awaited()
+            eng.learner.add_gemini_instruction.assert_not_called()
+
+            # F) Verify retrieval loop: approved /learn example is retrieved & injected into prompt Ref RAG!
+            mem = StyleMemoryStore()
+            mem._cache_rows = [{
+                "client_turn_context": "قناتي 300 مشترك مفيش تجربة؟",
+                "tamer_reply": "الدفع مقدم 50$ خارجي",
+                "intent_tag": "TRIAL_ASK",
+                "language": "ar_eg",
+                "outcome": "OWNER_TAUGHT",
+                "outcome_weight": 4.5,
+                "is_multi_bubble": False,
+                "source": "manual_learn",
+                "embedding": [1.0, 0.0, 0.0],
+            }]
+            mem._cache_loaded_at = time.monotonic()
+            mem.embed_query = AsyncMock(return_value=[0.99, 0.01, 0.0])
+            brain = GeminiSalesBrain(config_store=CopilotConfigStore(), style_memory=mem)
+            rag = await mem.retrieve_similar("قناتي صغيرة مفيش تجربة؟", language="ar_eg", intent_tag="TRIAL_ASK", top_k=3)
+            self.assertEqual(len(rag), 1)
+            self.assertEqual(rag[0]["source"], "manual_learn")
+            dec = brain.router.route("مفيش تجربة؟")
+            sys_inst, _, _, _ = brain.build_multiturn_payload(
+                decision=dec,
+                current_stage="INQUIRY",
+                latest_lead_message="مفيش تجربة؟",
+                recent_messages=[{"sender_role": "lead", "content_text": "مفيش تجربة؟"}],
+                retrieved_examples=rag,
+            )
+            self.assertIn("Ref RAG (style only, not client facts):", sys_inst)
+            self.assertIn("الدفع مقدم 50$ خارجي", sys_inst)
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()
