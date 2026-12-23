@@ -2048,6 +2048,10 @@ class TestV25Hardening(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(is_automated_outreach_or_bot_message("السلام عليكم", known_auto_texts={"السلام عليكم"}))
         # Genuine manual greeting + custom sentence MUST NOT be falsely flagged
         self.assertFalse(is_automated_outreach_or_bot_message("السلام عليكم، شوفت قناتك وده السعر 50$ خارجي", known_auto_texts={"السلام عليكم"}))
+        # Old spintax pitch, standalone outreach greeting, and bare image placeholder MUST be excluded
+        self.assertTrue(is_automated_outreach_or_bot_message("السلام عليكم، معاك تامر مسوق قنوات فوركس. هجيب من الآخر"))
+        self.assertTrue(is_automated_outreach_or_bot_message("أهلاً بك، السلام عليكم ورحمة الله،"))
+        self.assertTrue(is_automated_outreach_or_bot_message("[Tamer sent an image/screenshot]"))
 
         # 2. merge_raw_messages_into_turns isolates automated outreach from tamer_human
         turns = SalesCopilotEngine.merge_raw_messages_into_turns([

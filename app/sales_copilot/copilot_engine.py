@@ -120,9 +120,17 @@ _AUTOMATED_OUTREACH_MARKERS_RE = re.compile(
     r"فترة\s*تجريبية\s*مجانا\s*للت[أا]كد\s*من\s*شغلي|"
     r"شغلي\s*تبادل\s*[إا]علاني\s*استهداف|"
     r"و\s*دي\s*بعض\s*صور\s*نمو\s*قنواتنا|"
-    r"بعض\s*صور\s*نمو\s*قنواتنا)",
+    r"بعض\s*صور\s*نمو\s*قنواتنا|"
+    r"معاك\s*تامر\s*مسوق\s*قنوات\s*فوركس)",
     re.IGNORECASE,
 )
+
+_AUTOMATED_GREETING_ONLY_RE = re.compile(
+    r"^(?:اهلا\s*بك\s*[،,]\s*)?السلام\s*عليكم(?:\s*ورحمه\s*الله(?:\s*وبركاته)?)?\s*[،,!.]*$",
+    re.IGNORECASE,
+)
+
+_MEDIA_PLACEHOLDER_RE = re.compile(r"^\[(?:tamer|client)\s+sent\s+(?:an?\s+)?(?:image/screenshot|voice\s+note|sticker|media\s+file)\]$", re.IGNORECASE)
 
 
 def _norm_auto_text(text: str) -> str:
@@ -155,10 +163,14 @@ def is_automated_outreach_or_bot_message(
     raw = str(text or "").strip()
     if not raw:
         return False
+    if _MEDIA_PLACEHOLDER_RE.match(raw):
+        return True
     if _AUTOMATED_OUTREACH_MARKERS_RE.search(raw):
         return True
+    norm = _norm_auto_text(raw).replace("ة", "ه")
+    if _AUTOMATED_GREETING_ONLY_RE.match(norm):
+        return True
     if known_auto_texts:
-        norm = _norm_auto_text(raw)
         if len(norm) >= 6:
             for auto_t in known_auto_texts:
                 if not auto_t:
@@ -467,6 +479,60 @@ class SalesCopilotEngine:
         if not by_uid and self._recent_manual_mem:
             for uid, meta_obj in self._recent_manual_mem.items():
                 by_uid[int(uid)] = dict(meta_obj)
+
+        # 1b. Zero-RPC Postgres fallback (fills gaps instantly when top 50 Telegram dialogs are mostly channels)
+        if len(by_uid) < int(limit):
+            conn = self._conn()
+            if conn is not None:
+                _, known_auto_texts_db = self._load_auto_message_signatures()
+                try:
+                    with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                        cur.execute(
+                            """
+                            SELECT lc.telegram_user_id, lc.contact_username,
+                                   cm.telegram_msg_id, cm.content_text, cm.created_at
+                            FROM conversation_messages cm
+                            JOIN lead_conversations lc ON lc.id = cm.conversation_id
+                            WHERE cm.sender_role = 'tamer_human'
+                              AND lc.telegram_user_id IS NOT NULL
+                              AND lc.telegram_user_id > 0
+                            ORDER BY cm.created_at DESC
+                            LIMIT 120;
+                            """
+                        )
+                        for row in cur.fetchall() or []:
+                            uid = int(row.get("telegram_user_id") or 0)
+                            if uid <= 0 or uid == 777000 or (self._me_id and uid == int(self._me_id)):
+                                continue
+                            txt = str(row.get("content_text") or "").strip()
+                            if not txt or is_automated_outreach_or_bot_message(
+                                txt,
+                                telegram_msg_id=row.get("telegram_msg_id"),
+                                known_auto_texts=known_auto_texts_db,
+                                dispatch_queue=self.dispatch_queue,
+                            ):
+                                continue
+                            # Skip bare 1-char punctuation artifacts like "؟"
+                            if len(re.sub(r"[^\w\u0621-\u064A]+", "", txt)) < 2:
+                                continue
+                            ts_val = _msg_unix_ts(row.get("created_at"))
+                            uname = str(row.get("contact_username") or "").strip().lstrip("@")
+                            existing = by_uid.get(uid)
+                            if not existing or ts_val > float(existing.get("last_ts", 0.0)):
+                                by_uid[uid] = {
+                                    "user_id": uid,
+                                    "username": uname,
+                                    "display_name": f"@{uname}" if uname else str(uid),
+                                    "label": f"@{uname}" if uname else str(uid),
+                                    "last_ts": float(ts_val),
+                                }
+                                self.record_recent_manual_chat(uid, username=uname, display_name=(f"@{uname}" if uname else str(uid)), ts=ts_val)
+                except Exception as exc:
+                    logger.debug(f"get_recent_manual_chats DB backfill note: {exc}")
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
 
         # 2. Cold-start / explicit refresh backfill from Telethon iter_dialogs(limit=50, archived=False)
         need_backfill = (len(by_uid) < int(limit) or bool(force_refresh)) and self.user_client is not None
