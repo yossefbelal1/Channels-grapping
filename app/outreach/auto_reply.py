@@ -259,8 +259,14 @@ class AutoReplyEngine:
                         if isinstance(res_m, list) and res_m:
                             ids = [int(getattr(x, 'id', 0) or 0) for x in res_m]
                             sent_msg_id = max(ids) if ids else None
+                            if self.dispatch_queue is not None and hasattr(self.dispatch_queue, '_record_self_sent'):
+                                for mid in ids:
+                                    if mid:
+                                        self.dispatch_queue._record_self_sent(mid)
                         else:
                             sent_msg_id = getattr(res_m, 'id', None)
+                            if self.dispatch_queue is not None and sent_msg_id and hasattr(self.dispatch_queue, '_record_self_sent'):
+                                self.dispatch_queue._record_self_sent(sent_msg_id)
 
                     if self.dispatch_queue is not None:
                         async with self.dispatch_queue.chat_slot(source="auto_reply", chat_id=event.chat_id):
@@ -477,8 +483,14 @@ class AutoReplyEngine:
                                 if isinstance(res_fb, list) and res_fb:
                                     ids = [int(getattr(x, 'id', 0) or 0) for x in res_fb]
                                     sent_fb_msg_id = max(ids) if ids else None
+                                    if self.dispatch_queue is not None and hasattr(self.dispatch_queue, '_record_self_sent'):
+                                        for mid in ids:
+                                            if mid:
+                                                self.dispatch_queue._record_self_sent(mid)
                                 else:
                                     sent_fb_msg_id = getattr(res_fb, 'id', None)
+                                    if self.dispatch_queue is not None and sent_fb_msg_id and hasattr(self.dispatch_queue, '_record_self_sent'):
+                                        self.dispatch_queue._record_self_sent(sent_fb_msg_id)
 
                             if self.dispatch_queue is not None:
                                 async with self.dispatch_queue.chat_slot(source="auto_reply_fallback", chat_id=telegram_user_id):

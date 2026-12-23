@@ -2028,6 +2028,254 @@ class TestV25Hardening(unittest.IsolatedAsyncioTestCase):
 
         asyncio.run(_run())
 
+    def test_automated_outreach_exclusion_and_policy_conflict_warning(self):
+        from app.sales_copilot.bot_ui import render_manual_study_card
+        from app.sales_copilot.copilot_engine import (
+            SalesCopilotEngine,
+            is_automated_outreach_or_bot_message,
+        )
+        from app.sales_copilot.gemini_sales_brain import (
+            ManualChatStudyResult,
+            detect_golden_example_policy_conflicts,
+        )
+
+        # 1. Automated outreach markers + DB campaign text + self-sent IDs are detected accurately
+        dq = MagicMock()
+        dq.is_self_sent.side_effect = lambda mid: mid == 999
+        outreach_pitch = "محتاج مدير اعلانات؟؟؟ شغلي تبادل اعلاني استهداف اعضاء يخصوا مجال قناتك.\nفيه ---فترة تجريبية مجانا--- للتاكد من شغلي\nو دي بعض صور نمو قنواتنا"
+        self.assertTrue(is_automated_outreach_or_bot_message(outreach_pitch))
+        self.assertTrue(is_automated_outreach_or_bot_message("رد عادي", telegram_msg_id=999, dispatch_queue=dq))
+        self.assertTrue(is_automated_outreach_or_bot_message("السلام عليكم", known_auto_texts={"السلام عليكم"}))
+        # Genuine manual greeting + custom sentence MUST NOT be falsely flagged
+        self.assertFalse(is_automated_outreach_or_bot_message("السلام عليكم، شوفت قناتك وده السعر 50$ خارجي", known_auto_texts={"السلام عليكم"}))
+
+        # 2. merge_raw_messages_into_turns isolates automated outreach from tamer_human
+        turns = SalesCopilotEngine.merge_raw_messages_into_turns([
+            {"sender_role": "lead", "content_text": "وعليكم السلام"},
+            {"sender_role": "automated_outreach", "is_automated": True, "content_text": outreach_pitch},
+            {"sender_role": "tamer_human", "content_text": "الدفع مقدم 50$ خارجي"},
+        ])
+        self.assertEqual([t["sender_role"] for t in turns], ["lead", "automated_outreach", "tamer_human"])
+
+        # 3. Policy conflict detector catches upfront free trial, personal excuses, clichés, AutoTele
+        conflict = detect_golden_example_policy_conflicts([
+            {"intent": "ASK_WORK_METHOD", "client_turn": "طريقة الشغل؟", "owner_reply": "عندنا فترة تجريبية مجانية أسبوع"},
+            {"intent": "STOP_SERVICE", "client_turn": "هنوقف", "owner_reply": "الظروف أثرت معايا الفترة دي"},
+        ])
+        self.assertIsNotNone(conflict)
+        self.assertIn("تجربة مجانية", conflict)
+        self.assertIn("ظروف شخصية", conflict)
+
+        # Approval card renders policy_conflict_warning_ar prominently
+        study = ManualChatStudyResult(
+            target_label="@Global_goold",
+            chat_summary_ar="ملخص",
+            why_owner_replied_ar="تحليل",
+            style_signals_ar="مختصر",
+            golden_examples=[{"client_turn": "إيه نظامك؟", "owner_reply": "خد فترة تجريبية مجانية", "intent": "ASK_WORK_METHOD", "scenario_note": ""}],
+            policy_conflict_warning_ar=conflict,
+            model_used="gemini-helium",
+        )
+        card_txt, _ = render_manual_study_card("k1", study.to_dict(), "@Global_goold")
+        self.assertIn("تعارض مع سياستك الحالية", card_txt)
+
+        async def _run():
+            # 4. study_manual_chat refuses automated-only chat without wasting LLM tokens
+            eng = SalesCopilotEngine(user_client=MagicMock(), redis_conn=None, db_conn=None)
+            eng.user_client.get_entity = AsyncMock(return_value=SimpleNamespace(id=777, username="Global_goold", broadcast=False, megagroup=False, bot=False))
+            eng.user_client.get_messages = AsyncMock(return_value=[
+                SimpleNamespace(id=2, out=True, raw_text=outreach_pitch, message=outreach_pitch, date="2026-12-23"),
+                SimpleNamespace(id=1, out=False, raw_text="وعليكم السلام", message="وعليكم السلام", date="2026-12-23"),
+            ])
+            eng.control_bot = MagicMock()
+            eng.control_bot.send_message = AsyncMock()
+            eng.brain.study_manual_chat_turns = AsyncMock()
+            res_none = await eng.study_manual_chat(378431580, "@Global_goold")
+            self.assertIsNone(res_none)
+            eng.brain.study_manual_chat_turns.assert_not_awaited()
+            self.assertIn("آلية/بوت", eng.control_bot.send_message.call_args[0][0])
+
+            # 5. study_manual_chat_turns deterministically strips automated reply if LLM ever echoes it
+            eng_real = SalesCopilotEngine(user_client=MagicMock(), redis_conn=None, db_conn=None)
+            fake_parsed = {
+                "chat_summary_ar": "ملخص",
+                "why_owner_replied_ar": "تحليل",
+                "style_signals_ar": "مختصر",
+                "golden_examples": [
+                    {"client_turn": "وعليكم السلام", "owner_reply": outreach_pitch, "intent": "ASK_WORK_METHOD", "scenario_note": ""},
+                    {"client_turn": "بكام؟", "owner_reply": "خد تجربة مجانية أسبوع الأول", "intent": "RATE_CARD_ASK", "scenario_note": ""},
+                ],
+                "proposed_rule": None,
+                "deactivate_rule_ids": [],
+                "pii_or_oneoff_warning": None,
+                "policy_conflict_warning_ar": None,
+            }
+            eng_real.brain._call_gemini = AsyncMock(return_value=(fake_parsed, 100, 0, 50))
+            with patch("app.sales_copilot.gemini_sales_brain.get_gemini_api_key_pool", return_value=[("k0_test", "fake_key")]):
+                out = await eng_real.brain.study_manual_chat_turns(
+                    "@Global_goold",
+                    [
+                        {"sender_role": "lead", "content_text": "وعليكم السلام"},
+                        {"sender_role": "automated_outreach", "is_automated": True, "content_text": outreach_pitch},
+                        {"sender_role": "lead", "content_text": "بكام؟"},
+                        {"sender_role": "tamer_human", "content_text": "خد تجربة مجانية أسبوع الأول"},
+                    ],
+                    active_rules=[],
+                )
+            self.assertEqual(len(out.golden_examples), 1)
+            self.assertEqual(out.golden_examples[0]["owner_reply"], "خد تجربة مجانية أسبوع الأول")
+            self.assertIn("استبعاد", out.pii_or_oneoff_warning or "")
+            self.assertIn("تجربة مجانية", out.policy_conflict_warning_ar or "")
+
+            # 6. handle_outgoing_event excludes automated outreach & bot chats from recent_manual_chats
+            eng.record_recent_manual_chat = MagicMock()
+            eng.lookup_or_create_conversation = MagicMock(return_value=None)
+            eng.dispatch_queue = dq
+            ev_auto = SimpleNamespace(is_private=True, out=True, id=10, chat_id=5001, raw_text=outreach_pitch, date=None, get_chat=AsyncMock(return_value=SimpleNamespace(id=5001, username="lead1", bot=False, is_self=False)))
+            ev_copilot = SimpleNamespace(is_private=True, out=True, id=999, chat_id=5002, raw_text="رد كوبيلوت", date=None, get_chat=AsyncMock(return_value=SimpleNamespace(id=5002, username="lead2", bot=False, is_self=False)))
+            ev_bot = SimpleNamespace(is_private=True, out=True, id=11, chat_id=5003, raw_text="هلا", date=None, get_chat=AsyncMock(return_value=SimpleNamespace(id=5003, username="mybot", bot=True, is_self=False)))
+            ev_manual = SimpleNamespace(is_private=True, out=True, id=12, chat_id=5004, raw_text="تمام ابعتلي قناتك", date=None, get_chat=AsyncMock(return_value=SimpleNamespace(id=5004, username="real_lead", first_name="Real", last_name="", bot=False, is_self=False)))
+            for ev in (ev_auto, ev_copilot, ev_bot, ev_manual):
+                await eng.handle_outgoing_event(ev)
+            eng.record_recent_manual_chat.assert_called_once()
+            self.assertEqual(eng.record_recent_manual_chat.call_args[0][0], 5004)
+
+        asyncio.run(_run())
+
+    def test_hybrid_recent_manual_chats_picker_and_tap_routing(self):
+        from app.sales_copilot.bot_ui import render_recent_manual_picker
+        from app.sales_copilot.copilot_engine import (
+            RECENT_MANUAL_CHATS_KEY,
+            RECENT_MANUAL_META_KEY,
+            SalesCopilotEngine,
+        )
+
+        class FakeZSetRedis:
+            def __init__(self):
+                self.zsets = {}
+                self.hashes = {}
+                self.ttls = {}
+
+            def zadd(self, key, mapping):
+                d = self.zsets.setdefault(key, {})
+                for m, s in mapping.items():
+                    d[str(m)] = float(s)
+
+            def zremrangebyrank(self, key, start, stop):
+                d = self.zsets.get(key, {})
+                items = sorted(d.items(), key=lambda kv: kv[1])
+                n = len(items)
+                if start < 0:
+                    start = max(0, n + start)
+                if stop < 0:
+                    stop = n + stop
+                keep = []
+                for idx, kv in enumerate(items):
+                    if not (start <= idx <= stop):
+                        keep.append(kv)
+                self.zsets[key] = dict(keep)
+
+            def zrevrange(self, key, start, stop, withscores=False):
+                d = self.zsets.get(key, {})
+                items = sorted(d.items(), key=lambda kv: kv[1], reverse=True)
+                sliced = items[start : stop + 1]
+                return sliced if withscores else [k for k, _ in sliced]
+
+            def hset(self, key, field, val):
+                self.hashes.setdefault(key, {})[str(field)] = val
+
+            def hget(self, key, field):
+                return self.hashes.get(key, {}).get(str(field))
+
+            def expire(self, key, ttl):
+                self.ttls[key] = ttl
+                return True
+
+        async def _run():
+            fake_r = FakeZSetRedis()
+            eng = SalesCopilotEngine(user_client=MagicMock(), redis_conn=fake_r, db_conn=None)
+            eng._me_id = 378431580
+            now = time.time()
+
+            # Cold start: Redis empty -> backfills from iter_dialogs(limit=50, archived=False)
+            # Dialog list includes: group, channel, bot, self(Saved Messages), automated-only user,
+            # user whose latest msg is incoming (client replied after Tamer!), and user with no username.
+            async def _fake_iter_dialogs(limit=50, archived=False):
+                assert limit == 50 and archived is False
+                yield SimpleNamespace(is_user=False, entity=SimpleNamespace(id=-1001, megagroup=True), message=SimpleNamespace(out=True, message="hi", date=now))
+                yield SimpleNamespace(is_user=False, entity=SimpleNamespace(id=-1002, broadcast=True), message=SimpleNamespace(out=True, message="hi", date=now))
+                yield SimpleNamespace(is_user=True, entity=SimpleNamespace(id=9001, username="some_bot", bot=True, is_self=False), message=SimpleNamespace(out=True, message="hi", date=now))
+                yield SimpleNamespace(is_user=True, entity=SimpleNamespace(id=378431580, username="tamer_self", bot=False, is_self=True), message=SimpleNamespace(out=True, message="note", date=now))
+                yield SimpleNamespace(is_user=True, entity=SimpleNamespace(id=9002, username="auto_only", bot=False, is_self=False), message=SimpleNamespace(out=True, message="محتاج مدير اعلانات؟", date=now))
+                yield SimpleNamespace(is_user=True, entity=SimpleNamespace(id=101, username="Global_goold", first_name="Global", last_name="", bot=False, is_self=False), message=SimpleNamespace(out=False, message="تمام يا غالي", date=now - 60))
+                yield SimpleNamespace(is_user=True, entity=SimpleNamespace(id=102, username="", first_name="أحمد", last_name="سالم", bot=False, is_self=False), message=SimpleNamespace(out=True, message="50$ خارجي مقدم", date=now - 600))
+
+            async def _fake_get_messages(entity, limit=6):
+                if entity.id == 9002:
+                    return [SimpleNamespace(id=1, out=True, message="---فترة تجريبية مجانا---", raw_text="---فترة تجريبية مجانا---", date=now - 30)]
+                if entity.id == 101:
+                    # Client replied 1 min ago, Tamer manually replied 5 min ago -> MUST stay in top 5!
+                    return [
+                        SimpleNamespace(id=20, out=False, message="تمام يا غالي", raw_text="تمام يا غالي", date=now - 60),
+                        SimpleNamespace(id=19, out=True, message="ابعتلي رابط قناتك", raw_text="ابعتلي رابط قناتك", date=now - 300),
+                    ]
+                return []
+
+            eng.user_client.iter_dialogs = _fake_iter_dialogs
+            eng.user_client.get_messages = AsyncMock(side_effect=_fake_get_messages)
+
+            items = await eng.get_recent_manual_chats(limit=5, force_refresh=False)
+            self.assertEqual([x["user_id"] for x in items], [101, 102])
+            self.assertEqual(items[0]["label"], "@Global_goold")
+            self.assertEqual(items[1]["label"], "أحمد سالم")
+            self.assertIn("د", items[0]["rel_time_ar"])
+            self.assertEqual(fake_r.ttls.get(RECENT_MANUAL_CHATS_KEY), 14 * 86400)
+            self.assertEqual(fake_r.ttls.get(RECENT_MANUAL_META_KEY), 14 * 86400)
+
+            # Live Redis fast-path: fill to 5 items -> next call skips iter_dialogs (0ms)
+            for uid, uname, ts_off in ((103, "u3", 1000), (104, "u4", 2000), (105, "u5", 3000)):
+                eng.record_recent_manual_chat(uid, username=uname, display_name=uname, ts=now - ts_off)
+            eng.user_client.iter_dialogs = MagicMock(side_effect=AssertionError("Should NOT call iter_dialogs when Redis has >=5"))
+            items_fast = await eng.get_recent_manual_chats(limit=5, force_refresh=False)
+            self.assertEqual(len(items_fast), 5)
+            self.assertEqual(items_fast[0]["user_id"], 101)
+
+            # Mobile picker UI: 1 button per row + bottom row (refresh / manual / back)
+            txt, kb = render_recent_manual_picker(items_fast)
+            self.assertEqual(len(kb["inline_keyboard"]), 6)
+            self.assertEqual(kb["inline_keyboard"][0][0]["callback_data"], "sc:study_uid:101")
+            self.assertIn("1. @Global_goold ·", kb["inline_keyboard"][0][0]["text"])
+            self.assertEqual(kb["inline_keyboard"][1][0]["callback_data"], "sc:study_uid:102")
+            self.assertIn("2. أحمد سالم ·", kb["inline_keyboard"][1][0]["text"])
+            bottom = kb["inline_keyboard"][-1]
+            self.assertEqual([b["callback_data"] for b in bottom], ["sc:study_picker:refresh", "sc:learn:study_manual_input", "sc:nav:learn"])
+
+            # Tapping sc:learn:study_prompt opens picker; tapping sc:study_uid:102 runs study_manual_chat for "102"
+            eng.control_bot = MagicMock()
+            eng.control_bot.edit_message_text = AsyncMock()
+            eng.control_bot.send_message = AsyncMock()
+            eng.study_manual_chat = AsyncMock(return_value="k123")
+            await eng._handle_bot_callback("sc:learn:study_prompt", {"message": {"message_id": 7, "chat": {"id": 378431580}}})
+            eng.control_bot.edit_message_text.assert_awaited_once()
+            self.assertIn("آخر 5 محادثات", eng.control_bot.edit_message_text.call_args[0][1])
+
+            await eng._handle_bot_callback("sc:study_uid:102", {"message": {"message_id": 7, "chat": {"id": 378431580}}})
+            eng.study_manual_chat.assert_awaited_once_with(378431580, "102")
+
+            # Transient Telegram ValueError during cold-start refresh renders clean retry screen (never crashes)
+            eng_err = SalesCopilotEngine(user_client=MagicMock(), redis_conn=FakeZSetRedis(), db_conn=None)
+            async def _boom(limit=50, archived=False):
+                raise ValueError("Request was unsuccessful 6 time(s)")
+                yield
+            eng_err.user_client.iter_dialogs = _boom
+            eng_err.control_bot = MagicMock()
+            eng_err.control_bot.edit_message_text = AsyncMock()
+            with patch("app.sales_copilot.copilot_engine.asyncio.sleep", new=AsyncMock()):
+                await eng_err._show_recent_manual_picker(378431580, edit_msg_id=8, force_refresh=True)
+            self.assertIn("بطئاً مؤقتاً", eng_err.control_bot.edit_message_text.call_args[0][1])
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

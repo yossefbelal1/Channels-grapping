@@ -392,6 +392,7 @@ class ManualChatStudyResult:
     proposed_rule: Optional[str] = None
     deactivate_rule_ids: List[int] = field(default_factory=list)
     pii_or_oneoff_warning: Optional[str] = None
+    policy_conflict_warning_ar: Optional[str] = None
     model_used: str = ""
     input_tokens: int = 0
     output_tokens: int = 0
@@ -408,12 +409,83 @@ class ManualChatStudyResult:
             "proposed_rule": self.proposed_rule,
             "deactivate_rule_ids": list(self.deactivate_rule_ids),
             "pii_or_oneoff_warning": self.pii_or_oneoff_warning,
+            "policy_conflict_warning_ar": self.policy_conflict_warning_ar,
             "model_used": self.model_used,
             "input_tokens": int(self.input_tokens),
             "output_tokens": int(self.output_tokens),
             "estimated_cost_usd": float(self.estimated_cost_usd),
             "used_fallback": bool(self.used_fallback),
         }
+
+
+_PERSONAL_EXCUSE_RE = re.compile(
+    r"(?:الظروف\s*(?:أثرت|اثرت|صعبة|صعبه|الخاصة|الخاصه)|كنت\s*موقف\s*(?:شغل\s*)?لظروف|بسبب\s*ظروف\s*(?:شخصي|صحية|صحيه))",
+    re.IGNORECASE,
+)
+
+_AUTO_OUTREACH_REPLY_MARKERS_RE = re.compile(
+    r"(?:محتاج\s*مدير\s*[إا]علانات|"
+    r"---\s*فترة\s*تجريبية\s*مجانا\s*---|"
+    r"فترة\s*تجريبية\s*مجانا\s*للت[أا]كد\s*من\s*شغلي|"
+    r"شغلي\s*تبادل\s*[إا]علاني\s*استهداف|"
+    r"بعض\s*صور\s*نمو\s*قنواتنا)",
+    re.IGNORECASE,
+)
+
+_INITIAL_INQUIRY_INTENTS = {
+    "NETWORK_CHANNELS_ASK",
+    "ASK_WORK_METHOD",
+    "RATE_CARD_ASK",
+    "GENERAL_NEGOTIATION",
+    "HOW_IT_WORKS",
+}
+
+
+def detect_golden_example_policy_conflicts(
+    golden_examples: List[Dict[str, str]],
+    config_store=None,
+) -> Optional[str]:
+    """Deterministically detect conflicts between extracted golden examples and current sales policy."""
+    from app.sales_copilot.action_hydrator import (
+        ActionHydrator,
+        _BANNED_AI_CLICHES_RE,
+        _FREE_TRIAL_RE,
+        _NO_ADMIN_RE,
+        _UNAUTH_DISCOUNT_RE,
+        _UNVERIFIED_GUARANTEE_RE,
+    )
+
+    hydrator = ActionHydrator(config_store=config_store)
+    reasons: List[str] = []
+    for ex in golden_examples or []:
+        rep = str(ex.get("owner_reply") or "").strip()
+        if not rep:
+            continue
+        intent = str(ex.get("intent") or "").upper().strip()
+        if _AUTO_OUTREACH_REPLY_MARKERS_RE.search(rep):
+            reasons.append("مثال مقتطع من رسالة حملة آلية (غير يدوية)")
+        if _FREE_TRIAL_RE.search(rep) and (
+            intent in _INITIAL_INQUIRY_INTENTS or "---" in rep or "للتاكد من شغلي" in rep or "للتأكد من شغلي" in rep
+        ):
+            reasons.append("يعرض تجربة مجانية مبكراً على استفسار أولي (سياستك الحالية: البيع المدفوع أولاً)")
+        if _PERSONAL_EXCUSE_RE.search(rep):
+            reasons.append("يحتوي تبرير بظروف شخصية (مخالف لسياستك الحالية)")
+        if _BANNED_AI_CLICHES_RE.search(rep):
+            reasons.append("يحتوي عبارة تسويقية مكررة/ممنوعة")
+        if _NO_ADMIN_RE.search(rep):
+            reasons.append("يقترح العمل بدون صلاحية أدمن (ممنوع)")
+        if _UNAUTH_DISCOUNT_RE.search(rep):
+            reasons.append("يحتوي خصماً أو دفعاً بعد النتيجة غير مصرح به")
+        if _UNVERIFIED_GUARANTEE_RE.search(rep):
+            reasons.append("يحتوي وعد ضمان أرقام غير متحقق منه")
+        low = rep.lower()
+        for term in hydrator._forbidden_terms():
+            if term in low:
+                reasons.append(f"يذكر كلمة سرية محظورة ({term})")
+                break
+    if not reasons:
+        return None
+    return " | ".join(dict.fromkeys(reasons))[:360]
 
 
 @dataclass
@@ -1639,12 +1711,23 @@ class GeminiSalesBrain:
         lead_meta = lead_meta or {}
         lh, lc, ln = lead_meta.get("contact_username"), lead_meta.get("channel_username"), lead_meta.get("lead_name")
         transcript_lines = []
+        auto_turn_norms: set = set()
         for idx, t in enumerate(turns[-25:], start=1):
-            role = "العميل" if str(t.get("sender_role") or "").lower() == "lead" else "تامر (المالك)"
+            raw_role = str(t.get("sender_role") or "").lower()
+            is_auto = bool(t.get("is_automated")) or raw_role in ("automated_outreach", "outreach", "auto_reply", "ai_copilot", "bot")
             raw_txt = str(t.get("content_text") or t.get("text") or "").strip()
             if not raw_txt:
                 continue
             sc_txt, _ = self.scrubber.scrub(raw_txt[:450], lh, lc, ln)
+            if is_auto:
+                norm_auto = re.sub(r"\s+", " ", raw_txt.lower()).strip()
+                if norm_auto:
+                    auto_turn_norms.add(norm_auto)
+                transcript_lines.append(
+                    f"[{idx}] رسالة حملة آلية/بوت (ليست رداً يدوياً — لا تستخرجها كمثال ولا كأسلوب تامر): {sc_txt}"
+                )
+                continue
+            role = "العميل" if raw_role == "lead" else "تامر (المالك - يدوي)"
             b_cnt = int(t.get("bubble_count") or 1)
             b_note = f" ({b_cnt} رسائل متتالية)" if b_cnt > 1 else ""
             transcript_lines.append(f"[{idx}] {role}{b_note}: {sc_txt}")
@@ -1667,18 +1750,20 @@ class GeminiSalesBrain:
 
         study_sys = (
             "أنت محلل مبيعات خبير وتلميذ ذكي يدرس محادثة حقيقية رد فيها المالك (تامر) يدوياً على عميل تداول/فوركس في تيليجرام.\n"
-            "مهمتك فهم المنطق البيعي الحقيقي وراء ردود تامر، وليس مجرد تلخيص الكلام.\n"
+            "مهمتك فهم المنطق البيعي الحقيقي وراء ردود تامر اليدوية فقط، وليس مجرد تلخيص الكلام.\n"
             "قواعد صارمة:\n"
+            "- تجاهل تماماً أي سطر موسوم بـ «رسالة حملة آلية/بوت (ليست رداً يدوياً)» — ممنوع استخراجه داخل golden_examples أو اعتباره أسلوب تامر أو بناء proposed_rule عليه.\n"
             "- ممنوع حفظ أسماء أشخاص أو أرقام محافظ أو روابط خاصة أو مجاملات شخصية كأمثلة أو قواعد عامة.\n"
             "- لو الشات شكله شخصي أو مع صديق أو استثناء لمرة واحدة، اكتب تحذيراً واضحاً في pii_or_oneoff_warning وقلل أو ألغِ proposed_rule.\n"
-            "- في golden_examples استخرج من 1 إلى 3 أزواج حقيقية فقط (client_turn -> owner_reply) تستحق التقليد في المبيعات. يجب أن يكون owner_reply هو النص الفعلي اللي كتبه تامر حرفياً (منقّح فقط من الأسماء/الروابط الخاصة)، وممنوع تماماً كتابة وصف مثل «عرض التفاصيل وتقديم...»!\n"
+            "- في golden_examples استخرج من 1 إلى 3 أزواج حقيقية فقط من ردود «تامر (المالك - يدوي)» (client_turn -> owner_reply) تستحق التقليد في المبيعات. يجب أن يكون owner_reply هو النص الفعلي اللي كتبه تامر حرفياً (منقّح فقط من الأسماء/الروابط الخاصة)، وممنوع تماماً كتابة وصف مثل «عرض التفاصيل وتقديم...»!\n"
             "- حقل intent يجب أن يكون قيمة واحدة فقط من القائمة القياسية الإنجليزية: NETWORK_CHANNELS_ASK | ASK_WORK_METHOD | RATE_CARD_ASK | TRIAL_ASK | PRICE_OBJECTION | TRUST_OBJECTION | AD_FREQUENCY_OBJECTION | STOP_SERVICE | GENERAL_NEGOTIATION | OWNER_REFERRAL.\n"
+            "- حقل policy_conflict_warning_ar: لو أي مثال في golden_examples يتعارض مع سياسة تامر الحالية أو القواعد النشطة (مثل عرض تجربة مجانية مبكراً على استفسار أولي، تبرير بظروف شخصية، عبارات AI مكررة/إيموجي رخيص، وعد ضمان أرقام، أو اقتراح العمل بدون أدمن)، اكتب تحذيراً عربياً واضحاً ومختصراً يشرح التعارض، وإلا اتركه null.\n"
             "- proposed_rule تكون null إلا إذا ظهرت قاعدة بيع عامة متكررة تستحق التعميم. لو اقترحت قاعدة وتعارضت مع رقم قاعدة قديمة، ضعه في deactivate_rule_ids.\n"
             "- لا تذكر كلمة AutoTele أبداً.\n"
             "أرجع JSON فقط بهذا الشكل الدقيق:\n"
             '{"chat_summary_ar":str,"why_owner_replied_ar":str,"style_signals_ar":str,'
             '"golden_examples":[{"client_turn":str,"owner_reply":str,"intent":str,"scenario_note":str}],'
-            '"proposed_rule":str|null,"deactivate_rule_ids":[int],"pii_or_oneoff_warning":str|null}'
+            '"proposed_rule":str|null,"deactivate_rule_ids":[int],"pii_or_oneoff_warning":str|null,"policy_conflict_warning_ar":str|null}'
         )
         correction_block = ""
         if owner_correction and str(owner_correction).strip():
@@ -1729,12 +1814,19 @@ class GeminiSalesBrain:
                 )
 
                 clean_examples: List[Dict[str, str]] = []
+                skipped_auto_ex = 0
                 for ex in (parsed.get("golden_examples") or [])[:3]:
                     if not isinstance(ex, dict):
                         continue
                     ct = str(ex.get("client_turn") or "").strip()[:360]
                     or_ = str(ex.get("owner_reply") or "").strip()[:480]
                     if ct and or_:
+                        norm_or = re.sub(r"\s+", " ", or_.lower()).strip()
+                        if _AUTO_OUTREACH_REPLY_MARKERS_RE.search(or_) or (
+                            norm_or and any(norm_or == a or (len(norm_or) >= 20 and norm_or in a) for a in auto_turn_norms)
+                        ):
+                            skipped_auto_ex += 1
+                            continue
                         raw_int = str(ex.get("intent") or "").upper().strip()
                         if not re.fullmatch(r"[A-Z][A-Z0-9_]{2,40}", raw_int):
                             raw_int = self.router.route(ct).intent
@@ -1758,6 +1850,15 @@ class GeminiSalesBrain:
 
                 raw_warn = parsed.get("pii_or_oneoff_warning")
                 warn_txt = str(raw_warn).strip()[:240] if raw_warn and str(raw_warn).strip().lower() != "null" else None
+                if skipped_auto_ex:
+                    auto_note = f"تم استبعاد {skipped_auto_ex} مثال من رسالة حملة آلية/بوت تلقائياً."
+                    warn_txt = f"{warn_txt} | {auto_note}" if warn_txt else auto_note
+
+                raw_pol = parsed.get("policy_conflict_warning_ar")
+                llm_pol = str(raw_pol).strip()[:280] if raw_pol and str(raw_pol).strip().lower() != "null" else None
+                det_pol = detect_golden_example_policy_conflicts(clean_examples, config_store=self.config_store)
+                pol_parts = [p for p in (llm_pol, det_pol) if p]
+                policy_warn_txt = " | ".join(dict.fromkeys(pol_parts))[:380] if pol_parts else None
 
                 return ManualChatStudyResult(
                     target_label=target_label,
@@ -1768,6 +1869,7 @@ class GeminiSalesBrain:
                     proposed_rule=prop_rule,
                     deactivate_rule_ids=clean_ids,
                     pii_or_oneoff_warning=warn_txt,
+                    policy_conflict_warning_ar=policy_warn_txt,
                     model_used=model_name,
                     input_tokens=in_t,
                     output_tokens=out_t,

@@ -719,7 +719,7 @@ def render_learning_center_screen(stats: Dict[str, Any], recent_edits: List[Dict
 
     kb = {"inline_keyboard": [
         [
-            {"text": "🎓 دراسة شات يدوي (/learn @user)", "callback_data": "sc:learn:study_prompt"},
+            {"text": "🎓 دراسة شات يدوي", "callback_data": "sc:learn:study_prompt"},
         ],
         [
             {"text": "🧠 توجيه جديد للذكاء", "callback_data": "sc:learn:inst_add"},
@@ -740,6 +740,53 @@ def render_learning_center_screen(stats: Dict[str, Any], recent_edits: List[Dict
     return "\n".join(lines), kb
 
 
+def render_recent_manual_picker(
+    items: List[Dict[str, Any]],
+    temp_error: bool = False,
+) -> tuple:
+    """Mobile-first inline picker showing the last 5 private chats Tamer personally replied to."""
+    action_row = [
+        {"text": "🔄 تحديث القائمة", "callback_data": "sc:study_picker:refresh"},
+        {"text": "🔍 كتابة يوزر آخر", "callback_data": "sc:learn:study_manual_input"},
+        {"text": "↩️ رجوع", "callback_data": "sc:nav:learn"},
+    ]
+    if temp_error:
+        return (
+            "<b>⏳ تيليجرام يواجه بطئاً مؤقتاً الآن</b>\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            "تعذر جلب آخر 5 محادثات يدوية حالياً بسبب ضغط مؤقت.\n"
+            "جرّب «🔄 تحديث القائمة» بعد ثوانٍ أو اكتب يوزرنيم العميل مباشرة.",
+            {"inline_keyboard": [action_row]},
+        )
+
+    if not items:
+        return (
+            "<b>🎓 دراسة شات يدوي — آخر 5 محادثات</b>\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            "مفيش محادثات يدوية حديثة مسجّلة حالياً.\n"
+            "اضغط «🔄 تحديث القائمة» أو «🔍 كتابة يوزر آخر» لإدخال اليوزر/ID مباشرة.",
+            {"inline_keyboard": [action_row]},
+        )
+
+    lines = [
+        "<b>🎓 دراسة شات يدوي — آخر 5 محادثات</b>",
+        "<i>اختر عميلاً رديت عليه بنفسك لأقرأ الشات وأحلّل ليه رديت كده (لن أحفظ أي شيء بدون موافقتك):</i>",
+        "━━━━━━━━━━━━━━━━━━",
+    ]
+    rows: List[List[Dict[str, str]]] = []
+    for idx, it in enumerate(items[:5], start=1):
+        uid = int(it["user_id"])
+        uname = str(it.get("username") or "").strip().lstrip("@")
+        disp = str(it.get("display_name") or "").strip()
+        label = f"@{uname}" if uname else (disp or str(uid))
+        rel = str(it.get("rel_time_ar") or "الآن").strip()
+        btn_label = f"{idx}. {label[:24]} · {rel}"
+        lines.append(f"<b>{idx}.</b> {esc(label, 28)} <i>· {esc(rel)}</i>")
+        rows.append([{"text": btn_label, "callback_data": f"sc:study_uid:{uid}"}])
+    rows.append(action_row)
+    return "\n".join(lines), {"inline_keyboard": rows}
+
+
 def render_manual_study_card(study_key: str, study: Dict[str, Any], target_label: str) -> tuple:
     """Render the Human-in-the-Loop Apprenticeship Approval Card before persisting ANY learning."""
     model_used = esc(study.get("model_used") or "coach")
@@ -749,6 +796,9 @@ def render_manual_study_card(study_key: str, study: Dict[str, Any], target_label
         f"⚡ <code>{model_used}</code>  |  💰 <code>${cost:.5f}</code>",
         "━━━━━━━━━━━━━━━━━━",
     ]
+    policy_warn = study.get("policy_conflict_warning_ar")
+    if policy_warn:
+        lines.append(f"⚠️ <b>تعارض مع سياستك الحالية:</b> {esc(policy_warn, 360)}\n")
     warn = study.get("pii_or_oneoff_warning")
     if warn:
         lines.append(f"⚠️ <b>تحذير:</b> {esc(warn, 240)}\n")

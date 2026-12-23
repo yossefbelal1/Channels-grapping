@@ -8,13 +8,15 @@ and Global Single-Lane AccountDispatchQueue.
 """
 
 import asyncio
+import datetime
 import io
 import json
 import logging
 import os
 import random
+import re
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from psycopg2.extras import RealDictCursor
 
@@ -34,6 +36,7 @@ from app.sales_copilot.bot_ui import (
     render_learning_center_screen,
     render_manual_study_card,
     render_queue_screen,
+    render_recent_manual_picker,
     render_referral_handoff_card,
     render_settings_screen,
     render_simulator_result,
@@ -61,7 +64,12 @@ from app.sales_copilot.scheduled_outbox import (
 )
 from app.sales_copilot.style_memory import StyleMemoryStore
 from app.sales_copilot.styles import detect_language
-from app.sales_copilot.unread_scanner import TelegramTemporaryError, UnreadLeadScanner, classify_dialog_turn_mode
+from app.sales_copilot.unread_scanner import (
+    TelegramTemporaryError,
+    UnreadLeadScanner,
+    classify_dialog_turn_mode,
+    is_transient_telegram_error,
+)
 from app.sales_copilot.voice_transcriber import VoiceTranscriber
 
 logger = logging.getLogger(__name__)
@@ -101,6 +109,95 @@ MAX_AI_TURNS_PER_CHAT = int(os.getenv("COPILOT_MAX_AI_TURNS", "20"))
 TERMINAL_STAGES = {"CLOSED_WON", "DECLINED", "DO_NOT_CONTACT"}
 CARD_MSGS_PREFIX = "copilot:card_msgs:"
 UNREAD_QUEUE_KEY = "copilot:unread_queue"
+RECENT_MANUAL_CHATS_KEY = "copilot:recent_manual_chats"
+RECENT_MANUAL_META_KEY = "copilot:recent_manual_meta"
+RECENT_MANUAL_MAX_KEEP = 30
+RECENT_MANUAL_TTL_SEC = 14 * 86400  # 14 days
+
+_AUTOMATED_OUTREACH_MARKERS_RE = re.compile(
+    r"(?:محتاج\s*مدير\s*[إا]علانات|"
+    r"---\s*فترة\s*تجريبية\s*مجانا\s*---|"
+    r"فترة\s*تجريبية\s*مجانا\s*للت[أا]كد\s*من\s*شغلي|"
+    r"شغلي\s*تبادل\s*[إا]علاني\s*استهداف|"
+    r"و\s*دي\s*بعض\s*صور\s*نمو\s*قنواتنا|"
+    r"بعض\s*صور\s*نمو\s*قنواتنا)",
+    re.IGNORECASE,
+)
+
+
+def _norm_auto_text(text: str) -> str:
+    s = re.sub(r"[أإآ]", "ا", (text or "").lower())
+    s = re.sub(r"[\u064B-\u0652\u0640]", "", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def is_automated_outreach_or_bot_message(
+    text: str,
+    sender_role: Optional[str] = None,
+    telegram_msg_id: Optional[int] = None,
+    known_auto_msg_ids: Optional[Set[int]] = None,
+    known_auto_texts: Optional[Set[str]] = None,
+    dispatch_queue=None,
+) -> bool:
+    """Return True if a message was sent by automated Outreach/Auto-Reply/Copilot rather than manually by Tamer."""
+    role = str(sender_role or "").lower().strip()
+    if role in ("ai_copilot", "outreach", "auto_reply", "automated_outreach", "bot", "system"):
+        return True
+    if telegram_msg_id is not None:
+        try:
+            mid_int = int(telegram_msg_id)
+            if known_auto_msg_ids and mid_int in known_auto_msg_ids:
+                return True
+            if dispatch_queue is not None and dispatch_queue.is_self_sent(mid_int):
+                return True
+        except (TypeError, ValueError):
+            pass
+    raw = str(text or "").strip()
+    if not raw:
+        return False
+    if _AUTOMATED_OUTREACH_MARKERS_RE.search(raw):
+        return True
+    if known_auto_texts:
+        norm = _norm_auto_text(raw)
+        if len(norm) >= 6:
+            for auto_t in known_auto_texts:
+                if not auto_t:
+                    continue
+                if norm == auto_t or (len(auto_t) >= 18 and auto_t[:36] in norm):
+                    return True
+    return False
+
+
+def format_relative_time_ar(unix_ts: float, now_ts: Optional[float] = None) -> str:
+    """Format a compact Arabic relative age like 'الآن', 'منذ 10 د', 'منذ 3 س', 'منذ 2 ي'."""
+    ref = time.time() if now_ts is None else float(now_ts)
+    diff = max(0.0, ref - float(unix_ts or 0.0))
+    if diff < 60:
+        return "الآن"
+    if diff < 3600:
+        return f"منذ {int(diff // 60)} د"
+    if diff < 86400:
+        return f"منذ {int(diff // 3600)} س"
+    return f"منذ {int(diff // 86400)} ي"
+
+
+def _msg_unix_ts(raw_dt: Any) -> float:
+    if raw_dt is None:
+        return time.time()
+    if isinstance(raw_dt, (int, float)):
+        return float(raw_dt)
+    if isinstance(raw_dt, datetime.datetime):
+        dt = raw_dt if raw_dt.tzinfo is not None else raw_dt.replace(tzinfo=datetime.timezone.utc)
+        return dt.timestamp()
+    if isinstance(raw_dt, str) and raw_dt.strip():
+        try:
+            dt = datetime.datetime.fromisoformat(raw_dt.strip().replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=datetime.timezone.utc)
+            return dt.timestamp()
+        except Exception:
+            pass
+    return time.time()
 
 
 def merge_messages_into_turns(messages: List[Dict[str, Any]], max_turns: int = 5) -> List[Dict[str, Any]]:
@@ -217,6 +314,8 @@ class SalesCopilotEngine:
         self._study_cache: Dict[str, Dict[str, Any]] = {}
         self._manual_nudge_tasks: Dict[int, asyncio.Task] = {}
         self._manual_nudge_cooldown: Dict[int, float] = {}
+        self._recent_manual_mem: Dict[int, Dict[str, Any]] = {}
+        self._me_id: Optional[int] = None
 
     def _conn(self):
         if self.db_helper is not None:
@@ -239,11 +338,273 @@ class SalesCopilotEngine:
             except Exception:
                 pass
 
-    # ── AI Sales Agent Apprenticeship (/learn @username + Smart Nudge) ────────
+    # ── AI Sales Agent Apprenticeship (/learn @username + Hybrid Picker) ────
+
+    def _load_auto_message_signatures(self, conv_id: Optional[int] = None) -> Tuple[Set[int], Set[str]]:
+        """Safely fetch DB message IDs sent by Copilot & campaign template texts for automated-message filtering."""
+        auto_ids: Set[int] = set()
+        auto_texts: Set[str] = set()
+        conn = self._conn()
+        if conn is None:
+            return auto_ids, auto_texts
+        try:
+            with conn.cursor() as cur:
+                if conv_id is not None:
+                    cur.execute(
+                        """
+                        SELECT telegram_msg_id FROM conversation_messages
+                        WHERE conversation_id = %s
+                          AND sender_role IN ('ai_copilot', 'outreach', 'auto_reply', 'automated_outreach')
+                          AND telegram_msg_id IS NOT NULL;
+                        """,
+                        (int(conv_id),),
+                    )
+                    for row in cur.fetchall() or []:
+                        val = row.get("telegram_msg_id") if isinstance(row, dict) else row[0]
+                        if val is not None:
+                            auto_ids.add(int(val))
+                cur.execute(
+                    "SELECT message_text, auto_reply_message_text FROM campaigns LIMIT 50;"
+                )
+                for row in cur.fetchall() or []:
+                    if isinstance(row, dict):
+                        vals = (row.get("message_text"), row.get("auto_reply_message_text"))
+                    else:
+                        vals = (row[0], row[1] if len(row) > 1 else None)
+                    for v in vals:
+                        nt = _norm_auto_text(str(v or ""))
+                        if len(nt) >= 10:
+                            auto_texts.add(nt)
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        return auto_ids, auto_texts
+
+    def record_recent_manual_chat(
+        self,
+        user_id: int,
+        username: str = "",
+        display_name: str = "",
+        ts: Optional[float] = None,
+    ) -> None:
+        """Record a genuine manual outgoing private chat in Redis Sorted Set (top 30, TTL 14d)."""
+        try:
+            uid = int(user_id or 0)
+        except (TypeError, ValueError):
+            return
+        if uid <= 0 or uid == 777000 or (self._me_id and uid == int(self._me_id)):
+            return
+        score_ts = float(ts if ts is not None else time.time())
+        clean_uname = str(username or "").strip().lstrip("@")
+        clean_disp = str(display_name or "").strip()
+        label = f"@{clean_uname}" if clean_uname else (clean_disp or str(uid))
+        meta = {
+            "user_id": uid,
+            "username": clean_uname,
+            "display_name": clean_disp or label,
+            "label": label,
+            "last_ts": score_ts,
+        }
+        prev = self._recent_manual_mem.get(uid)
+        if not prev or score_ts >= float(prev.get("last_ts", 0.0)):
+            self._recent_manual_mem[uid] = meta
+        if self.redis_conn is not None:
+            try:
+                if hasattr(self.redis_conn, "zadd"):
+                    self.redis_conn.zadd(RECENT_MANUAL_CHATS_KEY, {str(uid): score_ts})
+                if hasattr(self.redis_conn, "zremrangebyrank"):
+                    self.redis_conn.zremrangebyrank(RECENT_MANUAL_CHATS_KEY, 0, -(RECENT_MANUAL_MAX_KEEP + 1))
+                if hasattr(self.redis_conn, "expire"):
+                    self.redis_conn.expire(RECENT_MANUAL_CHATS_KEY, RECENT_MANUAL_TTL_SEC)
+                if hasattr(self.redis_conn, "hset"):
+                    self.redis_conn.hset(RECENT_MANUAL_META_KEY, str(uid), json.dumps(meta, ensure_ascii=False))
+                if hasattr(self.redis_conn, "expire"):
+                    self.redis_conn.expire(RECENT_MANUAL_META_KEY, RECENT_MANUAL_TTL_SEC)
+            except Exception as exc:
+                logger.debug(f"record_recent_manual_chat Redis note: {exc}")
+
+    async def get_recent_manual_chats(self, limit: int = 5, force_refresh: bool = False) -> List[Dict[str, Any]]:
+        """
+        Hybrid Last-5 Manual Chats resolver:
+          1) Read live Redis Sorted Set `copilot:recent_manual_chats` (0ms).
+          2) If Redis has < limit entries (cold start) or force_refresh=True, backfill from
+             `user_client.iter_dialogs(limit=50, archived=False)` filtering private non-bot non-self
+             users with genuine manual outgoing messages (guarded by TelegramTemporaryError).
+        """
+        now_ts = time.time()
+        by_uid: Dict[int, Dict[str, Any]] = {}
+
+        # 1. Live Redis Sorted Set
+        if self.redis_conn is not None and hasattr(self.redis_conn, "zrevrange"):
+            try:
+                raw_rows = self.redis_conn.zrevrange(RECENT_MANUAL_CHATS_KEY, 0, max(limit, 10) - 1, withscores=True) or []
+                for member, score in raw_rows:
+                    ms = member.decode("utf-8") if isinstance(member, bytes) else str(member)
+                    if not ms.isdigit():
+                        continue
+                    uid = int(ms)
+                    if uid <= 0 or uid == 777000 or (self._me_id and uid == int(self._me_id)):
+                        continue
+                    meta_obj: Dict[str, Any] = {}
+                    if hasattr(self.redis_conn, "hget"):
+                        raw_m = self.redis_conn.hget(RECENT_MANUAL_META_KEY, ms)
+                        if raw_m:
+                            meta_obj = json.loads(raw_m.decode("utf-8") if isinstance(raw_m, bytes) else raw_m)
+                    uname = str(meta_obj.get("username") or "").strip().lstrip("@")
+                    disp = str(meta_obj.get("display_name") or "").strip()
+                    by_uid[uid] = {
+                        "user_id": uid,
+                        "username": uname,
+                        "display_name": disp or (f"@{uname}" if uname else str(uid)),
+                        "label": str(meta_obj.get("label") or (f"@{uname}" if uname else (disp or str(uid)))),
+                        "last_ts": float(score),
+                    }
+            except Exception as exc:
+                logger.debug(f"get_recent_manual_chats Redis read note: {exc}")
+
+        if not by_uid and self._recent_manual_mem:
+            for uid, meta_obj in self._recent_manual_mem.items():
+                by_uid[int(uid)] = dict(meta_obj)
+
+        # 2. Cold-start / explicit refresh backfill from Telethon iter_dialogs(limit=50, archived=False)
+        need_backfill = (len(by_uid) < int(limit) or bool(force_refresh)) and self.user_client is not None
+        if need_backfill:
+            dialogs: List[Any] = []
+            last_err: Optional[Exception] = None
+            for attempt in range(2):
+                dialogs = []
+                try:
+                    if hasattr(self.user_client, "iter_dialogs"):
+                        try:
+                            async for dlg in self.user_client.iter_dialogs(limit=50, archived=False):
+                                dialogs.append(dlg)
+                        except TypeError:
+                            dialogs = []
+                            async for dlg in self.user_client.iter_dialogs(limit=50):
+                                dialogs.append(dlg)
+                    elif hasattr(self.user_client, "get_dialogs"):
+                        dialogs = await self.user_client.get_dialogs(limit=50)
+                    last_err = None
+                    break
+                except Exception as exc:
+                    if not is_transient_telegram_error(exc):
+                        raise
+                    last_err = exc
+                    logger.warning(
+                        f"get_recent_manual_chats: transient Telegram error on GetDialogs "
+                        f"(attempt {attempt + 1}/2): {type(exc).__name__}: {exc}"
+                    )
+                    if attempt == 0:
+                        await asyncio.sleep(2.0)
+            if last_err is not None:
+                if by_uid:
+                    logger.warning("get_recent_manual_chats: serving cached Redis items after transient Telegram error.")
+                else:
+                    raise TelegramTemporaryError(
+                        "تيليجرام يواجه بطئاً مؤقتاً الآن (GetDialogsRequest)."
+                    ) from last_err
+            else:
+                _, known_auto_texts = self._load_auto_message_signatures()
+                history_lookups = 0
+                for dlg in dialogs:
+                    if not getattr(dlg, "is_user", False):
+                        continue
+                    ent = getattr(dlg, "entity", None)
+                    if not ent:
+                        continue
+                    if (
+                        getattr(ent, "bot", False)
+                        or getattr(ent, "is_self", False)
+                        or getattr(ent, "deleted", False)
+                        or getattr(ent, "broadcast", False)
+                        or getattr(ent, "megagroup", False)
+                    ):
+                        continue
+                    uid = int(getattr(ent, "id", 0) or 0)
+                    if uid <= 0 or uid == 777000 or (self._me_id and uid == int(self._me_id)):
+                        continue
+                    uname = str(getattr(ent, "username", "") or "").strip().lstrip("@")
+                    first = str(getattr(ent, "first_name", "") or "").strip()
+                    last = str(getattr(ent, "last_name", "") or "").strip()
+                    disp = " ".join(p for p in (first, last) if p).strip() or (f"@{uname}" if uname else str(uid))
+
+                    found_ts: Optional[float] = None
+                    top_msg = getattr(dlg, "message", None)
+                    if top_msg is not None and bool(getattr(top_msg, "out", False)):
+                        t_txt = str(getattr(top_msg, "raw_text", None) or getattr(top_msg, "message", None) or "").strip()
+                        t_id = getattr(top_msg, "id", None)
+                        if not is_automated_outreach_or_bot_message(
+                            t_txt,
+                            telegram_msg_id=t_id,
+                            known_auto_texts=known_auto_texts,
+                            dispatch_queue=self.dispatch_queue,
+                        ):
+                            found_ts = _msg_unix_ts(getattr(top_msg, "date", None))
+
+                    # If top message is incoming (or automated), inspect up to last 6 msgs for a genuine manual reply
+                    if found_ts is None and history_lookups < 15 and hasattr(self.user_client, "get_messages"):
+                        history_lookups += 1
+                        try:
+                            recent_msgs = await self.user_client.get_messages(ent, limit=6)
+                            for m in list(recent_msgs or []):
+                                if not bool(getattr(m, "out", False)):
+                                    continue
+                                m_txt = str(getattr(m, "raw_text", None) or getattr(m, "message", None) or "").strip()
+                                if not m_txt:
+                                    continue
+                                if is_automated_outreach_or_bot_message(
+                                    m_txt,
+                                    telegram_msg_id=getattr(m, "id", None),
+                                    known_auto_texts=known_auto_texts,
+                                    dispatch_queue=self.dispatch_queue,
+                                ):
+                                    continue
+                                found_ts = _msg_unix_ts(getattr(m, "date", None))
+                                break
+                        except Exception as exc:
+                            if is_transient_telegram_error(exc):
+                                break
+                            logger.debug(f"get_recent_manual_chats: dialog history check skipped for {uid}: {exc}")
+
+                    if found_ts is not None:
+                        existing = by_uid.get(uid)
+                        if not existing or found_ts > float(existing.get("last_ts", 0.0)):
+                            by_uid[uid] = {
+                                "user_id": uid,
+                                "username": uname,
+                                "display_name": disp,
+                                "label": f"@{uname}" if uname else disp,
+                                "last_ts": float(found_ts),
+                            }
+                            self.record_recent_manual_chat(uid, username=uname, display_name=disp, ts=found_ts)
+
+        ranked = sorted(by_uid.values(), key=lambda x: float(x.get("last_ts", 0.0)), reverse=True)[: int(limit)]
+        for it in ranked:
+            it["rel_time_ar"] = format_relative_time_ar(float(it.get("last_ts", 0.0)), now_ts=now_ts)
+        return ranked
+
+    async def _show_recent_manual_picker(
+        self,
+        chat_id: int,
+        edit_msg_id: Optional[int] = None,
+        force_refresh: bool = False,
+    ) -> None:
+        try:
+            items = await self.get_recent_manual_chats(limit=5, force_refresh=force_refresh)
+            txt, kb = render_recent_manual_picker(items, temp_error=False)
+        except TelegramTemporaryError as tg_err:
+            logger.warning(f"Copilot recent manual picker temp error: {tg_err}")
+            txt, kb = render_recent_manual_picker([], temp_error=True)
+        if edit_msg_id:
+            await self.control_bot.edit_message_text(edit_msg_id, txt, reply_markup=kb, chat_id=chat_id)
+        else:
+            await self.control_bot.send_message(txt, reply_markup=kb, chat_id=chat_id)
 
     @staticmethod
     def merge_raw_messages_into_turns(raw_msgs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """Merge consecutive multi-bubble messages from the same sender into clean chronological turns."""
+        """Merge consecutive multi-bubble messages by role while keeping automated outreach isolated."""
         turns: List[Dict[str, Any]] = []
         for rm in raw_msgs or []:
             txt = str(rm.get("content_text") or rm.get("text") or "").strip()
@@ -253,8 +614,18 @@ class SalesCopilotEngine:
             if low in ("[empty]", "[sticker]", "[client sent a sticker]", "[tamer sent a sticker]"):
                 continue
             role_raw = str(rm.get("sender_role") or rm.get("role") or "lead").lower()
-            norm = "lead" if role_raw in ("lead", "user", "client", "inbound") else "tamer"
-            canonical_role = "lead" if norm == "lead" else "tamer_human"
+            is_auto = bool(rm.get("is_automated")) or role_raw in (
+                "automated_outreach", "outreach", "auto_reply", "ai_copilot", "bot", "system"
+            )
+            if is_auto:
+                norm = "auto"
+                canonical_role = "automated_outreach"
+            elif role_raw in ("lead", "user", "client", "inbound"):
+                norm = "lead"
+                canonical_role = "lead"
+            else:
+                norm = "tamer"
+                canonical_role = "tamer_human"
             if turns and turns[-1]["_norm"] == norm:
                 turns[-1]["content_text"] += "\n" + txt
                 turns[-1]["bubble_count"] += 1
@@ -262,6 +633,7 @@ class SalesCopilotEngine:
                 turns.append({
                     "_norm": norm,
                     "sender_role": canonical_role,
+                    "is_automated": is_auto,
                     "content_text": txt,
                     "bubble_count": 1,
                     "created_at": str(rm.get("created_at") or ""),
@@ -406,6 +778,7 @@ class SalesCopilotEngine:
             }
 
             raw_msgs: List[Dict[str, Any]] = []
+            known_auto_ids, known_auto_texts = self._load_auto_message_signatures(conv_id=conv_id)
             if self.user_client is not None and hasattr(self.user_client, "get_entity") and hasattr(self.user_client, "get_messages"):
                 entity_ref: Any = int(conv["telegram_user_id"]) if (conv and conv.get("telegram_user_id")) else (
                     int(clean_target) if clean_target.isdigit() else clean_target
@@ -420,13 +793,33 @@ class SalesCopilotEngine:
                         return None
                     if getattr(entity, "username", None):
                         target_label = f"@{entity.username}"
+                    elif clean_target.isdigit():
+                        fn = str(getattr(entity, "first_name", "") or "").strip()
+                        ln = str(getattr(entity, "last_name", "") or "").strip()
+                        full_nm = " ".join(p for p in (fn, ln) if p).strip()
+                        if full_nm:
+                            target_label = full_nm
                     tg_msgs = await self.user_client.get_messages(entity, limit=25)
                     for m in reversed(list(tg_msgs or [])):
                         txt = (getattr(m, "raw_text", None) or getattr(m, "message", None) or "").strip()
                         if not txt:
                             continue
+                        is_out = bool(getattr(m, "out", False))
+                        if is_out:
+                            is_auto = is_automated_outreach_or_bot_message(
+                                txt,
+                                telegram_msg_id=getattr(m, "id", None),
+                                known_auto_msg_ids=known_auto_ids,
+                                known_auto_texts=known_auto_texts,
+                                dispatch_queue=self.dispatch_queue,
+                            )
+                            s_role = "automated_outreach" if is_auto else "tamer_human"
+                        else:
+                            is_auto = False
+                            s_role = "lead"
                         raw_msgs.append({
-                            "sender_role": "tamer_human" if bool(getattr(m, "out", False)) else "lead",
+                            "sender_role": s_role,
+                            "is_automated": is_auto,
                             "content_text": txt,
                             "created_at": str(getattr(m, "date", "") or ""),
                         })
@@ -434,12 +827,36 @@ class SalesCopilotEngine:
                     logger.warning(f"ManualChatStudy: Telethon read failed for {target_label}: {type(tg_err).__name__}: {tg_err}")
 
             if not raw_msgs and conv_id:
-                raw_msgs = self.get_conversation_history(int(conv_id), max_messages=25)
+                for hm in self.get_conversation_history(int(conv_id), max_messages=25):
+                    h_role = str(hm.get("sender_role") or "lead").lower()
+                    h_txt = str(hm.get("content_text") or "").strip()
+                    h_is_out = h_role not in ("lead", "user", "client", "inbound")
+                    h_is_auto = h_is_out and is_automated_outreach_or_bot_message(
+                        h_txt,
+                        sender_role=h_role,
+                        telegram_msg_id=hm.get("telegram_msg_id"),
+                        known_auto_msg_ids=known_auto_ids,
+                        known_auto_texts=known_auto_texts,
+                        dispatch_queue=self.dispatch_queue,
+                    )
+                    raw_msgs.append({
+                        "sender_role": "automated_outreach" if h_is_auto else ("tamer_human" if h_is_out else "lead"),
+                        "is_automated": h_is_auto,
+                        "content_text": h_txt,
+                        "created_at": str(hm.get("created_at") or ""),
+                    })
 
             turns = self.merge_raw_messages_into_turns(raw_msgs)
             if not turns:
                 await self.control_bot.send_message(
                     f"⚠️ لم أجد رسائل كافية لدراسة الشات <b>{esc(target_label)}</b>.",
+                    chat_id=chat_id,
+                )
+                return None
+            if not any(str(t.get("sender_role") or "") == "tamer_human" for t in turns):
+                await self.control_bot.send_message(
+                    f"⚠️ لم أجد ردوداً يدوية منك داخل <b>{esc(target_label)}</b> — الرسائل الصادرة كلها رسائل حملة آلية/بوت فقط.\n"
+                    "<i>(لا يتم التعلّم من القوالب الآلية لحماية أسلوبك الحقيقي.)</i>",
                     chat_id=chat_id,
                 )
                 return None
@@ -575,6 +992,7 @@ class SalesCopilotEngine:
         try:
             me = await self.user_client.get_me()
             if me and getattr(me, "id", None):
+                self._me_id = int(me.id)
                 self.control_bot.add_owner_id(int(me.id))
         except Exception:
             pass
@@ -1460,12 +1878,53 @@ class SalesCopilotEngine:
             chat_id = getattr(event, "chat_id", None)
             if not chat_id:
                 return
+            txt = (getattr(event, "raw_text", "") or "").strip()
+
+            # Track genuine manual outgoing private chats in Redis (even if not yet in lead_conversations!)
+            try:
+                uid = int(chat_id)
+                if uid > 0 and uid != 777000 and (not self._me_id or uid != int(self._me_id)):
+                    chat_ent = None
+                    if hasattr(event, "get_chat"):
+                        try:
+                            chat_ent = await event.get_chat()
+                        except Exception:
+                            chat_ent = None
+                    is_bad_target = bool(
+                        chat_ent is not None
+                        and (
+                            getattr(chat_ent, "bot", False)
+                            or getattr(chat_ent, "is_self", False)
+                            or getattr(chat_ent, "broadcast", False)
+                            or getattr(chat_ent, "megagroup", False)
+                        )
+                    )
+                    if not is_bad_target:
+                        _, known_auto_texts = self._load_auto_message_signatures()
+                        if not is_automated_outreach_or_bot_message(
+                            txt,
+                            telegram_msg_id=msg_id,
+                            known_auto_texts=known_auto_texts,
+                            dispatch_queue=self.dispatch_queue,
+                        ):
+                            uname = str(getattr(chat_ent, "username", "") or "").strip().lstrip("@") if chat_ent else ""
+                            fn = str(getattr(chat_ent, "first_name", "") or "").strip() if chat_ent else ""
+                            ln = str(getattr(chat_ent, "last_name", "") or "").strip() if chat_ent else ""
+                            disp = " ".join(p for p in (fn, ln) if p).strip()
+                            self.record_recent_manual_chat(
+                                uid,
+                                username=uname,
+                                display_name=disp,
+                                ts=_msg_unix_ts(getattr(event, "date", None)),
+                            )
+            except Exception as rec_err:
+                logger.debug(f"Manual chat tracker note: {rec_err}")
+
             conv = self.lookup_or_create_conversation(chat_id, "")
             if conv is None:
                 return
 
             conv_id = conv["id"]
-            txt = (getattr(event, "raw_text", "") or "").strip()
             if txt:
                 self.record_message(
                     conversation_id=conv_id,
@@ -3072,6 +3531,14 @@ class SalesCopilotEngine:
             await self.study_manual_chat(chat_id, "", conv_id=int(parts[2]))
             return
 
+        if action == "study_uid" and len(parts) >= 3:
+            await self.study_manual_chat(chat_id, str(parts[2]).strip())
+            return
+
+        if action == "study_picker" and len(parts) >= 3 and parts[2] == "refresh":
+            await self._show_recent_manual_picker(chat_id, edit_msg_id=bot_msg_id, force_refresh=True)
+            return
+
         if action == "study_nudge_skip" and len(parts) >= 3:
             if bot_msg_id:
                 await self.control_bot.edit_message_text(bot_msg_id, "👍 تمام، تم تجاهل اقتراح دراسة الشات.", chat_id=chat_id)
@@ -3105,6 +3572,9 @@ class SalesCopilotEngine:
         if action == "learn" and len(parts) >= 3:
             sub = parts[2]
             if sub == "study_prompt":
+                await self._show_recent_manual_picker(chat_id, edit_msg_id=bot_msg_id, force_refresh=False)
+                return
+            if sub == "study_manual_input":
                 self.control_bot.set_chat_state(chat_id, {"mode": "learn_target", "expires_at": time.time() + 300})
                 await self.control_bot.send_message(
                     "🎓 <b>أرسل يوزرنيم العميل أو رابط المحادثة أو الـ ID</b>\n"
