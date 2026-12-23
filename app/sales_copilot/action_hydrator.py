@@ -14,6 +14,8 @@ import re
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional
 
+from app.sales_copilot.config_store import PERMANENT_NETWORK_FOLDER_URL
+
 _RAW_TRC20_RE = re.compile(r"\bT[1-9A-HJ-NP-Za-km-z]{33}\b")
 _RAW_EVM_RE = re.compile(r"\b0x[a-fA-F0-9]{40}\b")
 _RAW_PAY_ID_RE = re.compile(r"(?:pay\s*id|binance\s*id|بايننس\s*آي?\s*دي)\s*[:#]?\s*\d{6,12}", re.IGNORECASE)
@@ -88,15 +90,41 @@ def clean_awkward_admin_phrasing(text: str) -> str:
     return re.sub(r"[ \t]{2,}", " ", cleaned).strip()
 
 
-def clean_ai_tone_artifacts(text: str) -> str:
-    """Remove awkward admin phrasing and banned cheesy emojis (🤝 ❤️ 🔥 🚀)."""
+def format_network_folder_url_isolated(text: str, url: str = PERMANENT_NETWORK_FOLDER_URL) -> str:
+    """Ensure the permanent network folder URL sits on its own clean line with zero attached punctuation."""
+    if not text or not url:
+        return text
+    pat = re.compile(rf"[ \t(\[\{{\"«]*({re.escape(url)})[ \t.,;:!?،؛)\]\}}\"»]*", re.IGNORECASE)
+    if not pat.search(text):
+        return text
+    out_lines: List[str] = []
+    for line in text.splitlines():
+        if re.search(re.escape(url), line, re.IGNORECASE):
+            for p in pat.split(line):
+                seg = p.strip()
+                if not seg:
+                    continue
+                if seg.lower() == url.lower():
+                    out_lines.append(url)
+                else:
+                    seg_clean = seg.rstrip(".,;،؛")
+                    if seg_clean:
+                        out_lines.append(seg_clean)
+        else:
+            out_lines.append(line.strip())
+    return "\n".join(ln for ln in out_lines if ln).strip()
+
+
+def clean_ai_tone_artifacts(text: str, network_url: Optional[str] = None) -> str:
+    """Remove awkward admin phrasing, banned cheesy emojis (🤝 ❤️ 🔥 🚀), and isolate network folder URL."""
     if not text:
         return text
     cleaned = clean_awkward_admin_phrasing(text)
     cleaned = _BANNED_CHEESY_EMOJIS_RE.sub("", cleaned)
     # Collapse extra spaces per line while preserving newlines
     lines = [re.sub(r"[ \t]{2,}", " ", ln).strip() for ln in cleaned.splitlines()]
-    return "\n".join(ln for ln in lines if ln).strip()
+    joined = "\n".join(ln for ln in lines if ln).strip()
+    return format_network_folder_url_isolated(joined, url=network_url or PERMANENT_NETWORK_FOLDER_URL)
 
 
 @dataclass
@@ -203,6 +231,18 @@ class ActionHydrator:
         if _BANNED_AI_CLICHES_RE.search(text):
             res.warnings.append("صياغة AI مرفوضة: عبارة تسويقية مكررة")
             res.is_safe_for_autopilot = False
+
+        net_url = (
+            self.config_store.get_network_folder_url()
+            if self.config_store and hasattr(self.config_store, "get_network_folder_url")
+            else PERMANENT_NETWORK_FOLDER_URL
+        )
+        if net_url and net_url.lower() in text.lower():
+            for line in text.splitlines():
+                if net_url.lower() in line.lower() and line.strip() != net_url:
+                    res.warnings.append("رابط مجلد القنوات يجب أن يكون في سطر منفصل بدون علامات ترقيم ملاصقة")
+                    res.is_safe_for_autopilot = False
+                    break
 
         return res
 

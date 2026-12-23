@@ -1274,6 +1274,62 @@ class TestV25Hardening(unittest.IsolatedAsyncioTestCase):
         for cliche in ("قنواتنا متخصصة جداً", "أعضاء متفاعلين صح", "هتشوف الشغل المختلف على أصله"):
             self.assertFalse(hyd.validate_text(cliche).is_safe_for_autopilot)
 
+    def test_url_isolation_guard_and_handover_dialect_and_stage3_hesitation(self):
+        from app.sales_copilot.action_hydrator import format_network_folder_url_isolated
+        from app.sales_copilot.config_store import PERMANENT_NETWORK_FOLDER_URL
+        from app.sales_copilot.intent_router import compute_allow_trial_offer
+        from app.sales_copilot.styles import gulf_polite
+
+        url = PERMANENT_NETWORK_FOLDER_URL
+        store = CopilotConfigStore()
+        hyd = ActionHydrator(store)
+
+        # 1. Raw inline URL with trailing period/comma/colon is flagged by validate_text
+        for bad in (
+            f"دي قنواتنا: {url}. وبننشر كمان",
+            f"دي قنواتنا\n{url}.\nوبننشر كمان",
+            f"({url})، وبننشر كمان",
+        ):
+            r = hyd.validate_text(bad)
+            self.assertFalse(r.is_safe_for_autopilot, f"Should flag inline/punctuated URL: {bad!r}")
+
+        # 2. Formatter isolates URL cleanly on its own line with ZERO attached punctuation
+        for raw in (
+            f"دي قنواتنا الخاصة: {url}. وبعيد عن القائمة دي بننشر في 200+ قناة.",
+            f"دي قنواتنا الخاصة:\n{url},\nوبعيد عن القائمة دي بننشر في 200+ قناة.",
+            f"دي قنواتنا الخاصة ({url})، وبعيد عن القائمة دي بننشر في 200+ قناة.",
+        ):
+            cleaned = format_network_folder_url_isolated(raw, url=url)
+            url_lines = [ln for ln in cleaned.splitlines() if url in ln]
+            self.assertEqual(url_lines, [url], f"Expected clean isolated line from {raw!r}, got {cleaned!r}")
+            self.assertTrue(hyd.validate_text(cleaned).is_safe_for_autopilot, cleaned)
+
+        # 3. No fake Gulf persona on ar_gulf (prevents handover dialect trap)
+        self.assertIn("ممنوع تقليد اللهجة الخليجية", gulf_polite.STYLE_PROMPT)
+        self.assertIn("مصري", gulf_polite.STYLE_PROMPT)
+        self.assertIn("قائمتنا الدائمة", gulf_polite.STYLE_PROMPT)
+        self.assertIn("هدفك الأساسي حالياً", gulf_polite.STYLE_PROMPT)
+
+        # 4. Stage 3 natural hesitation triggers allow_trial_offer=True (strong channel only)
+        hesitation_msg = "والله أخاف التفاعل يكون ضعيف، بشوف وأرد عليك بعدين"
+        dec = IntentRouter(store).route(hesitation_msg)
+        self.assertTrue(
+            compute_allow_trial_offer(
+                latest_message=hesitation_msg,
+                recent_messages=[{"sender_role": "lead", "content_text": hesitation_msg}],
+                decision_intent=dec.intent,
+                channel_tier="STRONG_FREE_MONTH_ELIGIBLE",
+            )
+        )
+        self.assertFalse(
+            compute_allow_trial_offer(
+                latest_message=hesitation_msg,
+                recent_messages=[{"sender_role": "lead", "content_text": hesitation_msg}],
+                decision_intent=dec.intent,
+                channel_tier="WEAK_PREPAID_ONLY",
+            )
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -594,7 +594,7 @@ class GeminiSalesBrain:
         )
 
         sys_parts = [
-            "أنت مالك شبكة إعلانات فوركس وتداول واثق تكتب على تيليجرام. جاوب سؤال العميل مباشرة أولاً، ثم اختم بسؤال تأهيلي واحد قصير نحو اتفاق مدفوع. ممنوع نسخ القوالب أو الإيموجيز (0 إيموجي، ممنوع 🤝❤️🔥🚀) وممنوع كليشيهات AI.",
+            "أنت مالك شبكة إعلانات مصري واثق على تيليجرام. جاوب أولاً ثم اختم بسؤال واحد بسيط. 0 إيموجي، ممنوع نسخ القوالب.",
             decision.style_prompt,
         ]
         if has_v2_docs:
@@ -608,22 +608,27 @@ class GeminiSalesBrain:
             sys_parts.append(decision.playbook_snippet)
 
         sys_parts.append(
-            f"NETWORK_FOLDER_URL={net_url} | NETWORK_SIZE={PERMANENT_NETWORK_TOTAL_CHANNELS} قناة "
-            "(قائمتنا الدائمة لقنواتنا الخاصة + شبكة شركائنا المعلنين)."
+            f"OWNED_CHANNELS_URL={net_url} (قنواتنا الخاصة فقط — في سطر لوحده بدون نقطة بعده). "
+            f"PARTNER_TOTAL={PERMANENT_NETWORK_TOTAL_CHANNELS} قناة (مع شبكة شركائنا، مش كلها جوه الرابط)."
         )
         if effective_allow_trial:
             sys_parts.append(
-                "ALLOW_TRIAL_OFFER=True (العميل متردد/معترض — يمكنك اقتراح «نجرب أسبوع» بلطف كخيار أخير فقط، بدون ذكر شهر مجاني)."
+                "ALLOW_TRIAL_OFFER=True (العميل متردد/خايف — طمّنه بهدوء واقترح «نجرب أسبوع» بدون ضغط، بدون شهر مجاني أو إيموجي)."
             )
         else:
             sys_parts.append(
-                "ALLOW_TRIAL_OFFER=False (ممنوع تماماً ذكر تجربة مجانية أو فترة تجريبية أو أسبوع/شهر مجاني في الرد أو في coach_tip! "
-                "تعامل مع العميل كعميل مدفوع، جاوب سؤاله مباشرة واختم بسؤال تأهيلي واحد)."
+                "ALLOW_TRIAL_OFFER=False (ممنوع تجربة مجانية/أسبوع/شهر مجاني في الرد أو coach_tip! وجّهه لباقة مدفوعة)."
             )
-        if turn_mode != "owner_referral_handoff":
+        if turn_mode != "owner_referral_handoff" and not effective_allow_trial and decision.intent in (
+            "NETWORK_CHANNELS_ASK", "HOW_IT_WORKS", "GENERAL_NEGOTIATION", "RATE_CARD_ASK"
+        ):
             sys_parts.append(
-                'مثال سيء (ممنوع): "قنواتنا متخصصة جداً وأعضاء متفاعلين صح 🤝 هتشوف الشغل المختلف على أصله، نبدأ تجربة مجانية؟"\n'
-                f'مثال ممتاز: "دي قائمتنا الدائمة لقنواتنا الخاصة: {net_url} ومعاها شبكة شركائنا من المعلنين بإجمالي {PERMANENT_NETWORK_TOTAL_CHANNELS} قناة في المجال. هدفك حالياً مشتركين جدد ولا تفاعل ومشاهدات؟"'
+                f'سيء: "هذي قائمتنا الدائمة وإجمالي 200+ قناة: {net_url}. هدفك الأساسي حالياً؟ 🤝 تجربة مجانية؟"\n'
+                'ممتاز:\n'
+                'دي قنواتنا الخاصة اللي بننشر عليها:\n'
+                f'{net_url}\n'
+                f'وبعيد عن القائمة دي، بننشر كمان مع شبكة معلنين وشركاء تانيين فالإجمالي بيعدي {PERMANENT_NETWORK_TOTAL_CHANNELS} قناة في المجال.\n'
+                'حابب تزود مشتركين جدد ولا تركز على التفاعل والمشاهدات؟'
             )
 
         sys_parts.append(f"GROUNDING RULE: {_ANTI_HALLUCINATION_RULE}")
@@ -910,6 +915,11 @@ class GeminiSalesBrain:
             )
             from app.sales_copilot.action_hydrator import ActionHydrator, clean_ai_tone_artifacts
 
+            net_url_eff = (
+                self.config_store.get_network_folder_url()
+                if self.config_store and hasattr(self.config_store, "get_network_folder_url")
+                else PERMANENT_NETWORK_FOLDER_URL
+            )
             referral_sup_txt = ""
             referral_own_txt = ""
             options = []
@@ -919,10 +929,12 @@ class GeminiSalesBrain:
                 sup_raw = sup_item.get("text", "") if isinstance(sup_item, dict) else str(sup_item)
                 own_raw = own_item.get("text", "") if isinstance(own_item, dict) else str(own_item)
                 sup_txt = clean_ai_tone_artifacts(
-                    self.scrubber.rehydrate(str(sup_raw).strip(), scrub_map).replace("[REFERRED_OWNER]", "").strip()
+                    self.scrubber.rehydrate(str(sup_raw).strip(), scrub_map).replace("[REFERRED_OWNER]", "").strip(),
+                    network_url=net_url_eff,
                 )
                 own_txt = clean_ai_tone_artifacts(
-                    self.scrubber.rehydrate(str(own_raw).strip(), scrub_map).replace("[REFERRED_OWNER]", "").strip()
+                    self.scrubber.rehydrate(str(own_raw).strip(), scrub_map).replace("[REFERRED_OWNER]", "").strip(),
+                    network_url=net_url_eff,
                 )
                 options = [
                     BrainOption(text=sup_txt or "تسلم يغالي، هتواصل معاه دلوقتي إن شاء الله", action_tag="REFERRAL_SUPPORT_THANKS"),
@@ -931,7 +943,8 @@ class GeminiSalesBrain:
             elif int(num_options) == 1:
                 item = parsed.get("reply") or parsed.get("option_1") or {}
                 txt = clean_ai_tone_artifacts(
-                    self.scrubber.rehydrate(str(item.get("text", "")).strip(), scrub_map)
+                    self.scrubber.rehydrate(str(item.get("text", "")).strip(), scrub_map),
+                    network_url=net_url_eff,
                 )
                 tag = str(item.get("action_tag", "NONE")).upper().strip()
                 if tag not in _ALLOWED_ACTION_TAGS:
@@ -943,7 +956,8 @@ class GeminiSalesBrain:
                 for key in ("option_1", "option_2", "option_3"):
                     item = parsed.get(key) or {}
                     txt = clean_ai_tone_artifacts(
-                        self.scrubber.rehydrate(str(item.get("text", "")).strip(), scrub_map)
+                        self.scrubber.rehydrate(str(item.get("text", "")).strip(), scrub_map),
+                        network_url=net_url_eff,
                     )
                     tag = str(item.get("action_tag", "NONE")).upper().strip()
                     if tag not in _ALLOWED_ACTION_TAGS:
