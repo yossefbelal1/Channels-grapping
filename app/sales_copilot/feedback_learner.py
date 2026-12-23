@@ -457,6 +457,104 @@ class FeedbackLearner:
                 )
             return [str(_col(r, "final_sent_text", "")).strip() for r in cur.fetchall() if _col(r, "final_sent_text")]
 
+    def get_active_instructions_detailed(self, limit: int = 30, scope: Optional[str] = None) -> List[Dict[str, Any]]:
+        """Return active permanent instructions WITH IDs and metadata for Coach conflict resolution."""
+        conn = self._get_conn()
+        if conn is None or limit <= 0:
+            return []
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            if scope:
+                cur.execute(
+                    """
+                    SELECT id, detected_intent, instruction_scope, trigger_message_text, final_sent_text, resolved_at
+                    FROM ai_reply_feedback
+                    WHERE decision = 'gemini_instruction'
+                      AND was_edited = TRUE
+                      AND final_sent_text IS NOT NULL
+                      AND final_sent_text != ''
+                      AND COALESCE(instruction_scope, 'global_policy') = %s
+                      AND (expires_at IS NULL OR expires_at > NOW())
+                    ORDER BY id ASC
+                    LIMIT %s;
+                    """,
+                    (scope, int(limit)),
+                )
+            else:
+                cur.execute(
+                    """
+                    SELECT id, detected_intent, instruction_scope, trigger_message_text, final_sent_text, resolved_at
+                    FROM ai_reply_feedback
+                    WHERE decision = 'gemini_instruction'
+                      AND was_edited = TRUE
+                      AND final_sent_text IS NOT NULL
+                      AND final_sent_text != ''
+                      AND (expires_at IS NULL OR expires_at > NOW())
+                    ORDER BY id ASC
+                    LIMIT %s;
+                    """,
+                    (int(limit),),
+                )
+            rows = cur.fetchall()
+            out: List[Dict[str, Any]] = []
+            for r in rows:
+                txt = str(_col(r, "final_sent_text", "")).strip()
+                if not txt:
+                    continue
+                out.append({
+                    "id": int(_col(r, "id", 0)),
+                    "intent": str(_col(r, "detected_intent", "GLOBAL_RULE") or "GLOBAL_RULE"),
+                    "scope": str(_col(r, "instruction_scope", "global_policy") or "global_policy"),
+                    "trigger": str(_col(r, "trigger_message_text", "") or ""),
+                    "text": txt,
+                })
+            return out
+
+    def deactivate_instructions(self, rule_ids: List[int], reason: str = "superseded") -> List[int]:
+        """Soft-deactivate conflicting/superseded instructions cleanly (reversible via reactivate_instructions)."""
+        conn = self._get_conn()
+        clean_ids = sorted({int(x) for x in (rule_ids or []) if str(x).isdigit() and int(x) > 0})
+        if conn is None or not clean_ids:
+            return []
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(
+                """
+                UPDATE ai_reply_feedback
+                SET decision = 'gemini_instruction_disabled',
+                    was_edited = FALSE,
+                    rejection_reason = %s,
+                    resolved_at = NOW()
+                WHERE id = ANY(%s) AND decision = 'gemini_instruction'
+                RETURNING id;
+                """,
+                (str(reason)[:240], clean_ids),
+            )
+            deactivated = [int(_col(r, "id")) for r in cur.fetchall()]
+            conn.commit()
+        return deactivated
+
+    def reactivate_instructions(self, rule_ids: List[int]) -> List[int]:
+        """Re-enable previously soft-deactivated instructions (for Undo)."""
+        conn = self._get_conn()
+        clean_ids = sorted({int(x) for x in (rule_ids or []) if str(x).isdigit() and int(x) > 0})
+        if conn is None or not clean_ids:
+            return []
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(
+                """
+                UPDATE ai_reply_feedback
+                SET decision = 'gemini_instruction',
+                    was_edited = TRUE,
+                    rejection_reason = NULL,
+                    resolved_at = NOW()
+                WHERE id = ANY(%s) AND decision = 'gemini_instruction_disabled'
+                RETURNING id;
+                """,
+                (clean_ids,),
+            )
+            restored = [int(_col(r, "id")) for r in cur.fetchall()]
+            conn.commit()
+        return restored
+
     def delete_correction(self, feedback_id: int) -> bool:
         conn = self._get_conn()
         if conn is None:

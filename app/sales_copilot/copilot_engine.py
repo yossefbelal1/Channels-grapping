@@ -18,7 +18,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from psycopg2.extras import RealDictCursor
 
-from app.sales_copilot.action_hydrator import ActionHydrator
+from app.sales_copilot.action_hydrator import ActionHydrator, detect_coaching_leak
 from app.sales_copilot.bot_ui import (
     build_home_keyboard,
     build_main_reply_keyboard,
@@ -212,6 +212,7 @@ class SalesCopilotEngine:
         self._unread_mode_by_chat: Dict[int, str] = {}
         self._unread_fb_idx: Dict[int, int] = {}
         self._pending_captured_edit: Dict[int, Dict[str, Any]] = {}
+        self._rule_undo_map: Dict[str, Dict[str, Any]] = {}
 
     def _conn(self):
         if self.db_helper is not None:
@@ -2160,8 +2161,14 @@ class SalesCopilotEngine:
 
     async def _regenerate_with_instruction(self, chat_id: int, feedback_id: int, instruction_text: str) -> None:
         """
-        Save Tamer's Instructions for Gemini permanently AND immediately regenerate
-        a fresh AI reply strictly following that instruction for this card!
+        2-Step Smart Coach Pipeline:
+          1) Coach Distiller translates raw colloquial owner meta-feedback into:
+             - owner_ack (shown to owner)
+             - clean distilled_rule (only if global_rule / both — NEVER raw feedback!)
+             - deactivate_rule_ids (auto-disables conflicting old rules)
+             - sanitized rewrite_directive (sent inside <internal_coach_directive>)
+          2) Reply Generator drafts a fresh client reply guarded by programmatic Anti-Leak Guard
+             (1 clean retry on leak; hard-blocks draft if still leaked).
         """
         card = self.learner.get_card(feedback_id)
         if not card:
@@ -2172,53 +2179,150 @@ class SalesCopilotEngine:
             await self.control_bot.send_message("⚠️ تعذر العثور على المحادثة.", chat_id=chat_id)
             return
 
-        # 1. Persist permanently so Gemini learns this instruction for ALL future chats
-        inst_id = self.learner.add_gemini_instruction(
-            instruction_text=instruction_text,
-            trigger_context=str(card.get("trigger_message_text") or ""),
-            intent=str(card.get("detected_intent") or "GLOBAL_RULE"),
-        )
-
-        await self.control_bot.send_message(
-            f"🧠 <b>تم حفظ توجيهك لـ Gemini (#{inst_id})!</b>\n"
-            "جارٍ توليد رد جديد مبني على توجيهك الآن...",
-            chat_id=chat_id,
-        )
-
-        # 2. Immediately call REAL Gemini AI with full history + this instruction at highest priority
         trigger_msg = str(card.get("trigger_message_text") or "")
+        prev_draft = str(card.get("option_1") or "")
         conv_id = conv["id"]
         recent_msgs = self.get_conversation_history(conv_id, max_messages=200)
-        decision = self.router.route(trigger_msg)
-        recent_corrections = self.learner.get_recent_corrections(decision.intent, limit=3)
-        saved_instructions = self.learner.get_active_instructions(limit=8)
+        excerpt_lines = []
+        for m in recent_msgs[-8:]:
+            who = "العميل" if str(m.get("sender_role", "")).lower() == "lead" else "تامر"
+            t = str(m.get("content_text") or "").strip().replace("\n", " ")[:120]
+            if t:
+                excerpt_lines.append(f"{who}: {t}")
+        conv_excerpt = "\n".join(excerpt_lines)
 
-        brain_out = await self.brain.generate(
-            decision=decision,
-            current_stage=conv.get("stage", card.get("stage", "INQUIRY")),
-            latest_lead_message=trigger_msg,
-            recent_messages=recent_msgs,
-            pinned_message_text=conv.get("pinned_message_text"),
-            summary_notes=conv.get("summary_notes"),
-            recent_corrections=recent_corrections,
+        active_detailed = (
+            self.learner.get_active_instructions_detailed(limit=30)
+            if hasattr(self.learner, "get_active_instructions_detailed")
+            else []
+        )
+
+        # Step 1: Smart Coach Distiller (stronger model, never dumps raw owner text into flash-lite)
+        distill = await self.brain.distill_coaching_feedback(
+            raw_feedback=instruction_text,
+            client_message=trigger_msg,
+            previous_draft=prev_draft,
+            conversation_excerpt=conv_excerpt,
+            active_rules=active_detailed,
             lead_meta={
                 "contact_username": conv.get("contact_username"),
                 "channel_username": conv.get("channel_username"),
             },
-            force_ai=True,
-            saved_instructions=saved_instructions,
-            turn_instruction=instruction_text,
-            deal_facts=conv.get("deal_facts"),
-            num_options=1,
         )
-        opt_dicts = brain_out.to_option_dicts()
-        validation = self.hydrator.enforce_option_guards(opt_dicts, deal_facts=brain_out.deal_facts_update)
+
+        # Step 2: Persist distilled rule & deactivate conflicting old rules (never persist raw text on fallback)
+        inst_id = 0
+        deactivated_ids: List[int] = []
+        if not distill.used_fallback:
+            if distill.scope in ("global_rule", "both") and distill.distilled_rule:
+                inst_id = self.learner.add_gemini_instruction(
+                    instruction_text=distill.distilled_rule,
+                    trigger_context=trigger_msg,
+                    intent=str(card.get("detected_intent") or "GLOBAL_RULE"),
+                )
+            if distill.deactivate_rule_ids and hasattr(self.learner, "deactivate_instructions"):
+                reason = f"superseded_by:#{inst_id}" if inst_id else "coach_conflict"
+                deactivated_ids = self.learner.deactivate_instructions(distill.deactivate_rule_ids, reason=reason)
+
+        # Step 3: Send clean Coach acknowledgement to owner (+ Undo button when DB rules changed)
+        ack_lines = [f"🧠 <b>{esc(distill.owner_ack)}</b>"]
+        if inst_id and distill.distilled_rule:
+            ack_lines.append(f"📌 <b>القاعدة المحفوظة (#{inst_id}):</b> {esc(distill.distilled_rule)}")
+        if deactivated_ids:
+            ids_str = "، ".join(f"#{i}" for i in deactivated_ids)
+            ack_lines.append(f"🧹 <b>تم إيقاف قواعد متعارضة:</b> {ids_str}")
+        if distill.scope == "global_rule":
+            ack_lines.append("ℹ️ تم تحديث القواعد العامة فقط بدون إعادة توليد الرد.")
+        else:
+            ack_lines.append("جارٍ توليد رد جديد للعميل بناءً على التوجيه النظيف...")
+
+        ack_kb = None
+        if inst_id or deactivated_ids:
+            undo_key = f"{int(feedback_id)}_{int(time.time())}"
+            undo_payload = {"new_rule_id": int(inst_id or 0), "reactivate_ids": list(deactivated_ids)}
+            self._rule_undo_map[undo_key] = undo_payload
+            if self.redis_conn is not None:
+                try:
+                    self.redis_conn.set(f"copilot:rule_undo:{undo_key}", json.dumps(undo_payload), ex=86400)
+                except Exception:
+                    pass
+            ack_kb = {"inline_keyboard": [[{"text": "↩️ تراجع عن القاعدة", "callback_data": f"sc:rule_undo:{undo_key}"}]]}
+
+        await self.control_bot.send_message("\n".join(ack_lines), reply_markup=ack_kb, chat_id=chat_id)
+
+        if distill.scope == "global_rule":
+            return
+
+        # Step 4: Regenerate client reply using ONLY sanitized rewrite_directive (never raw feedback)
+        decision = self.router.route(trigger_msg)
+        recent_corrections = self.learner.get_recent_corrections(decision.intent, limit=3)
+        saved_instructions = self.learner.get_active_instructions(limit=8)
+
+        clean_directive = (distill.rewrite_directive or "").strip()
+        brain_out = None
+        opt_dicts: List[Dict[str, Any]] = []
+        leak_reason: Optional[str] = None
+        for attempt in range(2):
+            eff_directive = clean_directive
+            if attempt == 1:
+                eff_directive = (
+                    (clean_directive + "\n" if clean_directive else "")
+                    + "تحذير حرج: مسودتك السابقة كررت كلمات من التوجيه الداخلي! اكتب رد العميل فقط بأسلوب طبيعي تماماً بدون أي إشارة أو اقتباس من التوجيه."
+                )
+            brain_out = await self.brain.generate(
+                decision=decision,
+                current_stage=conv.get("stage", card.get("stage", "INQUIRY")),
+                latest_lead_message=trigger_msg,
+                recent_messages=recent_msgs,
+                pinned_message_text=conv.get("pinned_message_text"),
+                summary_notes=conv.get("summary_notes"),
+                recent_corrections=recent_corrections,
+                lead_meta={
+                    "contact_username": conv.get("contact_username"),
+                    "channel_username": conv.get("channel_username"),
+                },
+                force_ai=True,
+                saved_instructions=saved_instructions,
+                turn_instruction=eff_directive or None,
+                deal_facts=conv.get("deal_facts"),
+                num_options=1,
+            )
+            opt_dicts = brain_out.to_option_dicts()
+            leak_reason = None
+            for od in opt_dicts:
+                lr = detect_coaching_leak(str(od.get("text") or ""), owner_raw_feedback=instruction_text)
+                if lr:
+                    leak_reason = lr
+                    break
+            if not leak_reason:
+                break
+            logger.warning(f"AntiLeakGuard: blocked draft attempt {attempt + 1}/2 for card #{feedback_id}: {leak_reason}")
+
+        if leak_reason or not opt_dicts:
+            # Hard-reject leaked draft — NEVER show leaked owner coaching as a sendable client reply!
+            await self.control_bot.send_message(
+                f"🛡️ <b>تم حجب المسودة تلقائياً لحمايتك</b>\n"
+                f"السبب: تسريب محتمل لتوجيهك الداخلي داخل رد العميل ({esc(leak_reason or 'مسودة فارغة')}).\n"
+                "جرّب الضغط على «✏️ تصحيح وتعليم» لإعادة المحاولة أو اكتب الرد اليدوي مباشرة.",
+                reply_markup={"inline_keyboard": [
+                    [{"text": "✍️ اكتب الرد النهائي بنفسي", "callback_data": f"sc:edit_raw:{feedback_id}"}],
+                    [{"text": "🔄 اقتراح بديل", "callback_data": f"sc:alt:{feedback_id}"}],
+                ]},
+                chat_id=chat_id,
+            )
+            return
+
+        validation = self.hydrator.enforce_option_guards(
+            opt_dicts,
+            deal_facts=brain_out.deal_facts_update,
+            owner_raw_feedback=instruction_text,
+        )
 
         # Supersede old card and create a brand-new pending card
         old_msgs = self._get_card_msgs(feedback_id, chat_id, card.get("control_bot_msg_id"))
         self.learner.resolve_card(feedback_id, decision="superseded")
         if old_msgs:
-            await self.control_bot.sync_card_messages(old_msgs, "🔄 <i>تم التحديث برد جديد بناءً على توجيهك لـ Gemini.</i>")
+            await self.control_bot.sync_card_messages(old_msgs, "🔄 <i>تم التحديث برد جديد بناءً على توجيهك المنقّح.</i>")
 
         new_fid = self.learner.create_pending_card(
             conversation_id=conv_id,
@@ -3050,12 +3154,42 @@ class SalesCopilotEngine:
             await self._handle_bot_edit_text(feedback_id, str(cap["text"]), chat_id=chat_id)
             return
 
+        if action == "rule_undo" and len(parts) >= 3:
+            undo_key = parts[2]
+            payload = self._rule_undo_map.pop(undo_key, None)
+            if payload is None and self.redis_conn is not None:
+                try:
+                    raw_u = self.redis_conn.get(f"copilot:rule_undo:{undo_key}")
+                    if raw_u:
+                        payload = json.loads(raw_u)
+                        self.redis_conn.delete(f"copilot:rule_undo:{undo_key}")
+                except Exception:
+                    payload = None
+            if not payload:
+                await self.control_bot.send_message("⚠️ لا توجد قاعدة متاحة للتراجع (أو انتهت صلاحية الزر).", chat_id=chat_id)
+                return
+            new_rid = int(payload.get("new_rule_id") or 0)
+            react_ids = [int(x) for x in (payload.get("reactivate_ids") or []) if int(x) > 0]
+            if new_rid and hasattr(self.learner, "deactivate_instructions"):
+                self.learner.deactivate_instructions([new_rid], reason="owner_undo")
+            restored = self.learner.reactivate_instructions(react_ids) if (react_ids and hasattr(self.learner, "reactivate_instructions")) else []
+            msg_parts = ["↩️ <b>تم التراجع عن التحديث بنجاح.</b>"]
+            if new_rid:
+                msg_parts.append(f"• تم إيقاف القاعدة #{new_rid}.")
+            if restored:
+                msg_parts.append(f"• تم إعادة تفعيل القواعد: {'، '.join(f'#{i}' for i in restored)}.")
+            if bot_msg_id:
+                await self.control_bot.edit_message_text(bot_msg_id, "\n".join(msg_parts), chat_id=chat_id)
+            else:
+                await self.control_bot.send_message("\n".join(msg_parts), chat_id=chat_id)
+            return
+
         if action == "edit_inst":
             self.control_bot.set_chat_state(chat_id, {"mode": "edit_instruction", "feedback_id": feedback_id, "expires_at": time.time() + 300})
             await self.control_bot.send_message(
-                "🧠 <b>اكتب توجيهك لـ Gemini الآن</b>\n"
-                "<i>(مثال: قوله يبعتلي قناته الأول عشان لو كبيرة نشتغل شهر مجاناً، أو قوله كنت موقف شغل لظروف وراجع بقوة)</i>\n"
-                "المساعد هيحفظ التوجيه ويتعلّمه، ويولّد لك فوراً رد جديد مبني عليه.",
+                "🧠 <b>اكتب توجيهك للـ Smart Coach الآن</b>\n"
+                "<i>(مثال: بلاش نعرض تجربة مجانية دلوقتي وخليك في الباقات المدفوعة، أو اعتذر باحترافية بدون تبرير بظروف شخصية)</i>\n"
+                "المدرب الذكي هيفهم كلامك ويحوّله لقاعدة نظيفة، ويوقف أي قاعدة قديمة متعارضة، ويعيد صياغة الرد بدون نسخ كلامك للعميل.",
                 reply_markup={"inline_keyboard": [[{"text": "❌ إلغاء", "callback_data": "sc:cancel"}]]},
                 chat_id=chat_id,
             )

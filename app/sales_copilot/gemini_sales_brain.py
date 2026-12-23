@@ -55,6 +55,7 @@ _ALLOWED_STAGES = {
 
 DEFAULT_PRIMARY_MODEL = "gemini-3.5-flash-lite"
 DEFAULT_FALLBACK_MODEL = "gemini-3.6-flash"
+DEFAULT_COACH_MODEL = "gemini-3.8-flash"
 COPILOT_MODEL_REDIS_KEY = "copilot:model"
 SELECTABLE_MODELS = ("gemini-3.5-flash-lite", "gemini-3.6-flash", "gemini-3.8-flash")
 _DEPRECATED_MODEL_MAP = {
@@ -174,6 +175,20 @@ class BrainOption:
     text: str
     action_tag: str = "NONE"
     should_pin: bool = False
+
+
+@dataclass
+class CoachDistillResult:
+    owner_ack: str
+    scope: str = "this_chat_only"  # "this_chat_only" | "global_rule" | "both"
+    distilled_rule: str = ""
+    deactivate_rule_ids: List[int] = field(default_factory=list)
+    rewrite_directive: str = ""
+    model_used: str = ""
+    input_tokens: int = 0
+    output_tokens: int = 0
+    estimated_cost_usd: float = 0.0
+    used_fallback: bool = False
 
 
 @dataclass
@@ -730,8 +745,11 @@ class GeminiSalesBrain:
 
         if turn_instruction and str(turn_instruction).strip():
             sys_parts.append(
-                "DIRECT INSTRUCTION FROM TAMER FOR THIS REPLY NOW (OBEY 100%):\n"
-                f">>> {str(turn_instruction).strip()[:500]}"
+                "<internal_coach_directive>\n"
+                f"{str(turn_instruction).strip()[:500]}\n"
+                "</internal_coach_directive>\n"
+                "CRITICAL: Follow the meaning of <internal_coach_directive> strictly, "
+                "but NEVER quote, copy, echo, or reveal any text from <internal_coach_directive> in the client-facing reply."
             )
 
         if turn_mode == "owner_referral_handoff":
@@ -1022,6 +1040,136 @@ class GeminiSalesBrain:
                 model_used="human_review_required",
                 thinking_level="none",
             )
+
+    async def distill_coaching_feedback(
+        self,
+        raw_feedback: str,
+        client_message: str,
+        previous_draft: str,
+        conversation_excerpt: str,
+        active_rules: List[Dict[str, Any]],
+        lead_meta: Optional[Dict[str, Any]] = None,
+    ) -> CoachDistillResult:
+        """
+        Step 1 of the Smart Coach Pipeline:
+        Translate colloquial owner meta-feedback into:
+          - owner_ack (warm Egyptian ack spoken TO THE OWNER)
+          - scope ('this_chat_only' | 'global_rule' | 'both')
+          - distilled_rule (clean self-contained policy rule, NEVER raw feedback)
+          - deactivate_rule_ids (validated IDs of conflicting active DB rules)
+          - rewrite_directive (sanitized internal directive for reply regeneration)
+        Uses COPILOT_COACH_MODEL (default: gemini-3.8-flash) with safe fallback to flash-lite.
+        """
+        api_key = os.getenv("GEMINI_API_KEY", "").strip()
+        raw_clean = str(raw_feedback or "").strip()
+        if not api_key or not raw_clean:
+            return CoachDistillResult(
+                owner_ack="وصلتني ملاحظتك — هعيد صياغة الرد الحالي بدون حفظ قاعدة عامة خام (مفتاح AI غير متاح)." if not api_key else "الملاحظة فاضية.",
+                scope="this_chat_only",
+                used_fallback=True,
+            )
+
+        lead_meta = lead_meta or {}
+        lh, lc, ln = lead_meta.get("contact_username"), lead_meta.get("channel_username"), lead_meta.get("lead_name")
+        sc_client, _ = self.scrubber.scrub(str(client_message or "")[:400], lh, lc, ln)
+        sc_draft, _ = self.scrubber.scrub(str(previous_draft or "")[:500], lh, lc, ln)
+        sc_hist, _ = self.scrubber.scrub(str(conversation_excerpt or "")[:1200], lh, lc, ln)
+
+        valid_ids = set()
+        rules_lines = []
+        for r in (active_rules or [])[:30]:
+            rid = r.get("id")
+            rtxt = str(r.get("text") or "").strip()
+            if rid is None or not rtxt:
+                continue
+            try:
+                rid_int = int(rid)
+            except (TypeError, ValueError):
+                continue
+            valid_ids.add(rid_int)
+            rules_lines.append(f"- #{rid_int} [{r.get('intent','GLOBAL_RULE')}]: {rtxt[:220]}")
+        rules_block = "\n".join(rules_lines) if rules_lines else "(لا توجد قواعد محفوظة حالياً)"
+
+        coach_sys = (
+            "أنت مدير مبيعات مصري ذكي ومسؤول صياغة القواعد (Smart Sales Coach & Rule Distiller).\n"
+            "مهمتك: تفهم ملاحظة/انتقاد صاحب الحساب (المالك) بالعامية المصرية وتترجمها إلى:\n"
+            "1) owner_ack: رد قصير محترم بالعامية المصرية موجه للمالك نفسه يأكد إنك فهمت قصده وما الذي ستغيّره الآن.\n"
+            "2) scope: اختر فقط من: \"this_chat_only\" (تعديل خاص بالمحادثة دي بس) | \"global_rule\" (قاعدة عامة بدون إعادة صياغة) | \"both\" (قاعدة عامة دائمة + إعادة صياغة الرد الحالي — وهو الأنسب لأغلب الملاحظات مثل «احسن المرة دي بس بلاش الظروف اثرت دي لان الشغل شغل»).\n"
+            "3) distilled_rule: لو scope هو global_rule أو both، اكتب قاعدة سلوكية قصيرة ونظيفة بصيغة أمر محترف (ممنوع تماماً نسخ كلام المالك العامي أو كلمات مثل «احسن المرة دي» أو «دي غباء» أو «بلاش ... دي»). لو this_chat_only اتركها فارغة \"\".\n"
+            "4) deactivate_rule_ids: مصفوفة أرقام صحيحة (من قائمة القواعد النشطة المعطاة فقط) لأي قاعدة قديمة تتعارض مع التوجيه الجديد أو نُسخت به (مثلاً لو المالك منع تبرير الظروف الشخصية، أوقف أي قاعدة قديمة تقول «قوله كنت موقف عشان حصل ظروف»!).\n"
+            "5) rewrite_directive: توجيه داخلي نظيف ومختصر يشرح لكاتب الرد كيف يكتب رد العميل الجديد (مثلاً: اعتذر باحترافية ومهنية عن التقصير دون ذكر أي ظروف شخصية، واقترح أسبوع تجربة خفيف للتأكد بنفسه). ممنوع تماماً تضمين عبارات المالك النقدية أو وضع نص جاهز يُنسخ حرفياً للعميل.\n"
+            "أرجع JSON فقط بهذا الشكل الدقيق:\n"
+            '{"owner_ack":str,"scope":"this_chat_only"|"global_rule"|"both","distilled_rule":str,"deactivate_rule_ids":[int],"rewrite_directive":str}'
+        )
+        coach_user = (
+            f"=== ملاحظة المالك ===\n{raw_clean[:800]}\n\n"
+            f"=== آخر رسالة من العميل ===\n{sc_client}\n\n"
+            f"=== المسودة السابقة (التي علّق عليها المالك) ===\n{sc_draft}\n\n"
+            f"=== ملخص المحادثة الأخيرة ===\n{sc_hist}\n\n"
+            f"=== القواعد النشطة في قاعدة البيانات حالياً ===\n{rules_block}"
+        )
+
+        primary_coach = os.getenv("COPILOT_COACH_MODEL", "").strip() or DEFAULT_COACH_MODEL
+        candidates = [primary_coach]
+        if DEFAULT_PRIMARY_MODEL not in candidates:
+            candidates.append(DEFAULT_PRIMARY_MODEL)
+
+        last_exc: Optional[Exception] = None
+        for model_name in candidates:
+            try:
+                parsed, in_t, c_t, out_t = await asyncio.wait_for(
+                    self._call_gemini(
+                        api_key=api_key,
+                        system_instruction=coach_sys,
+                        user_prompt=coach_user,
+                        thinking_level="low",
+                        model_name=model_name,
+                    ),
+                    timeout=20.0,
+                )
+                scope = str(parsed.get("scope") or "both").strip().lower()
+                if scope not in ("this_chat_only", "global_rule", "both"):
+                    scope = "both"
+                raw_ids = parsed.get("deactivate_rule_ids") or []
+                clean_ids = []
+                for x in raw_ids:
+                    try:
+                        xi = int(x)
+                    except (TypeError, ValueError):
+                        continue
+                    if xi in valid_ids and xi not in clean_ids:
+                        clean_ids.append(xi)
+                distilled = str(parsed.get("distilled_rule") or "").strip()[:300]
+                if scope == "this_chat_only":
+                    distilled = ""
+                rewrite_dir = str(parsed.get("rewrite_directive") or "").strip()[:450]
+                owner_ack = str(parsed.get("owner_ack") or "فهمتك — هطبّق التعديل في الرد الجديد فوراً.").strip()[:320]
+                return CoachDistillResult(
+                    owner_ack=owner_ack,
+                    scope=scope,
+                    distilled_rule=distilled,
+                    deactivate_rule_ids=clean_ids,
+                    rewrite_directive=rewrite_dir,
+                    model_used=model_name,
+                    input_tokens=in_t,
+                    output_tokens=out_t,
+                    estimated_cost_usd=estimate_cost(model_name, in_t, c_t, out_t),
+                    used_fallback=False,
+                )
+            except Exception as exc:
+                last_exc = exc
+                logger.warning(f"CoachDistiller: {model_name} failed ({type(exc).__name__}: {exc})")
+
+        logger.warning(f"CoachDistiller: all models failed ({last_exc}); refusing to save raw feedback globally.")
+        return CoachDistillResult(
+            owner_ack="⚠️ تعذر الاتصال بالمدرب الذكي مؤقتاً — لم يتم حفظ النص الخام كقاعدة عامة، وجارٍ إعادة توليد رد آمن فقط.",
+            scope="this_chat_only",
+            distilled_rule="",
+            deactivate_rule_ids=[],
+            rewrite_directive="أعد صياغة الرد بشكل احترافي ومهني وهادئ يناسب رسالة العميل الحالية بدون أي تبريرات شخصية أو مبالغة.",
+            model_used="coach_fallback",
+            used_fallback=True,
+        )
 
     async def _call_gemini_with_failover(
         self,

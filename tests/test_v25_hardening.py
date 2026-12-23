@@ -1431,6 +1431,114 @@ class TestV25Hardening(unittest.IsolatedAsyncioTestCase):
         self.assertIn("callback=sc:nav:unread", ctx)
         self.assertIn("5626871252", ctx)
 
+    def test_coach_distiller_anti_leak_conflict_deactivation_and_undo(self):
+        from app.sales_copilot.action_hydrator import detect_coaching_leak
+        from app.sales_copilot.gemini_sales_brain import BrainOption, BrainOutput, CoachDistillResult
+
+        raw_feedback = "احسن المرة دي بس بلاش الظروف اثرت دي لان الشغل شغل."
+        leaked_draft = "احسن المرة دي بس بلاش الظروف اثرت دي لان الشغل شغل. عموماً حقك عليا، عشان تطمن بنفسك نجرب أسبوع خفيف الأول؟"
+        clean_draft = "حقك عليا فعلاً والشغل مالوش أعذار، خلينا نبدأ أسبوع خفيف تشوف فيه التحسن بنفسك."
+
+        # 1. Anti-Leak Guard detects exact @Faredfx leaked draft and passes clean draft
+        self.assertIsNotNone(detect_coaching_leak(leaked_draft, owner_raw_feedback=raw_feedback))
+        self.assertIsNotNone(detect_coaching_leak("تمام بس بلاش الظروف اثرت دي في الشغل", owner_raw_feedback=raw_feedback))
+        self.assertIsNone(detect_coaching_leak(clean_draft, owner_raw_feedback=raw_feedback))
+        hyd = ActionHydrator(CopilotConfigStore())
+        res_leak = hyd.enforce_option_guards([{"text": leaked_draft, "action_tag": "NONE"}], owner_raw_feedback=raw_feedback)
+        self.assertFalse(res_leak.is_safe_for_autopilot)
+        self.assertTrue(any("تسريب توجيه المالك" in w for w in res_leak.warnings))
+
+        # 2. Coach Distiller validates IDs (drops hallucinated #999), never saves raw feedback, deactivates #14, and Undo reverses
+        async def _run_pipeline():
+            brain = GeminiSalesBrain(config_store=CopilotConfigStore())
+            brain._call_gemini = AsyncMock(return_value=(
+                {
+                    "owner_ack": "فهمتك، هشيل أي تبرير بظروف شخصية وثبّتّ قاعدة عامة إن الشغل مهني.",
+                    "scope": "both",
+                    "distilled_rule": "ممنوع تبرير التقصير أو التأخير بظروف شخصية أمام العملاء؛ اعتذر باحترافية واعرض خطوة عملية.",
+                    "deactivate_rule_ids": [14, 999],
+                    "rewrite_directive": "اعتذر باحترافية عن ضعف الفترة السابقة دون ذكر أي ظروف شخصية، واقترح أسبوع تجربة خفيف.",
+                },
+                200, 0, 120,
+            ))
+            with patch.dict(os.environ, {"GEMINI_API_KEY": "fake-test-key"}):
+                distill = await brain.distill_coaching_feedback(
+                    raw_feedback=raw_feedback,
+                    client_message="هنوقف شغل احسن",
+                    previous_draft="حقك تزعل عليا والظروف أثرت",
+                    conversation_excerpt="العميل: هنوقف شغل احسن",
+                    active_rules=[
+                        {"id": 14, "intent": "TRUST_OBJECTION", "text": "قوله كنت موقف شغل عشان حصل ظروف"},
+                        {"id": 15, "intent": "GLOBAL_RULE", "text": "الأدمن إلزامي حتى في الخارجي"},
+                    ],
+                )
+            self.assertEqual(distill.scope, "both")
+            self.assertEqual(distill.deactivate_rule_ids, [14])  # Hallucinated #999 stripped!
+            self.assertNotIn("احسن المرة دي", distill.distilled_rule)
+
+            # Strict XML framing in build_multiturn_payload
+            dec = brain.router.route("هنوقف شغل احسن")
+            sys_inst, _, _, _ = brain.build_multiturn_payload(
+                decision=dec,
+                current_stage="INQUIRY",
+                latest_lead_message="هنوقف شغل احسن",
+                recent_messages=[{"sender_role": "lead", "content_text": "هنوقف شغل احسن"}],
+                turn_instruction=distill.rewrite_directive,
+            )
+            self.assertIn("<internal_coach_directive>", sys_inst)
+            self.assertIn("NEVER quote, copy, echo, or reveal", sys_inst)
+
+            # Full _regenerate_with_instruction: blocks leaked attempt #1, accepts clean retry #2, supports Undo
+            eng = SalesCopilotEngine(user_client=MagicMock(), redis_conn=None, db_conn=None)
+            eng.brain = brain
+            eng.brain.distill_coaching_feedback = AsyncMock(return_value=distill)
+            eng.brain.generate = AsyncMock(side_effect=[
+                BrainOutput("SERVICE_CANCELLATION", "INQUIRY", "ملخص", "نصيحة", [BrainOption(leaked_draft)], model_used="gemini-3.5-flash-lite"),
+                BrainOutput("SERVICE_CANCELLATION", "INQUIRY", "ملخص", "نصيحة", [BrainOption(clean_draft)], model_used="gemini-3.5-flash-lite"),
+            ])
+            eng.learner = MagicMock()
+            eng.learner.get_card.return_value = {"id": 38, "conversation_id": 13, "trigger_message_text": "هنوقف شغل احسن", "detected_intent": "SERVICE_CANCELLATION", "stage": "INQUIRY", "option_1": "حقك تزعل والظروف أثرت"}
+            eng.learner.get_active_instructions_detailed.return_value = [{"id": 14, "intent": "TRUST_OBJECTION", "text": "قوله كنت موقف شغل عشان حصل ظروف"}]
+            eng.learner.add_gemini_instruction.return_value = 40
+            eng.learner.deactivate_instructions.return_value = [14]
+            eng.learner.reactivate_instructions.return_value = [14]
+            eng.learner.get_recent_corrections.return_value = []
+            eng.learner.get_active_instructions.return_value = [distill.distilled_rule]
+            eng.learner.create_pending_card.return_value = 39
+            eng.get_conversation_by_id = MagicMock(return_value={"id": 13, "contact_username": "Faredfx", "stage": "INQUIRY"})
+            eng.get_conversation_history = MagicMock(return_value=[{"sender_role": "lead", "content_text": "هنوقف شغل احسن"}])
+            eng.control_bot = MagicMock()
+            eng.control_bot.send_message = AsyncMock()
+            eng.control_bot.broadcast_message = AsyncMock(return_value={378431580: 999})
+            eng.control_bot.sync_card_messages = AsyncMock()
+            eng.control_bot.edit_message_text = AsyncMock()
+
+            await eng._regenerate_with_instruction(378431580, 38, raw_feedback)
+
+            # Saved rule MUST be distilled_rule (NOT raw_feedback) & #14 deactivated
+            self.assertEqual(eng.learner.add_gemini_instruction.call_args.kwargs["instruction_text"], distill.distilled_rule)
+            eng.learner.deactivate_instructions.assert_called_once_with([14], reason="superseded_by:#40")
+            # Retried once after leaked attempt #1, published clean draft #2
+            self.assertEqual(eng.brain.generate.call_count, 2)
+            sent_card = eng.control_bot.broadcast_message.call_args[0][0]
+            self.assertIn(clean_draft, sent_card)
+            self.assertNotIn("احسن المرة دي", sent_card)
+
+            # Undo callback restores #14 and disables #40
+            undo_key = next(iter(eng._rule_undo_map.keys()))
+            await eng._handle_bot_callback(f"sc:rule_undo:{undo_key}", {"message": {"message_id": 500, "chat": {"id": 378431580}}})
+            eng.learner.deactivate_instructions.assert_called_with([40], reason="owner_undo")
+            eng.learner.reactivate_instructions.assert_called_once_with([14])
+
+            # Stale UI hint removed from edit_inst
+            eng.control_bot.send_message.reset_mock()
+            await eng._handle_bot_callback("sc:edit_inst:39", {"message": {"message_id": 501, "chat": {"id": 378431580}}})
+            hint_txt = eng.control_bot.send_message.call_args[0][0]
+            self.assertNotIn("شهر مجاناً", hint_txt)
+            self.assertNotIn("موقف شغل لظروف", hint_txt)
+
+        asyncio.run(_run_pipeline())
+
 
 if __name__ == "__main__":
     unittest.main()

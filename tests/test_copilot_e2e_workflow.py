@@ -733,9 +733,9 @@ class TestCopilotE2EWorkflow(unittest.IsolatedAsyncioTestCase):
                 updated_summary="عميل قديم عايز تجربة جديدة",
                 coach_tip="اعتذر بهدوء وأكد العودة بقوة",
                 options=[
-                    BrainOption("كنت موقف شغل لظروف، المرة دي راجع بقوة ببرامج منظمة — جرب أسبوع 🤝"),
-                    BrainOption("ابعتلي قناتك الأول لو كبيرة نشتغل شهر مجاناً تبادل"),
-                    BrainOption("جرب أسبوع وإن شاء الله مش هنختلف ❤️"),
+                    BrainOption("حالياً حدّثنا نظام الشغل والنشر بالكامل وبقينا أسرع وأنظم — تحب نجرب أسبوع خفيف؟"),
+                    BrainOption("ابعتلي قناتك الأول لو مناسبة نشوف أنسب خطة"),
+                    BrainOption("جرب أسبوع خفيف وإن شاء الله تلاحظ الفرق بنفسك"),
                 ],
                 route_mode="llm_ai",
                 model_used="gemini-helium",
@@ -744,8 +744,21 @@ class TestCopilotE2EWorkflow(unittest.IsolatedAsyncioTestCase):
                 output_tokens=120,
             )
 
+        from app.sales_copilot.gemini_sales_brain import CoachDistillResult
+        self.engine.brain.distill_coaching_feedback = AsyncMock(
+            return_value=CoachDistillResult(
+                owner_ack="فهمتك — هوضّح للعميل إننا راجعين بنظام منظم بدون الإشارة لاسم أي أداة.",
+                scope="both",
+                distilled_rule="عند اعتراض عميل قديم على ضعف نتائج سابقة: طمّنه إن النظام اتحدث حالياً واقترح تجربة أسبوع خفيف.",
+                deactivate_rule_ids=[],
+                rewrite_directive="طمّن العميل إن النظام اتحدث حالياً وبرامج النشر منظمة، واقترح أسبوع خفيف.",
+                model_used="gemini-3.8-flash",
+                used_fallback=False,
+            )
+        )
         self.engine.learner.add_gemini_instruction = MagicMock(return_value=42)
         self.engine.learner.get_active_instructions = MagicMock(return_value=["ابعتلي قناتك الأول"])
+        self.engine.learner.get_active_instructions_detailed = MagicMock(return_value=[])
         self.engine.brain.generate = AsyncMock(side_effect=_fake_gen)
         self.sent_msgs.clear()
 
@@ -754,11 +767,12 @@ class TestCopilotE2EWorkflow(unittest.IsolatedAsyncioTestCase):
         )
         self.engine.learner.add_gemini_instruction.assert_called_once()
         self.assertTrue(captured["force_ai"])
-        self.assertIn("موقف شغل", captured["turn_instruction"])
+        self.assertIn("النظام اتحدث", captured["turn_instruction"])
+        self.assertNotIn("موقف شغل", captured["turn_instruction"])
         self.assertEqual(self.conn.feedback[fid]["decision"], "superseded")
-        # Brand new card with 3 options rendered!
-        self.assertIn("موقف شغل", self.sent_msgs[-1]["text"])
-        self.assertIn("شهر مجاناً", self.sent_msgs[-1]["text"])
+        # Brand new card with clean non-leaked AI options rendered!
+        self.assertIn("حدّثنا نظام الشغل", self.sent_msgs[-1]["text"])
+        self.assertNotIn("كنت موقف شغل لظروف", self.sent_msgs[-1]["text"])
         self.assertEqual(self.engine.brain.max_output_tokens, 2048)
 
     async def test_cheap_flash_default_timeout_failover_and_settings_model_switch(self):

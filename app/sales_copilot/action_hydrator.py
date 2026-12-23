@@ -79,6 +79,62 @@ _MIXED_SCRIPT_GLITCH_RE = re.compile(
     r"[\u0621-\u063A\u0641-\u064A]+[a-z]{2,}|[a-z]{2,}[\u0621-\u063A\u0641-\u064A]+"
 )
 
+_META_COACHING_LEAK_RE = re.compile(
+    r"(?:احسن\s+المره\s+دي|المره\s+دي\s+بس\s+بلاش|بلاش\s+\S+(?:\s+\S+){0,2}\s+دي\b|"
+    r"قوله\s+كنت\s+موقف|ازاي\s+تكتب|دي\s+غباء|باين\s+اوي\s+انها\s+ai|"
+    r"internal_coach_directive|توجيهك\s+ل?\s*gemini)",
+    re.IGNORECASE,
+)
+
+_AR_STOP_WORDS = {
+    "في", "من", "علي", "على", "الي", "الى", "إلى", "عن", "مع", "ده", "دي", "دا",
+    "اللي", "ان", "إن", "لا", "مش", "بس", "او", "أو", "ولا", "يا", "و", "لو",
+    "كل", "هو", "هي", "انا", "أنا", "انت", "إنت", "ده", "عشان", "لان", "لأن",
+}
+
+
+def _norm_ar_for_leak(text: str) -> str:
+    t = (text or "").lower()
+    t = re.sub(r"[أإآ]", "ا", t)
+    t = t.replace("ة", "ه").replace("ى", "ي")
+    t = re.sub(r"[\u064B-\u0652\u0640]", "", t)
+    t = re.sub(r"[^\w\u0621-\u064A\s]", " ", t)
+    return re.sub(r"\s+", " ", t).strip()
+
+
+def detect_coaching_leak(reply_text: str, owner_raw_feedback: Optional[str] = None) -> Optional[str]:
+    """
+    Deterministically detect if a client-facing reply leaked/echoed the owner's raw coaching text
+    or meta-feedback phrases. Returns a concise Arabic reason string if leaked, else None.
+    """
+    norm_reply = _norm_ar_for_leak(reply_text)
+    if not norm_reply:
+        return None
+
+    m_meta = _META_COACHING_LEAK_RE.search(norm_reply)
+    if m_meta:
+        return f"عبارة توجيه داخلي ({m_meta.group(0)})"
+
+    if owner_raw_feedback and str(owner_raw_feedback).strip():
+        norm_owner = _norm_ar_for_leak(owner_raw_feedback)
+        if len(norm_owner) >= 12 and norm_owner in norm_reply:
+            return "تطابق مباشر مع نص توجيه المالك"
+        o_tokens = norm_owner.split()
+        r_tokens = norm_reply.split()
+        if len(o_tokens) >= 3 and len(r_tokens) >= 3:
+            r_trigrams = {tuple(r_tokens[i : i + 3]) for i in range(len(r_tokens) - 2)}
+            for i in range(len(o_tokens) - 2):
+                tri = tuple(o_tokens[i : i + 3])
+                if tri in r_trigrams and any(len(w) >= 4 for w in tri):
+                    return f"تكرار جزء من توجيه المالك ({' '.join(tri)})"
+        o_content = {w for w in o_tokens if len(w) >= 3 and w not in _AR_STOP_WORDS}
+        r_content = {w for w in r_tokens if len(w) >= 3 and w not in _AR_STOP_WORDS}
+        if len(o_content) >= 4:
+            overlap = len(o_content & r_content) / len(o_content)
+            if overlap >= 0.55:
+                return f"تشابه مرتفع مع توجيه المالك ({int(round(overlap * 100))}%)"
+    return None
+
 _BANNED_AI_CLICHES_RE = re.compile(
     r"(?:متخصصة\s*جداً|متخصصة\s*جدا|أعضاء\s*متفاعلين\s*صح|اعضاء\s*متفاعلين\s*صح|"
     r"هتشوف\s*الشغل\s*المختلف\s*على\s*أصله|الشغل\s*المختلف\s*على\s*أصله)",
@@ -241,6 +297,11 @@ class ActionHydrator:
             res.warnings.append(f"تشويه إملائي مختلط (عربي/لاتيني): {', '.join(dict.fromkeys(mixed_hits))}")
             res.is_safe_for_autopilot = False
 
+        leak_reason = detect_coaching_leak(text)
+        if leak_reason:
+            res.warnings.append(f"تسريب توجيه المالك داخل رد العميل: {leak_reason}")
+            res.is_safe_for_autopilot = False
+
         net_url = (
             self.config_store.get_network_folder_url()
             if self.config_store and hasattr(self.config_store, "get_network_folder_url")
@@ -281,6 +342,7 @@ class ActionHydrator:
         channel_tier: Optional[str] = None,
         prepaid_only_strict: bool = False,
         allow_trial_offer: Optional[bool] = None,
+        owner_raw_feedback: Optional[str] = None,
     ) -> ValidationResult:
         """
         Programmatically enforce hard business guards directly on generated options:
@@ -315,6 +377,12 @@ class ActionHydrator:
             if forbid_trial and _FREE_TRIAL_RE.search(txt):
                 reason = "allow_trial_offer=False — البيع المدفوع أولاً" if allow_trial_offer is False else "prepaid_only / تجربة مستهلكة"
                 res.warnings.append(f"خيار {idx}: ممنوع عرض تجربة مجانية ({reason})")
+                res.is_safe_for_autopilot = False
+            leak_reason = detect_coaching_leak(txt, owner_raw_feedback=owner_raw_feedback)
+            if leak_reason:
+                msg = f"خيار {idx}: تسريب توجيه المالك داخل رد العميل ({leak_reason})"
+                if msg not in res.warnings:
+                    res.warnings.append(msg)
                 res.is_safe_for_autopilot = False
         return res
 
