@@ -5245,8 +5245,27 @@ class LeadValidator:
 
     async def start(self):
         """
-        Initializes connections and runs the main validation queue loop.
+        Initializes connections and runs the main validation queue loop with early
+        SIGTERM/SIGINT registration and guaranteed distributed session lock release.
         """
+        loop = asyncio.get_running_loop()
+
+        def trigger_shutdown(sig_name: str = "SIGNAL"):
+            logging.info(f"Shutdown signal received ({sig_name}). Graceful exit initiated...")
+            self.shutdown_event.set()
+
+        try:
+            for sig in (signal.SIGINT, signal.SIGTERM):
+                loop.add_signal_handler(sig, trigger_shutdown, sig.name)
+        except NotImplementedError:
+            pass
+
+        def on_lock_lost(session_name: str, reason: str = ""):
+            logging.critical(
+                f"Validator received lock_lost for '{session_name}' ({reason}). Stopping worker safely."
+            )
+            self.shutdown_event.set()
+
         # Connect to Redis
         logging.info(f"Connecting to Redis at {self.redis_host}:{self.redis_port}...")
         try:
@@ -5280,178 +5299,185 @@ class LeadValidator:
             
         # Initialize Central Telegram Manager
         logging.info("Initializing Telegram Manager...")
-        self.tg_manager = TelegramManager(self.redis_conn, session_name=self.session_name, worker_type="validator")
-        await self.tg_manager.start_all()
-
-        # Initialize rejected_groups_set in Redis from PostgreSQL
+        self.tg_manager = TelegramManager(
+            self.redis_conn,
+            session_name=self.session_name,
+            worker_type="validator",
+            shutdown_event=self.shutdown_event,
+            on_lock_lost=on_lock_lost,
+        )
         try:
-            logging.info("Initializing rejected_groups_set in Redis from database...")
-            self.db_helper.check_connection()
-            query = "SELECT channel_username FROM leads WHERE is_group = TRUE AND (status = 'rejected' OR COALESCE(forex_intent_score, 0) < 40);"
-            with self.db_helper.conn.cursor() as cur:
-                cur.execute(query)
-                rejected_groups = cur.fetchall()
-            
-            if rejected_groups:
-                pipe = self.redis_conn.pipeline()
-                for rg in rejected_groups:
-                    username = rg['channel_username']
-                    if username:
-                        pipe.sadd("rejected_groups_set", username.lower())
-                pipe.execute()
-                logging.info(f"Successfully populated {len(rejected_groups)} rejected groups into Redis 'rejected_groups_set'.")
-            else:
-                logging.info("No rejected groups found in database to populate.")
-        except Exception as init_err:
-            logging.error(f"Failed to initialize rejected_groups_set in Redis: {init_err}")
-
-        # Initialize outreach:messaged_contacts set in Redis from PostgreSQL
-        try:
-            logging.info("Initializing outreach:messaged_contacts in Redis from database...")
-            self.db_helper.check_connection()
-            with self.db_helper.conn.cursor() as cur_warm:
-                cur_warm.execute("""
-                    SELECT DISTINCT LOWER(TRIM(LEADING '@' FROM TRIM(l.contact_username))) as contact_clean
-                    FROM campaign_logs cl
-                    JOIN leads l ON cl.lead_id = l.id
-                    WHERE cl.status = 'sent' AND l.contact_username IS NOT NULL AND l.contact_username != '';
-                """)
-                messaged_rows = cur_warm.fetchall()
-            
-            if messaged_rows and self.redis_conn:
-                c_list = [r['contact_clean'] for r in messaged_rows if r.get('contact_clean')]
-                if c_list:
-                    for i in range(0, len(c_list), 500):
-                        self.redis_conn.sadd("outreach:messaged_contacts", *c_list[i:i+500])
-                logging.info(f"Successfully warmed up Redis 'outreach:messaged_contacts' with {len(c_list)} contacts.")
-        except Exception as warm_err:
-            logging.warning(f"Could not warm up outreach:messaged_contacts in Redis: {warm_err}")
-        
-        # ── Initialize Outreach Engine ─────────────────────────────────────
-        try:
-            self.outreach_metrics = OutreachMetrics(self.redis_conn, self.db_helper.conn)
-            self.account_health_mgr = AccountHealthManager(self.redis_conn, self.db_helper.conn)
-            throttle_min = int(os.getenv("CAMPAIGN_JITTER_MIN", 1200))
-            throttle_max = int(os.getenv("CAMPAIGN_JITTER_MAX", 2700))
-            throttle_default = int(os.getenv("CAMPAIGN_DEFAULT_DELAY", 1800))
-            self.adaptive_throttle = AdaptiveThrottle(
-                self.redis_conn, 'user_session',
-                min_delay=throttle_min,
-                max_delay=throttle_max,
-                default_delay=throttle_default
-            )
-            self.circuit_breaker = CircuitBreaker(self.redis_conn)
-            self.backpressure_mgr = BackpressureManager(self.redis_conn)
-            self.reconciliation_mgr = ReconciliationManager(
-                self.redis_conn, self.db_helper.conn
-            )
-            # Run schema migrations safely
-            for mig_file in ['migrate_channel_edges.sql', 'migrate_outreach_engine.sql', 'migrate_v6_channel_intelligence.sql', 'migrate_v7_production_hardening.sql', 'migrate_v8_outreach_intelligence.sql', 'migrate_v9_auto_reply.sql', 'migrate_v13_ai_sales_copilot.sql', 'migrate_v14_scheduled_outbox.sql']:
-                try:
-                    migration_path = os.path.join(os.path.dirname(__file__), mig_file)
-                    if os.path.exists(migration_path):
-                        with open(migration_path, 'r', encoding='utf-8') as f:
-                            migration_sql = f.read()
-                        self.db_helper.conn.cursor().execute(migration_sql)
-                        self.db_helper.conn.commit()
-                        logging.info(f"Schema migration {mig_file} applied/verified successfully.")
-                except Exception as mig_err:
-                    logging.warning(f"Migration check for {mig_file} (may already be applied): {mig_err}")
-                    try:
-                        self.db_helper.conn.rollback()
-                    except Exception:
-                        pass
-
-            # Initialize v7 PriorityScheduler, WatermarkManager, EdgeManager & ProvenanceManager
-            self.scheduler = PriorityScheduler(self.redis_conn, self.db_helper.conn)
-            self.watermark_mgr = WatermarkManager(self.redis_conn, self.db_helper.conn)
-            self.edge_mgr = GraphEdgeManager(self.db_helper.conn, self.redis_conn)
-            self.provenance_mgr = ProvenanceManager(self.redis_conn, self.db_helper.conn)
-            self.account_pool = AccountPoolManager(redis_conn=self.redis_conn, db_conn=self.db_helper.conn)
-
-            logging.info("Outreach, Scheduler, Graph & Account Pool engine modules initialized.")
-        except Exception as oe_err:
-            logging.error(f"Engine initialization error (non-fatal): {oe_err}")
-
-        # Initialize KnowledgeModel from DB and sync to Redis
-        try:
-            if self.knowledge_model.load_from_db(self.db_helper.conn):
-                self.knowledge_model.sync_to_redis(self.redis_conn)
-                logging.info(f"Knowledge model loaded ({len(self.knowledge_model.active_keywords)} keywords, {len(self.knowledge_model.active_phrases)} phrases, {len(self.knowledge_model.active_symbols)} symbols).")
-        except Exception as km_err:
-            logging.debug(f"Could not load initial knowledge model: {km_err}")
-
-        # Crawl Scheduling: Embedded loop active by default so worker_validator
-        # continuously discovers & dispatches due leads from DB without separate worker container.
-        if os.getenv("ENABLE_EMBEDDED_SCHEDULER", "true").lower() == "true":
-            logging.info("Embedded rescan scheduler ENABLED by configuration.")
-            self.rescan_scheduler_task = asyncio.create_task(self.rescan_scheduler_loop())
-        else:
-            logging.info("Embedded rescan scheduler DISABLED. Dedicated worker_scheduler handles scheduling.")
-        
-        # Initialize the shared user client for auto-joiner and campaign dispatcher
-        has_user_client = await self.init_user_client()
-        
-        if has_user_client:
-            # Global single-lane dispatch mutex shared across Campaign, AutoReply, and Copilot
-            self.account_dispatch_queue = AccountDispatchQueue(redis_conn=self.redis_conn)
-            # Initialize modular AutoReplyEngine
-            self.auto_reply_engine = AutoReplyEngine(
-                user_client=self.user_client,
-                redis_conn=self.redis_conn,
-                db_helper=self.db_helper,
-                db_conn=self.db_helper.conn,
-                shutdown_event=self.shutdown_event,
-                dispatch_queue=self.account_dispatch_queue
-            )
-            # Start the user auto-joiner background loop
-            self.user_joiner_task = asyncio.create_task(self.user_joiner_loop())
-            # Start the outreach campaign dispatcher background loop (12 new leads/day)
-            self.campaign_dispatcher_task = asyncio.create_task(self.campaign_dispatcher_loop())
-            # Start the follow-up dispatcher background loop (8 follow-ups/day)
-            self.followup_dispatcher_task = asyncio.create_task(self.followup_dispatcher_loop())
-            # Start the auto folder synchronizer: automatically syncs Tamer's admin channels into My_Channels / قنواتي
-            self.auto_scan_task = asyncio.create_task(self.auto_scan_user_dialogs_loop())
-            logging.info("Auto Folder Sync task is ACTIVE: Automatically syncs Tamer's admin channels into My_Channels / قنواتي every 2 hours.")
-            # Start continuous private invite link resolver
-            self.private_invite_task = asyncio.create_task(self.private_invite_resolver_loop())
-            # Register real-time incoming auto-reply listener for replies
-            self.register_auto_reply_handler()
-            # Start fallback auto-reply checker
-            self.auto_reply_fallback_task = asyncio.create_task(self.auto_reply_fallback_loop())
-            # Start channel hygiene loop: auto-leave stale non-admin channels to stay under 500 limit
-            self.channel_hygiene_task = asyncio.create_task(self.channel_hygiene_loop())
-            # Start adaptive self-learning loop: mines Tamer's Admin channels for ground-truth patterns
-            self.adaptive_learning_task = asyncio.create_task(self.adaptive_learning_loop())
-            # Start read-only Sales Copilot chat miner trigger listener
-            self.chat_miner_task = asyncio.create_task(self.chat_miner_trigger_loop())
-            # Initialize AI Sales Copilot (fail-closed: COPILOT_ENABLED=false, COPILOT_DRY_RUN=true defaults)
-            self.sales_copilot_engine = SalesCopilotEngine(
-                user_client=self.user_client,
-                redis_conn=self.redis_conn,
-                db_helper=self.db_helper,
-                db_conn=self.db_helper.conn,
-                shutdown_event=self.shutdown_event,
-                dispatch_queue=self.account_dispatch_queue,
-            )
-            self.sales_copilot_engine.register_handlers()
-            self.copilot_bot_task = asyncio.create_task(self.sales_copilot_engine.run_control_bot_loop())
-        else:
-            logging.warning("User client not initialized. Auto-joiner, Campaign dispatcher, Follow-up dispatcher and Auto Dialog Scanner are disabled.")
-        
-        try:
-            # Setup graceful signal handlers
-            def trigger_shutdown():
-                logging.info("Shutdown signal received. Graceful exit initiated...")
-                self.shutdown_event.set()
-                
-            loop = asyncio.get_running_loop()
+            await self.tg_manager.start_all()
+        except asyncio.CancelledError:
+            logging.info("Startup cancelled while acquiring session lock. Exiting cleanly.")
             try:
-                for sig in (signal.SIGINT, signal.SIGTERM):
-                    loop.add_signal_handler(sig, trigger_shutdown)
-            except NotImplementedError:
+                self.db_helper.close()
+            except Exception:
                 pass
-                
+            try:
+                self.redis_conn.close()
+            except Exception:
+                pass
+            return
+
+        try:
+
+            # Initialize rejected_groups_set in Redis from PostgreSQL
+            try:
+                logging.info("Initializing rejected_groups_set in Redis from database...")
+                self.db_helper.check_connection()
+                query = "SELECT channel_username FROM leads WHERE is_group = TRUE AND (status = 'rejected' OR COALESCE(forex_intent_score, 0) < 40);"
+                with self.db_helper.conn.cursor() as cur:
+                    cur.execute(query)
+                    rejected_groups = cur.fetchall()
+            
+                if rejected_groups:
+                    pipe = self.redis_conn.pipeline()
+                    for rg in rejected_groups:
+                        username = rg['channel_username']
+                        if username:
+                            pipe.sadd("rejected_groups_set", username.lower())
+                    pipe.execute()
+                    logging.info(f"Successfully populated {len(rejected_groups)} rejected groups into Redis 'rejected_groups_set'.")
+                else:
+                    logging.info("No rejected groups found in database to populate.")
+            except Exception as init_err:
+                logging.error(f"Failed to initialize rejected_groups_set in Redis: {init_err}")
+
+            # Initialize outreach:messaged_contacts set in Redis from PostgreSQL
+            try:
+                logging.info("Initializing outreach:messaged_contacts in Redis from database...")
+                self.db_helper.check_connection()
+                with self.db_helper.conn.cursor() as cur_warm:
+                    cur_warm.execute("""
+                        SELECT DISTINCT LOWER(TRIM(LEADING '@' FROM TRIM(l.contact_username))) as contact_clean
+                        FROM campaign_logs cl
+                        JOIN leads l ON cl.lead_id = l.id
+                        WHERE cl.status = 'sent' AND l.contact_username IS NOT NULL AND l.contact_username != '';
+                    """)
+                    messaged_rows = cur_warm.fetchall()
+            
+                if messaged_rows and self.redis_conn:
+                    c_list = [r['contact_clean'] for r in messaged_rows if r.get('contact_clean')]
+                    if c_list:
+                        for i in range(0, len(c_list), 500):
+                            self.redis_conn.sadd("outreach:messaged_contacts", *c_list[i:i+500])
+                    logging.info(f"Successfully warmed up Redis 'outreach:messaged_contacts' with {len(c_list)} contacts.")
+            except Exception as warm_err:
+                logging.warning(f"Could not warm up outreach:messaged_contacts in Redis: {warm_err}")
+        
+            # ── Initialize Outreach Engine ─────────────────────────────────────
+            try:
+                self.outreach_metrics = OutreachMetrics(self.redis_conn, self.db_helper.conn)
+                self.account_health_mgr = AccountHealthManager(self.redis_conn, self.db_helper.conn)
+                throttle_min = int(os.getenv("CAMPAIGN_JITTER_MIN", 1200))
+                throttle_max = int(os.getenv("CAMPAIGN_JITTER_MAX", 2700))
+                throttle_default = int(os.getenv("CAMPAIGN_DEFAULT_DELAY", 1800))
+                self.adaptive_throttle = AdaptiveThrottle(
+                    self.redis_conn, 'user_session',
+                    min_delay=throttle_min,
+                    max_delay=throttle_max,
+                    default_delay=throttle_default
+                )
+                self.circuit_breaker = CircuitBreaker(self.redis_conn)
+                self.backpressure_mgr = BackpressureManager(self.redis_conn)
+                self.reconciliation_mgr = ReconciliationManager(
+                    self.redis_conn, self.db_helper.conn
+                )
+                # Run schema migrations safely
+                for mig_file in ['migrate_channel_edges.sql', 'migrate_outreach_engine.sql', 'migrate_v6_channel_intelligence.sql', 'migrate_v7_production_hardening.sql', 'migrate_v8_outreach_intelligence.sql', 'migrate_v9_auto_reply.sql', 'migrate_v13_ai_sales_copilot.sql', 'migrate_v14_scheduled_outbox.sql']:
+                    try:
+                        migration_path = os.path.join(os.path.dirname(__file__), mig_file)
+                        if os.path.exists(migration_path):
+                            with open(migration_path, 'r', encoding='utf-8') as f:
+                                migration_sql = f.read()
+                            self.db_helper.conn.cursor().execute(migration_sql)
+                            self.db_helper.conn.commit()
+                            logging.info(f"Schema migration {mig_file} applied/verified successfully.")
+                    except Exception as mig_err:
+                        logging.warning(f"Migration check for {mig_file} (may already be applied): {mig_err}")
+                        try:
+                            self.db_helper.conn.rollback()
+                        except Exception:
+                            pass
+
+                # Initialize v7 PriorityScheduler, WatermarkManager, EdgeManager & ProvenanceManager
+                self.scheduler = PriorityScheduler(self.redis_conn, self.db_helper.conn)
+                self.watermark_mgr = WatermarkManager(self.redis_conn, self.db_helper.conn)
+                self.edge_mgr = GraphEdgeManager(self.db_helper.conn, self.redis_conn)
+                self.provenance_mgr = ProvenanceManager(self.redis_conn, self.db_helper.conn)
+                self.account_pool = AccountPoolManager(redis_conn=self.redis_conn, db_conn=self.db_helper.conn)
+
+                logging.info("Outreach, Scheduler, Graph & Account Pool engine modules initialized.")
+            except Exception as oe_err:
+                logging.error(f"Engine initialization error (non-fatal): {oe_err}")
+
+            # Initialize KnowledgeModel from DB and sync to Redis
+            try:
+                if self.knowledge_model.load_from_db(self.db_helper.conn):
+                    self.knowledge_model.sync_to_redis(self.redis_conn)
+                    logging.info(f"Knowledge model loaded ({len(self.knowledge_model.active_keywords)} keywords, {len(self.knowledge_model.active_phrases)} phrases, {len(self.knowledge_model.active_symbols)} symbols).")
+            except Exception as km_err:
+                logging.debug(f"Could not load initial knowledge model: {km_err}")
+
+            # Crawl Scheduling: Embedded loop active by default so worker_validator
+            # continuously discovers & dispatches due leads from DB without separate worker container.
+            if os.getenv("ENABLE_EMBEDDED_SCHEDULER", "true").lower() == "true":
+                logging.info("Embedded rescan scheduler ENABLED by configuration.")
+                self.rescan_scheduler_task = asyncio.create_task(self.rescan_scheduler_loop())
+            else:
+                logging.info("Embedded rescan scheduler DISABLED. Dedicated worker_scheduler handles scheduling.")
+        
+            # Initialize the shared user client for auto-joiner and campaign dispatcher
+            has_user_client = await self.init_user_client()
+        
+            if has_user_client:
+                # Global single-lane dispatch mutex shared across Campaign, AutoReply, and Copilot
+                self.account_dispatch_queue = AccountDispatchQueue(redis_conn=self.redis_conn)
+                # Initialize modular AutoReplyEngine
+                self.auto_reply_engine = AutoReplyEngine(
+                    user_client=self.user_client,
+                    redis_conn=self.redis_conn,
+                    db_helper=self.db_helper,
+                    db_conn=self.db_helper.conn,
+                    shutdown_event=self.shutdown_event,
+                    dispatch_queue=self.account_dispatch_queue
+                )
+                # Start the user auto-joiner background loop
+                self.user_joiner_task = asyncio.create_task(self.user_joiner_loop())
+                # Start the outreach campaign dispatcher background loop (12 new leads/day)
+                self.campaign_dispatcher_task = asyncio.create_task(self.campaign_dispatcher_loop())
+                # Start the follow-up dispatcher background loop (8 follow-ups/day)
+                self.followup_dispatcher_task = asyncio.create_task(self.followup_dispatcher_loop())
+                # Start the auto folder synchronizer: automatically syncs Tamer's admin channels into My_Channels / قنواتي
+                self.auto_scan_task = asyncio.create_task(self.auto_scan_user_dialogs_loop())
+                logging.info("Auto Folder Sync task is ACTIVE: Automatically syncs Tamer's admin channels into My_Channels / قنواتي every 2 hours.")
+                # Start continuous private invite link resolver
+                self.private_invite_task = asyncio.create_task(self.private_invite_resolver_loop())
+                # Register real-time incoming auto-reply listener for replies
+                self.register_auto_reply_handler()
+                # Start fallback auto-reply checker
+                self.auto_reply_fallback_task = asyncio.create_task(self.auto_reply_fallback_loop())
+                # Start channel hygiene loop: auto-leave stale non-admin channels to stay under 500 limit
+                self.channel_hygiene_task = asyncio.create_task(self.channel_hygiene_loop())
+                # Start adaptive self-learning loop: mines Tamer's Admin channels for ground-truth patterns
+                self.adaptive_learning_task = asyncio.create_task(self.adaptive_learning_loop())
+                # Start read-only Sales Copilot chat miner trigger listener
+                self.chat_miner_task = asyncio.create_task(self.chat_miner_trigger_loop())
+                # Initialize AI Sales Copilot (fail-closed: COPILOT_ENABLED=false, COPILOT_DRY_RUN=true defaults)
+                self.sales_copilot_engine = SalesCopilotEngine(
+                    user_client=self.user_client,
+                    redis_conn=self.redis_conn,
+                    db_helper=self.db_helper,
+                    db_conn=self.db_helper.conn,
+                    shutdown_event=self.shutdown_event,
+                    dispatch_queue=self.account_dispatch_queue,
+                )
+                self.sales_copilot_engine.register_handlers()
+                self.copilot_bot_task = asyncio.create_task(self.sales_copilot_engine.run_control_bot_loop())
+            else:
+                logging.warning("User client not initialized. Auto-joiner, Campaign dispatcher, Follow-up dispatcher and Auto Dialog Scanner are disabled.")
+        
             # Queue Loop (Pops from multiple Redis lists based on Priority Queue order)
             logging.info("Validator queue listener is active. Monitoring priority queues...")
             while not self.shutdown_event.is_set():
@@ -5461,7 +5487,10 @@ class LeadValidator:
                         _gov_paused, _gov_reason = should_pause_background_work(self.redis_conn, getattr(self.db_helper, 'conn', None))
                         if _gov_paused:
                             logging.debug(f"Validator loop paused by Anti-Ban Governor ({_gov_reason}).")
-                            await asyncio.sleep(20)
+                            try:
+                                await asyncio.wait_for(self.shutdown_event.wait(), timeout=20)
+                            except asyncio.TimeoutError:
+                                pass
                             continue
                     except Exception:
                         pass
@@ -5470,22 +5499,29 @@ class LeadValidator:
                         None, 
                         self.redis_conn.blpop, 
                         ["queue:critical", "queue:high", "queue:normal", "queue:low"], 
-                        5  # Check shutdown event every 5 seconds
+                        1  # Short poll window so SIGTERM exits cleanly well inside stop_grace_period
                     )
+                    if self.shutdown_event.is_set():
+                        break
                     
                     if res:
                         # res is a tuple: (list_name_where_popped, value)
                         list_name, link = res
                         logging.info(f"Popped link for validation from '{list_name}': {link}")
                         await self.process_link(link)
-                        await asyncio.sleep(1.5)  # Anti-ban sleep for HTTP preview requests
+                        if self.shutdown_event.is_set():
+                            break
+                        try:
+                            await asyncio.wait_for(self.shutdown_event.wait(), timeout=1.5)
+                        except asyncio.TimeoutError:
+                            pass
                         
                 except redis.exceptions.TimeoutError:
                     # Ignore normal socket timeouts during empty-queue blpop
                     pass
                 except Exception as loop_err:
                     logging.error(f"Error in main Validator loop iteration: {loop_err}", exc_info=True)
-                    await asyncio.sleep(5)
+                    await asyncio.sleep(2)
                     
         except (KeyboardInterrupt, asyncio.CancelledError):
             logging.info("Validator interrupted.")
@@ -5513,8 +5549,11 @@ class LeadValidator:
             for t in valid_tasks:
                 t.cancel()
             if valid_tasks:
-                await asyncio.gather(*valid_tasks, return_exceptions=True)
-                logging.info(f"Gracefully cancelled and awaited {len(valid_tasks)} background task(s).")
+                try:
+                    await asyncio.wait_for(asyncio.gather(*valid_tasks, return_exceptions=True), timeout=8.0)
+                    logging.info(f"Gracefully cancelled and awaited {len(valid_tasks)} background task(s).")
+                except asyncio.TimeoutError:
+                    logging.warning("Timed out waiting for background tasks to cancel; continuing teardown.")
 
             # Unregister auto-reply handlers from Telethon
             try:
@@ -5524,13 +5563,26 @@ class LeadValidator:
 
             if hasattr(self, 'user_client') and self.user_client:
                 try:
-                    await self.user_client.disconnect()
+                    await asyncio.wait_for(self.user_client.disconnect(), timeout=3.0)
                     logging.info("Shared user client disconnected.")
                 except Exception as dc_err:
                     logging.warning(f"Error disconnecting shared user client: {dc_err}")
-            await self.tg_manager.disconnect_all()
-            self.db_helper.close()
-            self.redis_conn.close()
+            try:
+                if getattr(self, 'tg_manager', None):
+                    await asyncio.wait_for(self.tg_manager.disconnect_all(), timeout=5.0)
+            except Exception as tm_err:
+                logging.warning(f"Error during tg_manager.disconnect_all: {tm_err}")
+            finally:
+                if getattr(self, 'tg_manager', None) and getattr(self, 'session_name', None):
+                    self.tg_manager.release_lock(self.session_name)
+            try:
+                self.db_helper.close()
+            except Exception:
+                pass
+            try:
+                self.redis_conn.close()
+            except Exception:
+                pass
             logging.info("Worker B (The Validator) has stopped.")
 
 if __name__ == "__main__":

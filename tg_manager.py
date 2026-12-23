@@ -42,10 +42,14 @@ class SearchPostsUnsupportedError(Exception):
     pass
 
 
-# ── Centralized Rate Limits ───────────────────────────────────────────────────
+# ── Centralized Rate Limits & Self-Healing Lock Defaults ──────────────────────
 DEFAULT_MAX_REQUESTS_PER_HOUR = int(os.getenv("TELEGRAM_MAX_REQUESTS_PER_HOUR", "300"))
-LOCK_TTL_SECONDS = int(os.getenv("TELEGRAM_SESSION_LOCK_TTL", "60"))
-LOCK_HEARTBEAT_INTERVAL = int(os.getenv("TELEGRAM_LOCK_HEARTBEAT_INTERVAL", "15"))
+LOCK_TTL_SECONDS = int(os.getenv("TELEGRAM_SESSION_LOCK_TTL", "30"))
+LOCK_HEARTBEAT_INTERVAL = float(
+    os.getenv("TELEGRAM_LOCK_HEARTBEAT_INTERVAL", str(max(1, LOCK_TTL_SECONDS // 3)))
+)
+LOCK_ACQUIRE_TIMEOUT_SECONDS = float(os.getenv("TELEGRAM_SESSION_LOCK_ACQUIRE_TIMEOUT", "40"))
+LOCK_ACQUIRE_RETRY_INTERVAL = float(os.getenv("TELEGRAM_SESSION_LOCK_RETRY_INTERVAL", "2"))
 
 # ── Atomic Redis Lua Scripts ──────────────────────────────────────────────────
 # 1. Atomic Lock Release (Compare and Delete)
@@ -179,16 +183,26 @@ class TelegramManager:
     and automatic bounded failovers.
     """
 
-    def __init__(self, redis_conn: redis.Redis, session_name: str = None, worker_type: str = None):
+    def __init__(
+        self,
+        redis_conn: redis.Redis,
+        session_name: str = None,
+        worker_type: str = None,
+        shutdown_event: Optional[asyncio.Event] = None,
+        on_lock_lost=None,
+    ):
         self.redis_conn = redis_conn
         self.session_name = session_name
         self.worker_type = worker_type
+        self.shutdown_event = shutdown_event
+        self.on_lock_lost = on_lock_lost
+        self._lock_lost = False
         self.accounts = []
         self.clients = {}
         
-        # Production-grade unique owner identifier (hostname:pid:uuid)
+        # Production-grade unique per-process owner identifier (hostname:pid:full_uuid4)
         hostname = socket.gethostname() or "unknown_host"
-        self.owner_id = f"{hostname}:{os.getpid()}:{uuid.uuid4().hex[:8]}"
+        self.owner_id = f"{hostname}:{os.getpid()}:{uuid.uuid4().hex}"
         self.lock_value = self.owner_id  # Backward-compatible alias
         
         # Registered Lua scripts
@@ -280,70 +294,191 @@ class TelegramManager:
                 self.redis_conn.set(f"health:{session_name}:score", 100)
                 self.redis_conn.set(f"health:{session_name}:joins_today", 0)
 
-    # ── Distributed Locking (P0 Hardened) ─────────────────────────────────────
+    # ── Distributed Locking (P0 Self-Healing) ─────────────────────────────────
 
-    async def acquire_lock(self, session_name: str, ttl: int = LOCK_TTL_SECONDS):
+    def _trigger_lock_lost(self, session_name: str, reason: str):
+        """Fail-safe handler invoked when distributed session lock ownership is lost."""
+        self._lock_lost = True
+        logging.critical(
+            f"CRITICAL: Session lock '{session_name}' ownership LOST (Owner: {self.owner_id}, reason={reason}). "
+            f"Triggering fail-safe shutdown to prevent concurrent Telegram session access!"
+        )
+        if self.shutdown_event is not None:
+            try:
+                self.shutdown_event.set()
+            except Exception:
+                pass
+        if callable(self.on_lock_lost):
+            try:
+                self.on_lock_lost(session_name, reason)
+            except TypeError:
+                try:
+                    self.on_lock_lost(session_name)
+                except Exception as cb_err:
+                    logging.error(f"Error inside on_lock_lost callback: {cb_err}")
+            except Exception as cb_err:
+                logging.error(f"Error inside on_lock_lost callback: {cb_err}")
+
+    async def acquire_lock(
+        self,
+        session_name: str,
+        ttl: int = LOCK_TTL_SECONDS,
+        acquire_timeout: Optional[float] = None,
+        retry_interval: Optional[float] = None,
+        heartbeat_interval: Optional[float] = None,
+        shutdown_event: Optional[asyncio.Event] = None,
+    ):
         """
-        Acquires a distributed lock in Redis for the given session with ownership tracking.
-        Guarantees that no two workers can open the same SQLite session file concurrently.
+        Atomically acquires a distributed Redis session lock with per-process ownership tracking,
+        startup retry window for hard-crash TTL recovery, and background heartbeat renewal.
         """
         lock_key = f"lock:session:{session_name}"
-        success = self.redis_conn.set(lock_key, self.owner_id, ex=ttl, nx=True)
-        if not success:
-            current_owner = self.redis_conn.get(lock_key)
-            # If we already own the lock (e.g. re-entry), renew it and continue
-            if current_owner == self.owner_id:
-                self.redis_conn.expire(lock_key, ttl)
-            else:
+        timeout_s = LOCK_ACQUIRE_TIMEOUT_SECONDS if acquire_timeout is None else max(0.0, float(acquire_timeout))
+        interval_s = LOCK_ACQUIRE_RETRY_INTERVAL if retry_interval is None else max(0.05, float(retry_interval))
+        stop_ev = shutdown_event if shutdown_event is not None else self.shutdown_event
+        started_at = time.monotonic()
+
+        while True:
+            success = self.redis_conn.set(lock_key, self.owner_id, ex=ttl, nx=True)
+            if success:
+                break
+
+            # Atomic compare-and-expire for safe same-process re-entry
+            try:
+                reentered = self._lua_renew(keys=[lock_key], args=[self.owner_id, ttl])
+            except Exception:
+                reentered = 0
+            if reentered == 1:
+                break
+
+            if stop_ev is not None and stop_ev.is_set():
+                raise asyncio.CancelledError(f"Shutdown requested while waiting for session lock '{session_name}'.")
+
+            try:
+                current_owner = self.redis_conn.get(lock_key)
+            except Exception:
+                current_owner = "unknown"
+            try:
+                cur_ttl = self.redis_conn.ttl(lock_key)
+            except Exception:
+                cur_ttl = -1
+
+            elapsed = time.monotonic() - started_at
+            if elapsed >= timeout_s:
                 raise RuntimeError(
                     f"SESSION CONCURRENCY LOCK ERROR: Telethon session '{session_name}' is currently held "
-                    f"by another instance ({current_owner}). Access denied to protect SQLite session."
+                    f"by another instance ({current_owner}, ttl={cur_ttl}s) after waiting {elapsed:.1f}s. "
+                    f"Access denied to protect SQLite session."
                 )
 
-        logging.info(f"🔒 Acquired distributed session lock for '{session_name}' (Owner: {self.owner_id}).")
-        
+            sleep_s = min(interval_s, max(0.05, timeout_s - elapsed))
+            logging.warning(
+                f"⏳ Session lock '{session_name}' held by {current_owner} (ttl={cur_ttl}s); "
+                f"retrying in {sleep_s:.1f}s ({elapsed:.1f}/{timeout_s:.0f}s)..."
+            )
+            if stop_ev is not None:
+                try:
+                    await asyncio.wait_for(stop_ev.wait(), timeout=sleep_s)
+                    raise asyncio.CancelledError(f"Shutdown requested while waiting for session lock '{session_name}'.")
+                except asyncio.TimeoutError:
+                    pass
+            else:
+                await asyncio.sleep(sleep_s)
+
+        self._lock_lost = False
+        logging.info(
+            f"🔒 Acquired distributed session lock for '{session_name}' "
+            f"(Owner: {self.owner_id}, TTL: {ttl}s)."
+        )
+
         # Stop any existing heartbeat for this session before creating a new one
         if session_name in self.heartbeat_tasks and not self.heartbeat_tasks[session_name].done():
             self.heartbeat_tasks[session_name].cancel()
-            
+
+        hb_interval = (
+            float(heartbeat_interval)
+            if heartbeat_interval is not None
+            else min(LOCK_HEARTBEAT_INTERVAL, max(1.0, float(ttl) / 3.0))
+        )
         self.heartbeat_tasks[session_name] = asyncio.create_task(
-            self._lock_heartbeat_loop(session_name, lock_key, ttl)
+            self._lock_heartbeat_loop(session_name, lock_key, ttl, hb_interval)
         )
 
-    async def _lock_heartbeat_loop(self, session_name: str, lock_key: str, ttl: int):
+    async def _lock_heartbeat_loop(
+        self,
+        session_name: str,
+        lock_key: str,
+        ttl: int,
+        heartbeat_interval: Optional[float] = None,
+    ):
         """
         Background heartbeat that periodically extends lock TTL using atomic Lua renewal.
+        Triggers fail-safe shutdown if ownership is lost (lock_lost) or Redis stays unreachable past TTL.
         """
+        interval = (
+            float(heartbeat_interval)
+            if heartbeat_interval is not None
+            else min(LOCK_HEARTBEAT_INTERVAL, max(1.0, float(ttl) / 3.0))
+        )
+        last_renew_ok = time.monotonic()
         while True:
             try:
-                await asyncio.sleep(LOCK_HEARTBEAT_INTERVAL)
+                await asyncio.sleep(interval)
                 res = self._lua_renew(keys=[lock_key], args=[self.owner_id, ttl])
-                if res != 1:
-                    logging.warning(f"⚠️ Session lock for '{session_name}' was lost or overtaken by another instance.")
-                    break
+                if res == 1:
+                    last_renew_ok = time.monotonic()
+                    continue
+                self._trigger_lock_lost(session_name, f"ownership_lost (lua_renew={res})")
+                break
             except asyncio.CancelledError:
                 break
             except Exception as e:
-                logging.error(f"Error in lock renewal heartbeat for '{session_name}': {e}")
-                await asyncio.sleep(3)
+                elapsed_since_ok = time.monotonic() - last_renew_ok
+                logging.error(
+                    f"Error in lock renewal heartbeat for '{session_name}' "
+                    f"(elapsed_since_ok={elapsed_since_ok:.1f}s/{ttl}s): {e}"
+                )
+                if elapsed_since_ok >= float(ttl):
+                    self._trigger_lock_lost(session_name, f"redis_error_past_ttl ({e})")
+                    break
+                await asyncio.sleep(min(2.0, max(0.05, interval / 2.0)))
 
-    def release_lock(self, session_name: str):
+    def release_lock(self, session_name: str) -> bool:
         """
         Releases the session lock atomically via Lua script ONLY if this instance is the owner.
         """
         if session_name in self.heartbeat_tasks:
-            self.heartbeat_tasks[session_name].cancel()
-            self.heartbeat_tasks.pop(session_name, None)
+            task = self.heartbeat_tasks.pop(session_name, None)
+            if task and not task.done():
+                task.cancel()
 
         lock_key = f"lock:session:{session_name}"
         try:
             res = self._lua_release(keys=[lock_key], args=[self.owner_id])
             if res == 1:
-                logging.info(f"🔓 Successfully released distributed lock for '{session_name}'.")
-            else:
-                logging.debug(f"Lock for '{session_name}' was not held by {self.owner_id} or already expired.")
+                logging.info(
+                    f"🔓 Successfully released distributed lock for '{session_name}' "
+                    f"(Owner: {self.owner_id})."
+                )
+                return True
+            logging.debug(
+                f"Lock for '{session_name}' was not held by {self.owner_id} or already expired (lua_release={res})."
+            )
+            return False
         except Exception as e:
             logging.error(f"Error during atomic lock release for '{session_name}': {e}")
+            return False
+
+    async def release_lock_async(self, session_name: str) -> bool:
+        """Cancels and awaits heartbeat task cleanly, then releases lock atomically."""
+        task = self.heartbeat_tasks.pop(session_name, None)
+        if task and not task.done():
+            task.cancel()
+            try:
+                await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), timeout=2.0)
+            except asyncio.TimeoutError:
+                pass
+        return self.release_lock(session_name)
 
     # ── Health & Cooldowns ────────────────────────────────────────────────────
 
@@ -406,17 +541,19 @@ class TelegramManager:
 
     async def disconnect_all(self):
         """
-        Gracefully disconnects all client sessions and releases locks atomically.
+        Gracefully disconnects all client sessions, stops heartbeats, and releases locks atomically.
         """
         for session_name, client in list(self.clients.items()):
             try:
                 if client.is_connected():
                     logging.info(f"Disconnecting client: {session_name}...")
-                    await client.disconnect()
+                    await asyncio.wait_for(client.disconnect(), timeout=3.0)
             except Exception as e:
                 logging.warning(f"Error disconnecting client {session_name}: {e}")
             finally:
-                self.release_lock(session_name)
+                await self.release_lock_async(session_name)
+        for pending_session in list(self.heartbeat_tasks.keys()):
+            await self.release_lock_async(pending_session)
         self.clients.clear()
 
     def get_health_score(self, session_name: str) -> int:
