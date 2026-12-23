@@ -557,7 +557,8 @@ class TestV25Hardening(unittest.IsolatedAsyncioTestCase):
             return ({"reply": {"text": "تمام", "action_tag": "NONE", "should_pin": False}}, 500, 0, 60)
 
         brain._call_gemini = _flaky
-        parsed, _, _, _, used = await brain._call_gemini_with_failover("fake", "sys", [{"role": "user", "text": "hi"}], "low")
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "", "GEMINI_API_KEY_BACKUP": "", "GEMINI_API_KEYS": ""}):
+            parsed, _, _, _, used = await brain._call_gemini_with_failover("fake", "sys", [{"role": "user", "text": "hi"}], "low")
         # Immediate failover with ZERO double-wait when another healthy fallback model exists!
         self.assertEqual(calls, ["gemini-helium", "gemini-3.5-flash-lite"])
         self.assertEqual(used, "gemini-3.5-flash-lite")
@@ -575,7 +576,8 @@ class TestV25Hardening(unittest.IsolatedAsyncioTestCase):
             return ({"reply": {"text": "ok", "action_tag": "NONE", "should_pin": False}}, 500, 0, 60)
 
         brain._call_gemini = _bad_4xx
-        _, _, _, _, used2 = await brain._call_gemini_with_failover("fake", "sys", [{"role": "user", "text": "hi"}], "low")
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "", "GEMINI_API_KEY_BACKUP": "", "GEMINI_API_KEYS": ""}):
+            _, _, _, _, used2 = await brain._call_gemini_with_failover("fake", "sys", [{"role": "user", "text": "hi"}], "low")
         self.assertEqual(calls, ["gemini-helium", "gemini-3.5-flash-lite"])
         self.assertEqual(used2, "gemini-3.5-flash-lite")
 

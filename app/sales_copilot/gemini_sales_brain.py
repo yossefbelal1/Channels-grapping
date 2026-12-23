@@ -1560,7 +1560,7 @@ class GeminiSalesBrain:
                 last_exc = exc
                 cb_scope, _ = classify_model_cb_scope_and_ttl(exc)
                 self.trip_model_cb(model_name, exc, key_fp=key_fp)
-                if cb_scope == "global":
+                if cb_scope != "key":
                     skipped_global.add(model_name)
                 logger.warning(f"CoachDistiller: ({key_fp}, {model_name}) failed ({type(exc).__name__}: {exc})")
             finally:
@@ -1652,7 +1652,8 @@ class GeminiSalesBrain:
                         continue
                     cb_scope, _ = classify_model_cb_scope_and_ttl(exc)
                     self.trip_model_cb(model_name, exc, key_fp=key_fp)
-                    if cb_scope == "global":
+                    if cb_scope != "key":
+                        # Global 5xx/Timeout/404 or caller 400: skip remaining keys on this model immediately
                         skipped_global.add(model_name)
                     if has_alternative and (deadline - loop.time()) > 0.3:
                         logger.warning(
