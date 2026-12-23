@@ -12,6 +12,9 @@ from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
+PERMANENT_NETWORK_FOLDER_URL = "https://t.me/addlist/veXQwtsAr8QyM2M0"
+PERMANENT_NETWORK_TOTAL_CHANNELS = "200+"
+
 _DEFAULT_CONFIG_DIR = Path(__file__).resolve().parents[2] / "config" / "copilot"
 
 
@@ -126,6 +129,10 @@ class CopilotConfigStore:
             return ["autotele", "اوتوتيلي", "أوتوتيلي", "اوتو تيلي", "أوتو تيلي"]
         return [str(t).lower() for t in terms]
 
+    def get_network_folder_url(self) -> str:
+        """Return our permanent live channels folder link."""
+        return os.getenv("TAMER_ADDLIST_URL", "").strip() or PERMANENT_NETWORK_FOLDER_URL
+
     def get_env_action_template(self, action_tag: str) -> Optional[str]:
         """Return locked .env template text for deterministic 2nd-bubble injection."""
         tag = (action_tag or "NONE").upper().strip()
@@ -139,7 +146,7 @@ class CopilotConfigStore:
             val = os.getenv("ADMIN_REQUEST_EXTERNAL_TEMPLATE", "").strip()
             return val.replace("\\n", "\n") if val else None
         if tag == "SEND_NETWORK_FOLDER":
-            url = os.getenv("TAMER_ADDLIST_URL", "").strip()
+            url = self.get_network_folder_url()
             return f"تقدر تشوف شبكتنا هنا:\n{url}" if url else None
         if tag == "REQUEST_ADMIN":
             val = os.getenv("ADMIN_REQUEST_EXCHANGE_TEMPLATE", "").strip()

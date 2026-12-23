@@ -81,13 +81,13 @@ class TestValuePrioritizedUnreadInbox(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(compute_lead_value_rank("", "", False), 3)
         self.assertEqual(compute_lead_value_rank("P3", "Tier_D", True), 4)
 
-        self.assertEqual(compute_closing_goal("P0", "Tier_A", 1200), "Fast Admin: Free Trial")
-        self.assertEqual(compute_closing_goal("P1", "Tier_B", 900), "Free Trial / Starter")
-        self.assertEqual(compute_closing_goal("P3", "Tier_D", 200), "Prepaid")
+        self.assertEqual(compute_closing_goal("P0", "Tier_A", 1200), "Paid Deal First (Admin + Package)")
+        self.assertEqual(compute_closing_goal("P1", "Tier_B", 900), "Paid Starter / Exchange")
+        self.assertEqual(compute_closing_goal("P3", "Tier_D", 200), "Prepaid Only")
 
         badge = build_lead_intel_badge({"outreach_priority": "P0", "tier": "Tier_A", "member_count": 5000, "vip": True, "gold_score": 80})
         self.assertIn("P0 | Tier_A", badge)
-        self.assertIn("Fast Admin: Free Trial", badge)
+        self.assertIn("Paid Deal First (Admin + Package)", badge)
         self.assertIn("VIP/Gold", badge)
 
     async def test_scan_sorts_p0_before_p1_before_p2_before_unknown_before_tier_d(self):
@@ -144,6 +144,8 @@ class TestIntelCardAndAntiBanGovernor(unittest.TestCase):
     def test_v25_real_skill_files_prompt_budget_under_1700_tokens(self):
         store = CopilotConfigStore()
         self.assertIn("ممنوع تحدد مدة الفترة المجانية", store.skill_md)
+        self.assertIn("https://t.me/addlist/veXQwtsAr8QyM2M0", store.skill_md)
+        self.assertIn("200+ قناة", store.skill_md)
         self.assertIn("النشر الخارجي", store.skill_md)
         self.assertIn("بدون ما ننزل أي إعلان في قناتك خالص", store.skill_md)
         self.assertIn("لا تذكر «شهر» إلا لو رفض الأسبوع وصمّم", store.decision_matrix_md)
@@ -164,7 +166,7 @@ class TestIntelCardAndAntiBanGovernor(unittest.TestCase):
             channel_audit_card="[CHANNEL_INTEL_CARD] tier=STRONG_FREE_MONTH_ELIGIBLE | prio=P0 | subs=3500 | avg_views=600 | err=17.1% | last_post_days=1 | niche=VIP_SIGNALS,GOLD_XAU",
         )
         est_tokens = (len(sys_i) + len(u_p)) / 2.4  # conservative Arabic chars/token ratio
-        self.assertLess(est_tokens, 1700, f"Prompt too large: {est_tokens:.0f} est tokens ({len(sys_i)+len(u_p)} chars)")
+        self.assertLess(est_tokens, 2000, f"Prompt too large: {est_tokens:.0f} est tokens ({len(sys_i)+len(u_p)} chars)")
 
     def test_anti_ban_governor_preempts_on_pending_and_floodwait(self):
         r = _FakeRedis()

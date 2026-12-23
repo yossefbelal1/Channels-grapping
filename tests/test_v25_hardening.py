@@ -1188,6 +1188,92 @@ class TestV25Hardening(unittest.IsolatedAsyncioTestCase):
 
         asyncio.run(_run())
 
+    def test_allow_trial_offer_false_by_default_and_blocks_trial_leaks(self):
+        from app.sales_copilot.intent_router import compute_allow_trial_offer
+
+        store = CopilotConfigStore()
+        router = IntentRouter(store)
+        msg_channels = "وعليكم السلام ورحمة الله وايش القنوات الي تشتغلهم"
+        dec_ch = router.route(msg_channels)
+        self.assertEqual(dec_ch.intent, "NETWORK_CHANNELS_ASK")
+        self.assertEqual(dec_ch.language, "ar_gulf")
+        self.assertFalse(
+            compute_allow_trial_offer(
+                latest_message=msg_channels,
+                recent_messages=[{"sender_role": "lead", "content_text": msg_channels}],
+                decision_intent=dec_ch.intent,
+                channel_tier="STRONG_FREE_MONTH_ELIGIBLE",
+            )
+        )
+        # Rate-card inquiry stays paid-first (False)
+        dec_price = router.route("بكام الباقات؟")
+        self.assertFalse(
+            compute_allow_trial_offer(
+                latest_message="بكام الباقات؟",
+                decision_intent=dec_price.intent,
+                channel_tier="STRONG_FREE_MONTH_ELIGIBLE",
+            )
+        )
+        # Late-stage objection flips allow_trial_offer to True (unless WEAK_PREPAID_ONLY)
+        dec_obj = router.route("السعر غالي هفكر")
+        self.assertTrue(
+            compute_allow_trial_offer(
+                latest_message="السعر غالي هفكر",
+                decision_intent=dec_obj.intent,
+                channel_tier="STRONG_FREE_MONTH_ELIGIBLE",
+            )
+        )
+        self.assertFalse(
+            compute_allow_trial_offer(
+                latest_message="السعر غالي هفكر",
+                decision_intent=dec_obj.intent,
+                channel_tier="WEAK_PREPAID_ONLY",
+            )
+        )
+        # Hydrator hard-blocks free trial leak when allow_trial_offer=False
+        hyd = ActionHydrator(store)
+        res = hyd.enforce_option_guards(
+            [{"text": "ممكن نبدأ تجربة مجانية أسبوع", "action_tag": "NONE"}],
+            channel_tier="STRONG_FREE_MONTH_ELIGIBLE",
+            allow_trial_offer=False,
+        )
+        self.assertFalse(res.is_safe_for_autopilot)
+        self.assertTrue(any("allow_trial_offer=False" in w for w in res.warnings))
+
+    def test_network_channels_ask_injects_folder_url_and_strips_cheesy_emojis(self):
+        from app.sales_copilot.action_hydrator import clean_ai_tone_artifacts
+        from app.sales_copilot.config_store import PERMANENT_NETWORK_FOLDER_URL
+
+        store = CopilotConfigStore()
+        brain = GeminiSalesBrain(config_store=store)
+        msg = "وعليكم السلام ورحمة الله وايش القنوات الي تشتغلهم"
+        dec = brain.router.route(msg)
+        sys_inst, _, _, _ = brain.build_multiturn_payload(
+            decision=dec,
+            current_stage="PITCH_SENT",
+            latest_lead_message=msg,
+            recent_messages=[{"sender_role": "lead", "content_text": msg}],
+            channel_tier="STRONG_FREE_MONTH_ELIGIBLE",
+        )
+        self.assertIn(PERMANENT_NETWORK_FOLDER_URL, sys_inst)
+        self.assertIn("200+", sys_inst)
+        self.assertIn("ALLOW_TRIAL_OFFER=False", sys_inst)
+
+        # PIIScrubber must preserve our permanent network folder link verbatim
+        scrubbed, _ = brain.scrubber.scrub(f"تفضل قائمتنا: {PERMANENT_NETWORK_FOLDER_URL}")
+        self.assertIn(PERMANENT_NETWORK_FOLDER_URL, scrubbed)
+
+        # Clean cheesy emojis & flag banned AI clichés
+        cleaned = clean_ai_tone_artifacts("أهلاً يغالي 🤝❤️🔥🚀 ابعتلي ارفعني أدمن")
+        for em in ("🤝", "❤", "🔥", "🚀"):
+            self.assertNotIn(em, cleaned)
+        self.assertNotIn("ابعتلي ارفعني", cleaned)
+        self.assertIn("ارفعني أدمن", cleaned)
+
+        hyd = ActionHydrator(store)
+        for cliche in ("قنواتنا متخصصة جداً", "أعضاء متفاعلين صح", "هتشوف الشغل المختلف على أصله"):
+            self.assertFalse(hyd.validate_text(cliche).is_safe_for_autopilot)
+
 
 if __name__ == "__main__":
     unittest.main()

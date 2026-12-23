@@ -14,7 +14,11 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple, Union
 
-from app.sales_copilot.intent_router import IntentRouter, RouteDecision
+from app.sales_copilot.config_store import (
+    PERMANENT_NETWORK_FOLDER_URL,
+    PERMANENT_NETWORK_TOTAL_CHANNELS,
+)
+from app.sales_copilot.intent_router import IntentRouter, RouteDecision, compute_allow_trial_offer
 
 logger = logging.getLogger(__name__)
 
@@ -133,6 +137,8 @@ class PIIScrubber:
 
         def _repl_tme(m):
             val = m.group(0)
+            if "addlist/vexqwtsar8qym2m0" in val.lower():
+                return val
             key = f"[LINK_{len(mapping) + 1}]"
             mapping[key] = val
             return key
@@ -459,6 +465,8 @@ class GeminiSalesBrain:
         hours_since_last_outbound: Optional[float] = None,
         channel_known_from_leads: bool = False,
         referred_handle: Optional[str] = None,
+        allow_trial_offer: Optional[bool] = None,
+        channel_tier: Optional[str] = None,
     ) -> Tuple[str, List[Dict[str, str]], Dict[str, str], Dict[str, Any]]:
         """
         Assemble Zero-Amnesia native multi-turn Gemini payload:
@@ -568,8 +576,25 @@ class GeminiSalesBrain:
         fp_md = (getattr(self.config_store, "style_fingerprint_md", "") or "").strip() if self.config_store else ""
         has_v2_docs = bool(skill_md or matrix_md or fp_md)
 
+        net_url = (
+            self.config_store.get_network_folder_url()
+            if self.config_store and hasattr(self.config_store, "get_network_folder_url")
+            else PERMANENT_NETWORK_FOLDER_URL
+        )
+        effective_allow_trial = (
+            bool(allow_trial_offer)
+            if allow_trial_offer is not None
+            else compute_allow_trial_offer(
+                latest_message=latest_lead_message,
+                recent_messages=recent_messages,
+                deal_facts=merged_facts,
+                decision_intent=decision.intent,
+                channel_tier=channel_tier,
+            )
+        )
+
         sys_parts = [
-            "أنت مساعد مبيعات تامر. اكتب ردوداً بشرية طبيعية قصيرة (1–3 سطور) مخصّصة لسياق العميل — ممنوع نسخ القوالب حرفياً.",
+            "أنت مالك شبكة إعلانات فوركس وتداول واثق تكتب على تيليجرام. جاوب سؤال العميل مباشرة أولاً، ثم اختم بسؤال تأهيلي واحد قصير نحو اتفاق مدفوع. ممنوع نسخ القوالب أو الإيموجيز (0 إيموجي، ممنوع 🤝❤️🔥🚀) وممنوع كليشيهات AI.",
             decision.style_prompt,
         ]
         if has_v2_docs:
@@ -581,6 +606,25 @@ class GeminiSalesBrain:
                 sys_parts.append(f"--- Decision Matrix ---\n{matrix_md}")
         else:
             sys_parts.append(decision.playbook_snippet)
+
+        sys_parts.append(
+            f"NETWORK_FOLDER_URL={net_url} | NETWORK_SIZE={PERMANENT_NETWORK_TOTAL_CHANNELS} قناة "
+            "(قائمتنا الدائمة لقنواتنا الخاصة + شبكة شركائنا المعلنين)."
+        )
+        if effective_allow_trial:
+            sys_parts.append(
+                "ALLOW_TRIAL_OFFER=True (العميل متردد/معترض — يمكنك اقتراح «نجرب أسبوع» بلطف كخيار أخير فقط، بدون ذكر شهر مجاني)."
+            )
+        else:
+            sys_parts.append(
+                "ALLOW_TRIAL_OFFER=False (ممنوع تماماً ذكر تجربة مجانية أو فترة تجريبية أو أسبوع/شهر مجاني في الرد أو في coach_tip! "
+                "تعامل مع العميل كعميل مدفوع، جاوب سؤاله مباشرة واختم بسؤال تأهيلي واحد)."
+            )
+        if turn_mode != "owner_referral_handoff":
+            sys_parts.append(
+                'مثال سيء (ممنوع): "قنواتنا متخصصة جداً وأعضاء متفاعلين صح 🤝 هتشوف الشغل المختلف على أصله، نبدأ تجربة مجانية؟"\n'
+                f'مثال ممتاز: "دي قائمتنا الدائمة لقنواتنا الخاصة: {net_url} ومعاها شبكة شركائنا من المعلنين بإجمالي {PERMANENT_NETWORK_TOTAL_CHANNELS} قناة في المجال. هدفك حالياً مشتركين جدد ولا تفاعل ومشاهدات؟"'
+            )
 
         sys_parts.append(f"GROUNDING RULE: {_ANTI_HALLUCINATION_RULE}")
         sys_parts.append(
@@ -722,6 +766,8 @@ class GeminiSalesBrain:
         hours_since_last_outbound: Optional[float] = None,
         channel_known_from_leads: bool = False,
         referred_handle: Optional[str] = None,
+        allow_trial_offer: Optional[bool] = None,
+        channel_tier: Optional[str] = None,
     ) -> Tuple[str, str, Dict[str, str]]:
         """Backward-compatible wrapper returning (system_instruction, rendered_turns_text, scrub_map)."""
         sys_inst, contents, scrub_map, _ = self.build_multiturn_payload(
@@ -743,6 +789,8 @@ class GeminiSalesBrain:
             hours_since_last_outbound=hours_since_last_outbound,
             channel_known_from_leads=channel_known_from_leads,
             referred_handle=referred_handle,
+            allow_trial_offer=allow_trial_offer,
+            channel_tier=channel_tier,
         )
         rendered = "\n".join(f"{t['role']}: {t['text']}" for t in contents)
         return sys_inst, rendered, scrub_map
@@ -768,6 +816,8 @@ class GeminiSalesBrain:
         hours_since_last_outbound: Optional[float] = None,
         channel_known_from_leads: bool = False,
         referred_handle: Optional[str] = None,
+        allow_trial_offer: Optional[bool] = None,
+        channel_tier: Optional[str] = None,
     ) -> BrainOutput:
         # Phase 2 Zero-Token Explicit Rejection Fast-Path (0 LLM calls!)
         if decision.route_mode == "zero_token_reject":
@@ -833,6 +883,19 @@ class GeminiSalesBrain:
             hours_since_last_outbound=hours_since_last_outbound,
             channel_known_from_leads=channel_known_from_leads,
             referred_handle=referred_handle,
+            allow_trial_offer=allow_trial_offer,
+            channel_tier=channel_tier,
+        )
+        effective_allow_trial = (
+            bool(allow_trial_offer)
+            if allow_trial_offer is not None
+            else compute_allow_trial_offer(
+                latest_message=latest_lead_message,
+                recent_messages=recent_messages,
+                deal_facts=merged_facts,
+                decision_intent=decision.intent,
+                channel_tier=channel_tier,
+            )
         )
 
         try:
@@ -845,7 +908,7 @@ class GeminiSalesBrain:
                 ),
                 timeout=self.total_timeout_sec,
             )
-            from app.sales_copilot.action_hydrator import ActionHydrator, clean_awkward_admin_phrasing
+            from app.sales_copilot.action_hydrator import ActionHydrator, clean_ai_tone_artifacts
 
             referral_sup_txt = ""
             referral_own_txt = ""
@@ -855,19 +918,19 @@ class GeminiSalesBrain:
                 own_item = parsed.get("referred_owner_opener") or {}
                 sup_raw = sup_item.get("text", "") if isinstance(sup_item, dict) else str(sup_item)
                 own_raw = own_item.get("text", "") if isinstance(own_item, dict) else str(own_item)
-                sup_txt = clean_awkward_admin_phrasing(
+                sup_txt = clean_ai_tone_artifacts(
                     self.scrubber.rehydrate(str(sup_raw).strip(), scrub_map).replace("[REFERRED_OWNER]", "").strip()
                 )
-                own_txt = clean_awkward_admin_phrasing(
+                own_txt = clean_ai_tone_artifacts(
                     self.scrubber.rehydrate(str(own_raw).strip(), scrub_map).replace("[REFERRED_OWNER]", "").strip()
                 )
                 options = [
-                    BrainOption(text=sup_txt or "تسلم يغالي، هتواصل معاه دلوقتي إن شاء الله 🤝", action_tag="REFERRAL_SUPPORT_THANKS"),
-                    BrainOption(text=own_txt or "السلام عليكم يغالي، فريق الدعم في قناتك حولني لحضرتك، وحابب نبدأ تجربة تبادل تفيد قناتك 🤝", action_tag="REFERRAL_OWNER_OPENER"),
+                    BrainOption(text=sup_txt or "تسلم يغالي، هتواصل معاه دلوقتي إن شاء الله", action_tag="REFERRAL_SUPPORT_THANKS"),
+                    BrainOption(text=own_txt or "السلام عليكم يغالي، فريق الدعم في قناتك حولني لحضرتك، شوفت نشاط قناتكم وحابب ننسق باقة مناسبة لهدفك.", action_tag="REFERRAL_OWNER_OPENER"),
                 ]
             elif int(num_options) == 1:
                 item = parsed.get("reply") or parsed.get("option_1") or {}
-                txt = clean_awkward_admin_phrasing(
+                txt = clean_ai_tone_artifacts(
                     self.scrubber.rehydrate(str(item.get("text", "")).strip(), scrub_map)
                 )
                 tag = str(item.get("action_tag", "NONE")).upper().strip()
@@ -875,22 +938,27 @@ class GeminiSalesBrain:
                     tag = "NONE"
                 # Never auto-pin from LLM output — pinning is strictly explicit operator opt-in!
                 should_pin = False
-                options.append(BrainOption(text=txt or "تمام يغالي، ابعتلي التفاصيل ونكمل 🤝", action_tag=tag, should_pin=should_pin))
+                options.append(BrainOption(text=txt or "تمام يغالي، ابعتلي التفاصيل ونكمل", action_tag=tag, should_pin=should_pin))
             else:
                 for key in ("option_1", "option_2", "option_3"):
                     item = parsed.get(key) or {}
-                    txt = clean_awkward_admin_phrasing(
+                    txt = clean_ai_tone_artifacts(
                         self.scrubber.rehydrate(str(item.get("text", "")).strip(), scrub_map)
                     )
                     tag = str(item.get("action_tag", "NONE")).upper().strip()
                     if tag not in _ALLOWED_ACTION_TAGS:
                         tag = "NONE"
                     should_pin = False
-                    options.append(BrainOption(text=txt or "تمام يغالي، ابعتلي التفاصيل ونكمل 🤝", action_tag=tag, should_pin=should_pin))
+                    options.append(BrainOption(text=txt or "تمام يغالي، ابعتلي التفاصيل ونكمل", action_tag=tag, should_pin=should_pin))
 
-            # Deterministic Action Guard: block premature SEND_BINANCE_PAYMENT if agreement_status != 'accepted'
+            # Deterministic Action Guard: block premature payment/admin & trial leaks when allow_trial_offer=False
             opt_dicts = [{"text": o.text, "action_tag": o.action_tag, "should_pin": o.should_pin} for o in options]
-            ActionHydrator(self.config_store).enforce_option_guards(opt_dicts, deal_facts=merged_facts)
+            ActionHydrator(self.config_store).enforce_option_guards(
+                opt_dicts,
+                deal_facts=merged_facts,
+                channel_tier=channel_tier,
+                allow_trial_offer=effective_allow_trial,
+            )
             options = [
                 BrainOption(text=d["text"], action_tag=d["action_tag"], should_pin=bool(d.get("should_pin", False)))
                 for d in opt_dicts
@@ -899,6 +967,10 @@ class GeminiSalesBrain:
                 referral_sup_txt = options[0].text
                 referral_own_txt = options[1].text
 
+            coach_tip_clean = clean_ai_tone_artifacts(str(parsed.get("coach_tip", "")).strip())[:240]
+            if not effective_allow_trial and re.search(r"تجرب[ةه]\s*مجاني|فترة\s*تجريبية|أسبوع\s*مجان|شهر\s*مجان|free\s*trial", coach_tip_clean, re.IGNORECASE):
+                coach_tip_clean = "جاوب سؤال العميل مباشرة وأهّله نحو باقة مدفوعة (تبادل أو نشر خارجي) بدون عرض تجربة مجانية الآن."
+
             out_intent = "OWNER_REFERRAL" if turn_mode == "owner_referral_handoff" else str(parsed.get("detected_intent") or decision.intent).upper()
             out_stage = "REFERRED_TO_OWNER" if turn_mode == "owner_referral_handoff" else clamp_stage(current_stage, str(parsed.get("suggested_stage") or current_stage))
 
@@ -906,7 +978,7 @@ class GeminiSalesBrain:
                 detected_intent=out_intent,
                 suggested_stage=out_stage,
                 updated_summary=self.scrubber.rehydrate(str(parsed.get("updated_summary", "")).strip(), scrub_map)[:300],
-                coach_tip=str(parsed.get("coach_tip", "")).strip()[:240],
+                coach_tip=coach_tip_clean,
                 options=options,
                 route_mode="llm_ai" if force_ai else decision.route_mode,
                 model_used=used_model,

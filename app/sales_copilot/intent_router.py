@@ -65,6 +65,71 @@ _TRIAL_PATTERNS = (
     r"تجرب[ةه]", r"مجاني", r"مجانا", r"مجاناً", r"فترة\s*تجريبية", r"تجريبي", r"free\s*trial", r"trial",
 )
 
+_NETWORK_CHANNELS_PATTERNS = (
+    r"(?:و?ايش|إيش|اي|ايه|أيه|وش|شو|ما\s*هي)\s*(?:هي\s*)?القنوات",
+    r"القنوات\s*(?:اللي|الي|اللى)\s*(?:تشتغل|شغال|عندك|تبعك)",
+    r"قنواتك",
+    r"فين\s*(?:قنوات|الشبكة|القنوات)",
+    r"مجلد\s*القنوات",
+    r"أمثلة\s*(?:قنوات|شغل)",
+    r"امثلة\s*(?:قنوات|شغل)",
+    r"what\s+channels",
+    r"your\s+channels",
+    r"channel\s*list",
+)
+
+_LATE_STAGE_HESITATION_PATTERNS = (
+    r"غالي", r"كتير\s*عليا", r"سعر\s*أقل", r"اقل\s*من\s*كده", r"خصم", r"تخفيض", r"ارخص",
+    r"هفكر", r"أفكر", r"افكر", r"متردد", r"خايف", r"مش\s*متأكد", r"مش\s*متاكد",
+    r"رشق", r"وهمي", r"بوتات", r"نصاب", r"تجرب[ةه]\s*سيئ", r"اشتغلت\s*معاك\s*قبل",
+    r"متدخلش|متخلش|مدخلش",
+    r"too\s*expensive", r"think\s*about", r"not\s*sure", r"hesitant", r"fake", r"scam",
+    r"free\s*trial", r"تجرب[ةه]\s*مجاني", r"تجرب[ةه]",
+)
+
+
+def compute_allow_trial_offer(
+    latest_message: str,
+    recent_messages: Optional[List[Dict[str, Any]]] = None,
+    deal_facts: Optional[Dict[str, Any]] = None,
+    decision_intent: str = "",
+    channel_tier: Optional[str] = None,
+) -> bool:
+    """
+    Paid-First Escalation Gate:
+    - Always False on WEAK_PREPAID_ONLY channels or when trial_status is used/expired.
+    - Always False during initial inquiries, channel requests, and rate-card questions.
+    - True ONLY as a late-stage objection/hesitation/trust-doubt fallback (or explicit trial ask).
+    """
+    facts = deal_facts or {}
+    if str(channel_tier or "").upper() == "WEAK_PREPAID_ONLY":
+        return False
+    if str(facts.get("trial_status") or "").lower() in ("used", "expired"):
+        return False
+
+    intent_up = str(decision_intent or "").upper()
+    if intent_up in ("PRICE_OBJECTION", "TRUST_OBJECTION", "TRIAL_ASK"):
+        return True
+
+    latest_low = (latest_message or "").lower()
+    if _matches_any(latest_low, _LATE_STAGE_HESITATION_PATTERNS):
+        return True
+
+    # Check only past client (inbound) turns for hesitation/objection cues
+    past_objections = facts.get("past_objections") or []
+    if past_objections and any(x in ("price", "trust") for x in past_objections):
+        return True
+
+    for m in list(recent_messages or [])[-8:]:
+        role = str(m.get("sender_role") or m.get("role") or "lead").lower()
+        if role not in ("lead", "user", "client", "inbound"):
+            continue
+        mt = str(m.get("content_text") or m.get("text") or "").lower()
+        if _matches_any(mt, _LATE_STAGE_HESITATION_PATTERNS):
+            return True
+
+    return False
+
 _CHANNEL_LINK_PATTERN = r"(?:https?://)?t\.me/[A-Za-z0-9_+/]+"
 
 _REFERRAL_CUE_PATTERNS = (
@@ -234,6 +299,9 @@ class IntentRouter:
 
         if _matches_any(lower, _AD_FREQ_OBJECTION_PATTERNS):
             return ("AD_FREQUENCY_OBJECTION", "llm_medium", "medium", "ad frequency objection")
+
+        if _matches_any(lower, _NETWORK_CHANNELS_PATTERNS):
+            return ("NETWORK_CHANNELS_ASK", "llm_low", "low", "lead asked about our channels/network")
 
         # Direct asks now also go through Gemini AI for natural human replies
         if _matches_any(lower, _RATE_CARD_PATTERNS) and len(lower.split()) <= 10:

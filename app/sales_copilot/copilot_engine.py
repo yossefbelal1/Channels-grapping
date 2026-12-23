@@ -52,7 +52,7 @@ from app.sales_copilot.dispatch_queue import (
 )
 from app.sales_copilot.feedback_learner import FeedbackLearner
 from app.sales_copilot.gemini_sales_brain import GeminiSalesBrain
-from app.sales_copilot.intent_router import IntentRouter, detect_owner_referral
+from app.sales_copilot.intent_router import IntentRouter, compute_allow_trial_offer, detect_owner_referral
 from app.sales_copilot.scheduled_outbox import (
     ScheduledOutboxManager,
     get_grace_window_sec,
@@ -1576,6 +1576,14 @@ class SalesCopilotEngine:
             fallback_channel=conv.get("channel_username"),
         )
 
+        ch_tier = ch_audit.get("channel_tier") if ch_audit else None
+        allow_trial = compute_allow_trial_offer(
+            latest_message=combined_text,
+            recent_messages=recent_msgs,
+            deal_facts=conv.get("deal_facts") if isinstance(conv.get("deal_facts"), dict) else None,
+            decision_intent=decision.intent,
+            channel_tier=ch_tier,
+        )
         brain_out = await self.brain.generate(
             decision=decision,
             current_stage=conv.get("stage", "POST_OFFER"),
@@ -1592,13 +1600,16 @@ class SalesCopilotEngine:
             channel_audit_card=(ch_audit.get("audit_card") if ch_audit else None),
             deal_facts=conv.get("deal_facts"),
             channel_known_from_leads=bool(ch_audit),
+            allow_trial_offer=allow_trial,
+            channel_tier=ch_tier,
         )
 
         opt_dicts = brain_out.to_option_dicts()
         validation = self.hydrator.enforce_option_guards(
             opt_dicts,
             deal_facts=brain_out.deal_facts_update,
-            channel_tier=(ch_audit.get("channel_tier") if ch_audit else None),
+            channel_tier=ch_tier,
+            allow_trial_offer=allow_trial,
         )
 
         if brain_out.deal_facts_update:
@@ -1887,10 +1898,19 @@ class SalesCopilotEngine:
             db_conn=self._conn(),
             fallback_channel=item.get("channel_username") or conv.get("channel_username"),
         )
+        msg_for_ai = latest_text if last_sender_flag == "inbound" else display_last_text
+        ch_tier = ch_audit.get("channel_tier") if ch_audit else None
+        allow_trial = compute_allow_trial_offer(
+            latest_message=msg_for_ai,
+            recent_messages=full_history,
+            deal_facts=conv.get("deal_facts") if isinstance(conv.get("deal_facts"), dict) else None,
+            decision_intent=decision.intent,
+            channel_tier=ch_tier,
+        )
         brain_out = await self.brain.generate(
             decision=decision,
             current_stage=conv.get("stage", "INQUIRY"),
-            latest_lead_message=latest_text if last_sender_flag == "inbound" else display_last_text,
+            latest_lead_message=msg_for_ai,
             recent_messages=full_history,
             pinned_message_text=ctx.get("pinned_text") or conv.get("pinned_message_text"),
             summary_notes=conv.get("summary_notes"),
@@ -1903,12 +1923,15 @@ class SalesCopilotEngine:
             turn_mode=turn_mode,
             hours_since_last_outbound=hours_since,
             channel_known_from_leads=bool(ch_audit),
+            allow_trial_offer=allow_trial,
+            channel_tier=ch_tier,
         )
         opt_dicts = brain_out.to_option_dicts()
         validation = self.hydrator.enforce_option_guards(
             opt_dicts,
             deal_facts=brain_out.deal_facts_update,
-            channel_tier=(ch_audit.get("channel_tier") if ch_audit else None),
+            channel_tier=ch_tier,
+            allow_trial_offer=allow_trial,
         )
 
         if brain_out.deal_facts_update:
@@ -2042,6 +2065,11 @@ class SalesCopilotEngine:
         decision = self.router.route(sample_msg)
         recent_edits = self.learner.get_recent_corrections(decision.intent, limit=3)
         saved_instructions = self.learner.get_active_instructions(limit=8)
+        sim_allow_trial = compute_allow_trial_offer(
+            latest_message=sample_msg,
+            recent_messages=[{"sender_role": "lead", "content_text": sample_msg}],
+            decision_intent=decision.intent,
+        )
         brain_out = await self.brain.generate(
             decision=decision,
             current_stage="PRICE_NEGOTIATION" if "PRICE" in decision.intent else "INQUIRY",
@@ -2049,9 +2077,14 @@ class SalesCopilotEngine:
             recent_messages=[{"sender_role": "lead", "content_text": sample_msg}],
             recent_corrections=recent_edits,
             saved_instructions=saved_instructions,
+            allow_trial_offer=sim_allow_trial,
         )
         opt_dicts = brain_out.to_option_dicts()
-        validation = self.hydrator.enforce_option_guards(opt_dicts, deal_facts=brain_out.deal_facts_update)
+        validation = self.hydrator.enforce_option_guards(
+            opt_dicts,
+            deal_facts=brain_out.deal_facts_update,
+            allow_trial_offer=sim_allow_trial,
+        )
         self._last_sim_prompt[chat_id] = {"text": sample_msg, "intent": brain_out.detected_intent}
         txt, kb = render_simulator_result(
             sample_msg=sample_msg,

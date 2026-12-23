@@ -36,9 +36,9 @@ _IGNORED_HANDLES = {
 }
 
 TIER_LABELS_AR = {
-    "STRONG_FREE_MONTH_ELIGIBLE": "🟢 قوية (تجربة مجانية · تصعيد لشهر عند الإصرار فقط)",
-    "MEDIUM_WEEK_TRIAL_ONLY": "🟡 متوسطة (تجربة مجانية أو مقدم)",
-    "WEAK_PREPAID_ONLY": "🔴 ضعيفة/صغيرة (دفع مقدم فقط)",
+    "STRONG_FREE_MONTH_ELIGIBLE": "🟢 قوية (مؤهلة للباقات المدفوعة)",
+    "MEDIUM_WEEK_TRIAL_ONLY": "🟡 متوسطة (باقات مدفوعة / تبادل)",
+    "WEAK_PREPAID_ONLY": "🔴 صغيرة (دفع مقدم فقط)",
 }
 
 # Clean natural Arabic prose maps (NEVER pass UPPER_SNAKE_CASE enums to Gemini!)

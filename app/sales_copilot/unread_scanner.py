@@ -94,10 +94,10 @@ def compute_closing_goal(
     t = str(tier or "").upper().strip()
     subs = int(member_count or 0)
     if p == "P0" or t == "TIER_A" or subs >= 2000:
-        return "Fast Admin: Free Trial"
+        return "Paid Deal First (Admin + Package)"
     if p == "P1" or t == "TIER_B" or subs >= 500:
-        return "Free Trial / Starter"
-    return "Prepaid"
+        return "Paid Starter / Exchange"
+    return "Prepaid Only"
 
 
 def _focus_label_from_meta(meta: Optional[Dict[str, Any]]) -> str:

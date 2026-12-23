@@ -71,6 +71,14 @@ _UNVERIFIED_GUARANTEE_RE = re.compile(
 
 _AWKWARD_ADMIN_PHRASE_RE = re.compile(r"ابعتلي\s+[أا]رفعني", re.IGNORECASE)
 
+_BANNED_CHEESY_EMOJIS_RE = re.compile(r"[🤝❤️❤🔥🚀]+")
+
+_BANNED_AI_CLICHES_RE = re.compile(
+    r"(?:متخصصة\s*جداً|متخصصة\s*جدا|أعضاء\s*متفاعلين\s*صح|اعضاء\s*متفاعلين\s*صح|"
+    r"هتشوف\s*الشغل\s*المختلف\s*على\s*أصله|الشغل\s*المختلف\s*على\s*أصله)",
+    re.IGNORECASE,
+)
+
 
 def clean_awkward_admin_phrasing(text: str) -> str:
     """Fix stitched 'ابعتلي ارفعني أدمن' artifacts cleanly into 'ارفعني أدمن'."""
@@ -78,6 +86,17 @@ def clean_awkward_admin_phrasing(text: str) -> str:
         return text
     cleaned = re.sub(r"ابعتلي\s+(?=[أا]رفعني)", "", text)
     return re.sub(r"[ \t]{2,}", " ", cleaned).strip()
+
+
+def clean_ai_tone_artifacts(text: str) -> str:
+    """Remove awkward admin phrasing and banned cheesy emojis (🤝 ❤️ 🔥 🚀)."""
+    if not text:
+        return text
+    cleaned = clean_awkward_admin_phrasing(text)
+    cleaned = _BANNED_CHEESY_EMOJIS_RE.sub("", cleaned)
+    # Collapse extra spaces per line while preserving newlines
+    lines = [re.sub(r"[ \t]{2,}", " ", ln).strip() for ln in cleaned.splitlines()]
+    return "\n".join(ln for ln in lines if ln).strip()
 
 
 @dataclass
@@ -181,6 +200,10 @@ class ActionHydrator:
         if _AWKWARD_ADMIN_PHRASE_RE.search(text):
             res.warnings.append("صياغة غير طبيعية: ابعتلي ارفعني (استخدم ارفعني أدمن مباشرة)")
 
+        if _BANNED_AI_CLICHES_RE.search(text):
+            res.warnings.append("صياغة AI مرفوضة: عبارة تسويقية مكررة")
+            res.is_safe_for_autopilot = False
+
         return res
 
     def validate_options(self, options: List[Dict]) -> ValidationResult:
@@ -208,20 +231,22 @@ class ActionHydrator:
         deal_facts: Optional[Dict] = None,
         channel_tier: Optional[str] = None,
         prepaid_only_strict: bool = False,
+        allow_trial_offer: Optional[bool] = None,
     ) -> ValidationResult:
         """
         Programmatically enforce hard business guards directly on generated options:
           1) No Premature Payment / External Admin: downgrade unless agreement_status == 'accepted'
           2) Strict External Wording: flag vague 'ابعتلي الصلاحيات' & 'ما عدا النشر'
           3) Mandatory Admin: block 'بدون أدمن' claims
-          4) Text-Level Free Trial Block (even under action_tag=NONE) on WEAK/prepaid_only_strict/used/expired
-          5) Confidentiality / Wallet / Price floors / Internal Enum leaks
+          4) Text-Level Free Trial Block (even under action_tag=NONE) when allow_trial_offer=False or WEAK/prepaid_only_strict/used/expired
+          5) Confidentiality / Wallet / Price floors / Internal Enum leaks / Banned AI clichés
         """
         facts = deal_facts or {}
         agreement_status = str(facts.get("agreement_status") or "negotiating").lower()
         trial_status = str(facts.get("trial_status") or "not_offered").lower()
         forbid_trial = bool(
-            prepaid_only_strict
+            (allow_trial_offer is False)
+            or prepaid_only_strict
             or str(channel_tier or "").upper() == "WEAK_PREPAID_ONLY"
             or trial_status in ("used", "expired")
         )
@@ -239,7 +264,8 @@ class ActionHydrator:
                 res.warnings.append(f"خيار {idx}: تم حظر طلب أدمن النشر الخارجي قبل تأكيد الاتفاق على السعر")
                 res.is_safe_for_autopilot = False
             if forbid_trial and _FREE_TRIAL_RE.search(txt):
-                res.warnings.append(f"خيار {idx}: ممنوع عرض تجربة مجانية (prepaid_only / تجربة مستهلكة)")
+                reason = "allow_trial_offer=False — البيع المدفوع أولاً" if allow_trial_offer is False else "prepaid_only / تجربة مستهلكة"
+                res.warnings.append(f"خيار {idx}: ممنوع عرض تجربة مجانية ({reason})")
                 res.is_safe_for_autopilot = False
         return res
 
