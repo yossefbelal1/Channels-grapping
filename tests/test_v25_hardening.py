@@ -538,7 +538,9 @@ class TestV25Hardening(unittest.IsolatedAsyncioTestCase):
     async def test_flash_lite_retries_once_and_no_deprecated_35_flash(self):
         from app.sales_copilot.gemini_sales_brain import SELECTABLE_MODELS, DEFAULT_FALLBACK_MODEL, estimate_cost
         self.assertNotIn("gemini-3.5-flash", SELECTABLE_MODELS)
-        self.assertEqual(DEFAULT_FALLBACK_MODEL, "gemini-3.6-flash")
+        self.assertEqual(DEFAULT_FALLBACK_MODEL, "gemini-3.5-flash-lite")
+        self.assertAlmostEqual(estimate_cost("gemini-helium", 1_000_000, 0, 1_000_000), 9.0, places=2)
+        self.assertAlmostEqual(estimate_cost("gemini-3.1-flash-lite", 1_000_000, 0, 1_000_000), 1.75, places=2)
         self.assertGreater(estimate_cost("gemini-3.8-flash", 1_000_000, 0, 1_000_000), 4.4)
 
         brain = GeminiSalesBrain(config_store=CopilotConfigStore())
@@ -556,11 +558,11 @@ class TestV25Hardening(unittest.IsolatedAsyncioTestCase):
 
         brain._call_gemini = _flaky
         parsed, _, _, _, used = await brain._call_gemini_with_failover("fake", "sys", [{"role": "user", "text": "hi"}], "low")
-        # Retried primary Flash-Lite once BEFORE escalating!
-        self.assertEqual(calls, ["gemini-3.5-flash-lite", "gemini-3.5-flash-lite"])
-        self.assertEqual(used, "gemini-3.5-flash-lite")
+        # Retried primary model once BEFORE escalating!
+        self.assertEqual(calls, ["gemini-helium", "gemini-helium"])
+        self.assertEqual(used, "gemini-helium")
 
-        # Non-retryable ClientError skips retry and escalates straight to gemini-3.6-flash (NOT deprecated 3.5!)
+        # Non-retryable ClientError skips retry and escalates straight to gemini-3.5-flash-lite (NOT deprecated 3.5-flash!)
         calls.clear()
 
         class ClientError(Exception):
@@ -568,14 +570,14 @@ class TestV25Hardening(unittest.IsolatedAsyncioTestCase):
 
         async def _bad_4xx(api_key, system_instruction, user_prompt, thinking_level, model_name=None):
             calls.append(model_name)
-            if model_name == "gemini-3.5-flash-lite":
+            if model_name == "gemini-helium":
                 raise ClientError("400 INVALID_ARGUMENT")
             return ({"reply": {"text": "ok", "action_tag": "NONE", "should_pin": False}}, 500, 0, 60)
 
         brain._call_gemini = _bad_4xx
         _, _, _, _, used2 = await brain._call_gemini_with_failover("fake", "sys", [{"role": "user", "text": "hi"}], "low")
-        self.assertEqual(calls, ["gemini-3.5-flash-lite", "gemini-3.6-flash"])
-        self.assertEqual(used2, "gemini-3.6-flash")
+        self.assertEqual(calls, ["gemini-helium", "gemini-3.5-flash-lite"])
+        self.assertEqual(used2, "gemini-3.5-flash-lite")
 
     def test_pii_scrubbed_on_deal_facts_and_token_cap_enforced(self):
         store = CopilotConfigStore()
@@ -1564,7 +1566,7 @@ class TestV25Hardening(unittest.IsolatedAsyncioTestCase):
         with patch.dict(os.environ, {"COPILOT_COACH_MODELS": "gemini-3.8-flash, gemini-3.6-flash, gemini-3.5-flash-lite"}):
             self.assertEqual(get_coach_model_chain(), ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite"])
         with patch.dict(os.environ, {"COPILOT_COACH_MODELS": "", "COPILOT_COACH_MODEL": "gemini-3.8-flash"}):
-            self.assertEqual(get_coach_model_chain(), ["gemini-3.8-flash", "gemini-3.5-flash-lite"])
+            self.assertEqual(get_coach_model_chain(), ["gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"])
 
         # 3. Full CB lifecycle with fake TTL Redis
         class FakeTTLRedis:
@@ -1637,6 +1639,92 @@ class TestV25Hardening(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(fake_r.ttls.get(f"{MODEL_CB_PREFIX}m429"), 900)
                 self.assertEqual(brain.trip_model_cb("m404", RuntimeError("404 NOT_FOUND")), 86400)
                 self.assertEqual(fake_r.ttls.get(f"{MODEL_CB_PREFIX}m404"), 86400)
+
+        asyncio.run(_run())
+
+    def test_adaptive_thinking_helium_and_monthly_budget_guard(self):
+        from app.sales_copilot.gemini_sales_brain import (
+            SPEND_KEY_PREFIX,
+            _current_spend_key,
+            get_timeout_for_thinking_level,
+            select_thinking_tier,
+        )
+
+        # 1. Adaptive thinking tier selection (ONLY 'low' / 'medium')
+        self.assertEqual(select_thinking_tier(intent="NETWORK_CHANNELS_ASK"), ("routine", "low"))
+        self.assertEqual(select_thinking_tier(intent="ASK_WORK_METHOD"), ("routine", "low"))
+        self.assertEqual(select_thinking_tier(intent="GENERAL_NEGOTIATION", channel_tier="WEAK_PREPAID_ONLY", allow_trial_offer=False), ("routine", "low"))
+        self.assertEqual(select_thinking_tier(intent="STOP_SERVICE"), ("high_stakes", "medium"))
+        self.assertEqual(select_thinking_tier(intent="TRUST_OBJECTION"), ("high_stakes", "medium"))
+        self.assertEqual(select_thinking_tier(intent="PRICE_OBJECTION"), ("high_stakes", "medium"))
+        self.assertEqual(select_thinking_tier(intent="GENERAL_NEGOTIATION", allow_trial_offer=True), ("high_stakes", "medium"))
+        self.assertEqual(select_thinking_tier(intent="GENERAL_NEGOTIATION", channel_tier="STRONG_FREE_MONTH_ELIGIBLE"), ("high_stakes", "medium"))
+        self.assertEqual(select_thinking_tier(is_coach=True), ("high_stakes", "medium"))
+        self.assertEqual(select_thinking_tier(intent="NETWORK_CHANNELS_ASK", is_guardrail_retry=True), ("high_stakes", "medium"))
+
+        self.assertEqual(get_timeout_for_thinking_level("low"), 10.0)
+        self.assertEqual(get_timeout_for_thinking_level("medium"), 15.0)
+
+        # 2. Monthly Redis Budget Guard ($5.00 ceiling, soft throttle >= 90% = $4.50)
+        class FakeBudgetRedis:
+            def __init__(self):
+                self.data = {}
+                self.ttls = {}
+
+            def get(self, k):
+                return self.data.get(k)
+
+            def set(self, k, v, ex=None):
+                self.data[k] = v
+                self.ttls[k] = int(ex) if ex is not None else -1
+                return True
+
+            def ttl(self, k):
+                return self.ttls.get(k, -2)
+
+            def incrbyfloat(self, k, amt):
+                val = float(self.data.get(k, 0.0)) + float(amt)
+                self.data[k] = str(val)
+                return val
+
+            def expire(self, k, s):
+                self.ttls[k] = int(s)
+                return 1
+
+        async def _run():
+            fake_r = FakeBudgetRedis()
+            _, spend_key = _current_spend_key()
+            brain = GeminiSalesBrain(config_store=CopilotConfigStore(), redis_conn=fake_r)
+            seen = []
+
+            async def _capture(api_key, system_instruction, user_prompt, thinking_level, model_name=None):
+                seen.append((model_name, thinking_level))
+                return ({"reply": {"text": "تمام يا غالي", "action_tag": "NONE", "should_pin": False}}, 1000, 0, 100)
+
+            brain._call_gemini = _capture
+
+            with patch.dict(os.environ, {"GEMINI_API_KEY": "fake-key", "COPILOT_MONTHLY_BUDGET_USD": "5.0"}):
+                # Under budget: routine -> gemini-helium (low), high_stakes -> gemini-helium (medium)
+                dec_r = brain.router.route("وايش القنوات الي تشتغلهم")
+                out_r = await brain.generate(dec_r, "POST_OFFER", "وايش القنوات الي تشتغلهم", [{"sender_role": "lead", "content_text": "وايش القنوات الي تشتغلهم"}], num_options=1)
+                self.assertEqual(seen[-1], ("gemini-helium", "low"))
+                self.assertEqual(out_r.thinking_level, "low")
+                self.assertGreater(float(fake_r.get(spend_key)), 0.0)
+                self.assertEqual(fake_r.ttls.get(spend_key), 45 * 86400)
+
+                dec_h = brain.router.route("السعر غالي")
+                out_h = await brain.generate(dec_h, "PRICE_NEGOTIATION", "السعر غالي", [{"sender_role": "lead", "content_text": "السعر غالي"}], num_options=1)
+                self.assertEqual(seen[-1], ("gemini-helium", "medium"))
+                self.assertEqual(out_h.thinking_level, "medium")
+
+                # At >= 90% ($4.50): routine throttles to gemini-3.5-flash-lite, high_stakes caps gemini-helium to 'low'
+                fake_r.set(spend_key, "4.55", ex=45 * 86400)
+                seen.clear()
+                await brain.generate(dec_r, "POST_OFFER", "وايش القنوات الي تشتغلهم", [{"sender_role": "lead", "content_text": "وايش القنوات الي تشتغلهم"}], num_options=1)
+                self.assertEqual(seen[-1][0], "gemini-3.5-flash-lite")
+
+                await brain.generate(dec_h, "PRICE_NEGOTIATION", "السعر غالي", [{"sender_role": "lead", "content_text": "السعر غالي"}], num_options=1)
+                self.assertEqual(seen[-1], ("gemini-helium", "low"))
 
         asyncio.run(_run())
 

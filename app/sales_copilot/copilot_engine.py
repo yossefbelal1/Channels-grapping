@@ -2286,6 +2286,7 @@ class SalesCopilotEngine:
                 turn_instruction=eff_directive or None,
                 deal_facts=conv.get("deal_facts"),
                 num_options=1,
+                is_guardrail_retry=(attempt == 1),
             )
             opt_dicts = brain_out.to_option_dicts()
             leak_reason = None

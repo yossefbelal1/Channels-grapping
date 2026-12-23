@@ -54,12 +54,20 @@ _ALLOWED_STAGES = {
     "HUMAN_HANDOFF",
 }
 
-DEFAULT_PRIMARY_MODEL = "gemini-3.5-flash-lite"
-DEFAULT_FALLBACK_MODEL = "gemini-3.6-flash"
-DEFAULT_COACH_MODEL = "gemini-3.8-flash"
-DEFAULT_COACH_MODELS = ("gemini-3.8-flash", "gemini-3.5-flash-lite")
-DEFAULT_COACH_TIMEOUT_SEC = 12.0
+DEFAULT_PRIMARY_MODEL = "gemini-helium"
+DEFAULT_FALLBACK_MODEL = "gemini-3.5-flash-lite"
+DEFAULT_TERTIARY_MODEL = "gemini-3.1-flash-lite"
+DEFAULT_PRIMARY_MODELS = ("gemini-helium", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite")
+DEFAULT_COACH_MODEL = "gemini-helium"
+DEFAULT_COACH_MODELS = ("gemini-helium", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite")
+DEFAULT_LOW_TIMEOUT_SEC = 10.0
+DEFAULT_MEDIUM_TIMEOUT_SEC = 15.0
+DEFAULT_COACH_TIMEOUT_SEC = 15.0
 MIN_GEMINI_HTTP_TIMEOUT_SEC = 10.0
+DEFAULT_MONTHLY_BUDGET_USD = 5.0
+BUDGET_SOFT_THROTTLE_RATIO = 0.90
+SPEND_KEY_PREFIX = "copilot:spend_usd:"
+SPEND_KEY_TTL_SEC = 45 * 86400
 COPILOT_MODEL_REDIS_KEY = "copilot:model"
 MODEL_CB_PREFIX = "copilot:model_cb:"
 CB_TTL_TIMEOUT_OR_5XX = 300
@@ -68,10 +76,87 @@ CB_TTL_NOT_FOUND = 86400
 _HTTP_TIMEOUT_OVERRIDE_SEC: contextvars.ContextVar[Optional[float]] = contextvars.ContextVar(
     "_HTTP_TIMEOUT_OVERRIDE_SEC", default=None
 )
-SELECTABLE_MODELS = ("gemini-3.5-flash-lite", "gemini-3.6-flash", "gemini-3.8-flash")
+SELECTABLE_MODELS = (
+    "gemini-helium",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-3.6-flash",
+    "gemini-3.8-flash",
+)
+_HIGH_STAKES_INTENTS = frozenset({
+    "STOP_SERVICE",
+    "SERVICE_CANCELLATION",
+    "TRUST_OBJECTION",
+    "PRICE_OBJECTION",
+    "AD_FREQUENCY_OBJECTION",
+})
 _DEPRECATED_MODEL_MAP = {
-    "gemini-3.5-flash": "gemini-3.6-flash",
+    "gemini-3.5-flash": "gemini-3.5-flash-lite",
 }
+
+
+def select_thinking_tier(
+    intent: str = "",
+    channel_tier: Optional[str] = None,
+    allow_trial_offer: Optional[bool] = None,
+    is_coach: bool = False,
+    is_guardrail_retry: bool = False,
+) -> Tuple[str, str]:
+    """
+    Adaptive Thinking router for gemini-helium (ONLY 'low' or 'medium', never 'minimal').
+    Returns (tier, thinking_level):
+      - 'high_stakes', 'medium': churn rescue, trust/price/ad objections, strong/trial negotiations,
+        Smart Coach distillation, and guardrail retries.
+      - 'routine', 'low': greetings, channel asks, work-method asks, weak channels, simple follow-ups.
+    """
+    if is_coach or is_guardrail_retry:
+        return ("high_stakes", "medium")
+    intent_up = str(intent or "").upper().strip()
+    if intent_up in _HIGH_STAKES_INTENTS:
+        return ("high_stakes", "medium")
+    if intent_up == "GENERAL_NEGOTIATION" and (
+        allow_trial_offer is True or str(channel_tier or "").upper() == "STRONG_FREE_MONTH_ELIGIBLE"
+    ):
+        return ("high_stakes", "medium")
+    return ("routine", "low")
+
+
+def get_primary_model_chain() -> List[str]:
+    """Resolve ordered reply model chain from COPILOT_PRIMARY_MODELS (or legacy COPILOT_MODEL)."""
+    chain: List[str] = []
+    raw_list = os.getenv("COPILOT_PRIMARY_MODELS", "").strip()
+    if raw_list:
+        for part in raw_list.split(","):
+            m = _DEPRECATED_MODEL_MAP.get(part.strip(), part.strip())
+            if m and m not in chain:
+                chain.append(m)
+    else:
+        legacy = os.getenv("COPILOT_MODEL", "").strip()
+        if legacy:
+            m = _DEPRECATED_MODEL_MAP.get(legacy, legacy)
+            chain.append(m)
+            for fb in (DEFAULT_FALLBACK_MODEL, DEFAULT_TERTIARY_MODEL):
+                if fb not in chain:
+                    chain.append(fb)
+        else:
+            chain.extend(DEFAULT_PRIMARY_MODELS)
+    if not chain:
+        chain.extend(DEFAULT_PRIMARY_MODELS)
+    return chain
+
+
+def get_timeout_for_thinking_level(thinking_level: str) -> float:
+    """Strict per-tier HTTP timeout: 10s for 'low', 15s for 'medium' (never below Gemini 10s minimum)."""
+    lvl = str(thinking_level or "low").lower().strip()
+    if lvl == "medium":
+        return max(MIN_GEMINI_HTTP_TIMEOUT_SEC, float(os.getenv("COPILOT_MEDIUM_TIMEOUT_SEC", str(DEFAULT_MEDIUM_TIMEOUT_SEC))))
+    return max(MIN_GEMINI_HTTP_TIMEOUT_SEC, float(os.getenv("COPILOT_LOW_TIMEOUT_SEC", str(DEFAULT_LOW_TIMEOUT_SEC))))
+
+
+def _current_spend_key(now_dt: Optional[datetime.datetime] = None) -> Tuple[str, str]:
+    dt = now_dt or datetime.datetime.now(datetime.timezone.utc)
+    ym = dt.strftime("%Y-%m")
+    return (ym, f"{SPEND_KEY_PREFIX}{ym}")
 
 
 def classify_model_cb_ttl(exc: Exception) -> Optional[int]:
@@ -108,8 +193,9 @@ def get_coach_model_chain() -> List[str]:
         if legacy:
             m = _DEPRECATED_MODEL_MAP.get(legacy, legacy)
             chain.append(m)
-            if DEFAULT_PRIMARY_MODEL not in chain:
-                chain.append(DEFAULT_PRIMARY_MODEL)
+            for fb in (DEFAULT_FALLBACK_MODEL, DEFAULT_TERTIARY_MODEL):
+                if fb not in chain:
+                    chain.append(fb)
         else:
             chain.extend(DEFAULT_COACH_MODELS)
     if not chain:
@@ -119,11 +205,13 @@ def get_coach_model_chain() -> List[str]:
 # Paid Gemini pricing per 1M tokens (input, cached_input, output).
 # Override anytime via COPILOT_PRICING_JSON env var (e.g. for Jan 1, 2027 rate updates).
 _PRICING_PER_M: Dict[str, Tuple[float, float, float]] = {
+    "gemini-helium": (1.50, 0.075, 7.50),
+    "gemini-4-helium": (1.50, 0.075, 7.50),
     "gemini-3.5-flash-lite": (0.30, 0.03, 2.50),
+    "gemini-3.1-flash-lite": (0.25, 0.025, 1.50),
     "gemini-3.6-flash": (0.50, 0.05, 3.00),
     "gemini-3.7-flash": (0.50, 0.05, 3.00),
     "gemini-3.8-flash": (0.75, 0.075, 3.75),
-    "gemini-helium": (1.50, 0.075, 7.50),
 }
 
 
@@ -464,20 +552,19 @@ class GeminiSalesBrain:
         self.redis_conn = redis_conn
         self.style_memory = style_memory
         self.scrubber = PIIScrubber()
-        raw_model = os.getenv("COPILOT_MODEL", DEFAULT_PRIMARY_MODEL).strip() or DEFAULT_PRIMARY_MODEL
-        if raw_model in _DEPRECATED_MODEL_MAP:
-            logger.warning(f"GeminiSalesBrain: deprecated model {raw_model!r} mapped to {_DEPRECATED_MODEL_MAP[raw_model]!r}")
-            raw_model = _DEPRECATED_MODEL_MAP[raw_model]
-        self.model = raw_model
+        raw_chain = get_primary_model_chain()
+        self.model = raw_chain[0]
         raw_fb = os.getenv("COPILOT_FALLBACK_MODEL", DEFAULT_FALLBACK_MODEL).strip() or DEFAULT_FALLBACK_MODEL
         if raw_fb in _DEPRECATED_MODEL_MAP:
             logger.warning(f"GeminiSalesBrain: deprecated fallback {raw_fb!r} mapped to {_DEPRECATED_MODEL_MAP[raw_fb]!r}")
             raw_fb = _DEPRECATED_MODEL_MAP[raw_fb]
         self.fallback_model = raw_fb
-        self.extra_fallbacks = ["gemini-3.8-flash"]
-        self.per_model_timeout_sec = float(os.getenv("COPILOT_MODEL_TIMEOUT_SEC", "12"))
-        self.total_timeout_sec = float(os.getenv("COPILOT_TOTAL_TIMEOUT_SEC", "25"))
-        self.primary_retry_backoff_sec = float(os.getenv("COPILOT_RETRY_BACKOFF_SEC", "2.2"))
+        self.extra_fallbacks = [m for m in raw_chain[1:] if m != raw_fb]
+        self.per_model_timeout_sec = float(os.getenv("COPILOT_MODEL_TIMEOUT_SEC", str(DEFAULT_LOW_TIMEOUT_SEC)))
+        self.total_timeout_sec = float(os.getenv("COPILOT_TOTAL_TIMEOUT_SEC", "30"))
+        self.primary_retry_backoff_sec = float(os.getenv("COPILOT_RETRY_BACKOFF_SEC", "1.5"))
+        self.monthly_budget_usd = float(os.getenv("COPILOT_MONTHLY_BUDGET_USD", str(DEFAULT_MONTHLY_BUDGET_USD)))
+        self._budget_warned_month: Optional[str] = None
         # Smart sliding window thresholds (Zero-Amnesia for normal chats, bounded for 200+ turn chats)
         self.max_full_turns = int(os.getenv("COPILOT_MAX_FULL_TURNS", "50"))
         self.max_history_est_tokens = int(os.getenv("COPILOT_MAX_HISTORY_TOKENS", "4500"))
@@ -568,15 +655,64 @@ class GeminiSalesBrain:
             return (healthy, False)
         if not ordered_models:
             return ([], True)
-        # All tripped: prefer fastest fallback (flash-lite / last entry) first, then rest
+        # All tripped: prefer fastest reliable fallback (gemini-3.5-flash-lite) first, then rest
         fallback_first = (
-            DEFAULT_PRIMARY_MODEL
-            if DEFAULT_PRIMARY_MODEL in ordered_models
+            DEFAULT_FALLBACK_MODEL
+            if DEFAULT_FALLBACK_MODEL in ordered_models
             else ordered_models[-1]
         )
         bypass = [fallback_first] + [m for m in ordered_models if m != fallback_first]
         logger.warning(f"ModelCB: ALL models tripped {ordered_models}; bypassing breaker -> trying {bypass[0]} first.")
         return (bypass, True)
+
+    # ── Redis Monthly Budget Guard ($5.00 Ceiling, Fail-Open) ─────────────────
+
+    def get_monthly_spend_usd(self) -> float:
+        """Read cumulative UTC monthly estimated spend from Redis (fail-open -> 0.0)."""
+        if self.redis_conn is None:
+            return 0.0
+        _, key = _current_spend_key()
+        try:
+            raw = self.redis_conn.get(key)
+            if raw is None:
+                return 0.0
+            val = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
+            return max(0.0, float(val))
+        except Exception as exc:
+            logger.debug(f"BudgetGuard: Redis read failed (fail-open): {exc}")
+            return 0.0
+
+    def record_spend_usd(self, cost_usd: float) -> float:
+        """Atomically increment copilot:spend_usd:YYYY-MM with 45-day TTL (fail-open)."""
+        cost = max(0.0, float(cost_usd or 0.0))
+        if self.redis_conn is None or cost <= 0.0:
+            return 0.0
+        _, key = _current_spend_key()
+        try:
+            new_total = float(self.redis_conn.incrbyfloat(key, cost))
+            if hasattr(self.redis_conn, "expire"):
+                self.redis_conn.expire(key, SPEND_KEY_TTL_SEC)
+            return new_total
+        except Exception as exc:
+            logger.debug(f"BudgetGuard: Redis INCRBYFLOAT failed (fail-open): {exc}")
+            return 0.0
+
+    def is_budget_throttled(self) -> Tuple[bool, float, float]:
+        """Return (is_throttled, current_spend, threshold) where threshold = 90% of COPILOT_MONTHLY_BUDGET_USD."""
+        budget = max(0.0, float(os.getenv("COPILOT_MONTHLY_BUDGET_USD", str(self.monthly_budget_usd))))
+        threshold = round(budget * BUDGET_SOFT_THROTTLE_RATIO, 4)
+        spend = self.get_monthly_spend_usd()
+        throttled = bool(budget > 0 and spend >= threshold)
+        if throttled:
+            ym, _ = _current_spend_key()
+            if self._budget_warned_month != ym:
+                self._budget_warned_month = ym
+                logger.warning(
+                    f"BudgetGuard: monthly spend ${spend:.4f} reached >=90% threshold "
+                    f"(${threshold:.2f} of ${budget:.2f}) — throttling routine turns to {DEFAULT_FALLBACK_MODEL}, "
+                    f"capping high-stakes/Coach gemini-helium to thinking_level='low'."
+                )
+        return (throttled, spend, threshold)
 
     def build_multiturn_payload(
         self,
@@ -964,6 +1100,7 @@ class GeminiSalesBrain:
         referred_handle: Optional[str] = None,
         allow_trial_offer: Optional[bool] = None,
         channel_tier: Optional[str] = None,
+        is_guardrail_retry: bool = False,
     ) -> BrainOutput:
         # Phase 2 Zero-Token Explicit Rejection Fast-Path (0 LLM calls!)
         if decision.route_mode == "zero_token_reject":
@@ -1044,15 +1181,38 @@ class GeminiSalesBrain:
             )
         )
 
+        tier, eff_thinking = select_thinking_tier(
+            intent=decision.intent,
+            channel_tier=channel_tier,
+            allow_trial_offer=effective_allow_trial,
+            is_coach=False,
+            is_guardrail_retry=is_guardrail_retry,
+        )
+        throttled, _, _ = self.is_budget_throttled()
+        if throttled and tier == "high_stakes":
+            eff_thinking = "low"
+        model_override_chain = [DEFAULT_FALLBACK_MODEL, DEFAULT_TERTIARY_MODEL] if (throttled and tier == "routine") else None
+
         try:
+            import time as _t_mod
+            t_gen_start = _t_mod.monotonic()
             parsed, in_tok, cached_tok, out_tok, used_model = await asyncio.wait_for(
                 self._call_gemini_with_failover(
                     api_key=api_key,
                     system_instruction=sys_inst,
                     user_prompt=contents,
-                    thinking_level=decision.thinking_level if decision.thinking_level != "none" else "low",
+                    thinking_level=eff_thinking,
+                    chain_override=model_override_chain,
                 ),
                 timeout=self.total_timeout_sec,
+            )
+            gen_latency = _t_mod.monotonic() - t_gen_start
+            est_cost = estimate_cost(used_model, in_tok, cached_tok, out_tok)
+            self.record_spend_usd(est_cost)
+            logger.info(
+                f"GeminiSalesBrain: TIER={tier} MODEL={used_model} THINKING_LEVEL={eff_thinking} "
+                f"LATENCY={gen_latency:.2f}s EST_COST_USD=${est_cost:.6f} "
+                f"(in={in_tok}, out={out_tok}, throttled={throttled})"
             )
             from app.sales_copilot.action_hydrator import ActionHydrator, clean_ai_tone_artifacts
 
@@ -1137,11 +1297,11 @@ class GeminiSalesBrain:
                 options=options,
                 route_mode="llm_ai" if force_ai else decision.route_mode,
                 model_used=used_model,
-                thinking_level=decision.thinking_level if decision.thinking_level != "none" else "low",
+                thinking_level=eff_thinking,
                 input_tokens=in_tok,
                 cached_tokens=cached_tok,
                 output_tokens=out_tok,
-                estimated_cost_usd=estimate_cost(used_model, in_tok, cached_tok, out_tok),
+                estimated_cost_usd=est_cost,
                 deal_facts_update=merged_facts,
                 referral_support_reply=referral_sup_txt,
                 referral_owner_opener=referral_own_txt,
@@ -1229,24 +1389,35 @@ class GeminiSalesBrain:
 
         ordered_chain = get_coach_model_chain()
         candidates, _ = self.select_healthy_chain(ordered_chain)
-        coach_timeout = max(
-            MIN_GEMINI_HTTP_TIMEOUT_SEC,
-            float(os.getenv("COPILOT_COACH_TIMEOUT_SEC", str(DEFAULT_COACH_TIMEOUT_SEC))),
-        )
+        tier, coach_thinking = select_thinking_tier(is_coach=True)
+        throttled, _, _ = self.is_budget_throttled()
+        if throttled:
+            coach_thinking = "low"
+        coach_timeout = get_timeout_for_thinking_level(coach_thinking)
 
+        import time as _t_mod
         last_exc: Optional[Exception] = None
         for model_name in candidates:
             tok = _HTTP_TIMEOUT_OVERRIDE_SEC.set(coach_timeout)
+            t0 = _t_mod.monotonic()
             try:
                 parsed, in_t, c_t, out_t = await asyncio.wait_for(
                     self._call_gemini(
                         api_key=api_key,
                         system_instruction=coach_sys,
                         user_prompt=coach_user,
-                        thinking_level="low",
+                        thinking_level=coach_thinking,
                         model_name=model_name,
                     ),
                     timeout=coach_timeout + 1.5,
+                )
+                latency_s = _t_mod.monotonic() - t0
+                est_cost = estimate_cost(model_name, in_t, c_t, out_t)
+                self.record_spend_usd(est_cost)
+                logger.info(
+                    f"CoachDistiller: TIER={tier} MODEL={model_name} THINKING_LEVEL={coach_thinking} "
+                    f"LATENCY={latency_s:.2f}s EST_COST_USD=${est_cost:.6f} "
+                    f"(in={in_t}, out={out_t}, throttled={throttled})"
                 )
                 scope = str(parsed.get("scope") or "both").strip().lower()
                 if scope not in ("this_chat_only", "global_rule", "both"):
@@ -1301,25 +1472,33 @@ class GeminiSalesBrain:
         system_instruction: str,
         user_prompt: Union[str, List[Dict[str, str]]],
         thinking_level: str,
+        chain_override: Optional[List[str]] = None,
     ) -> Tuple[Dict[str, Any], int, int, int, str]:
-        """Cheap Flash-only resilient cascade with per-model timeout guard."""
+        """Adaptive-thinking resilient cascade with Redis CB (0ms skip) and strict per-tier timeouts."""
         raw_candidates: List[str] = []
-        for m in [self.get_active_model(), DEFAULT_PRIMARY_MODEL, self.fallback_model] + list(self.extra_fallbacks):
+        source_chain = chain_override if chain_override is not None else (
+            [self.get_active_model()] + get_primary_model_chain() + [self.fallback_model] + list(self.extra_fallbacks)
+        )
+        for m in source_chain:
             clean_m = _DEPRECATED_MODEL_MAP.get(m, m)
             if clean_m and clean_m not in raw_candidates:
                 raw_candidates.append(clean_m)
         candidates, _ = self.select_healthy_chain(raw_candidates)
 
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + self.total_timeout_sec
+        tier_timeout = get_timeout_for_thinking_level(thinking_level)
+        eff_total_timeout = self.total_timeout_sec
+        deadline = loop.time() + eff_total_timeout
         last_exc: Optional[Exception] = None
         for idx, model_name in enumerate(candidates):
-            max_attempts = 2 if idx == 0 else 1  # 1 short retry on primary Flash-Lite transient 503/ServerError
+            max_attempts = 2 if idx == 0 else 1  # 1 short retry on primary transient 503/ServerError
             for attempt in range(max_attempts):
                 remaining = deadline - loop.time()
                 if remaining <= 0.2:
-                    raise asyncio.TimeoutError(f"Total fallback timeout ({self.total_timeout_sec}s) exceeded")
-                per_call_timeout = min(self.per_model_timeout_sec, remaining)
+                    raise asyncio.TimeoutError(f"Total fallback timeout ({eff_total_timeout}s) exceeded")
+                # Allow short unit-test overrides via self.per_model_timeout_sec when < 10s
+                base_call_t = self.per_model_timeout_sec if self.per_model_timeout_sec < MIN_GEMINI_HTTP_TIMEOUT_SEC else tier_timeout
+                per_call_timeout = min(base_call_t, remaining)
                 tok = _HTTP_TIMEOUT_OVERRIDE_SEC.set(per_call_timeout)
                 try:
                     parsed, in_t, c_t, out_t = await asyncio.wait_for(
@@ -1330,7 +1509,7 @@ class GeminiSalesBrain:
                             thinking_level=thinking_level,
                             model_name=model_name,
                         ),
-                        timeout=per_call_timeout,
+                        timeout=per_call_timeout + (1.5 if per_call_timeout >= MIN_GEMINI_HTTP_TIMEOUT_SEC else 0.0),
                     )
                     return parsed, in_t, c_t, out_t, model_name
                 except Exception as exc:
@@ -1388,10 +1567,11 @@ class GeminiSalesBrain:
             "max_output_tokens": self.max_output_tokens,
             "temperature": 0.4,
         }
-        # Only pass ThinkingConfig to thinking-capable models (helium / 4-helium)
+        # Only pass thinking_level (never thinking_budget, never 'minimal') on Gemini 4/helium models
         if "helium" in target_model.lower():
+            safe_lvl = "medium" if str(thinking_level or "low").lower().strip() == "medium" else "low"
             try:
-                cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level=thinking_level)
+                cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level=safe_lvl)
             except Exception:
                 pass
 
@@ -1423,7 +1603,9 @@ class GeminiSalesBrain:
         usage = getattr(resp, "usage_metadata", None)
         in_tok = int(getattr(usage, "prompt_token_count", 0) or 0)
         cached_tok = int(getattr(usage, "cached_content_token_count", 0) or 0)
-        out_tok = int(getattr(usage, "candidates_token_count", 0) or 0)
+        cand_tok = int(getattr(usage, "candidates_token_count", 0) or 0)
+        thoughts_tok = int(getattr(usage, "thoughts_token_count", 0) or 0)
+        out_tok = cand_tok + thoughts_tok
         return parsed, in_tok, cached_tok, out_tok
 
     @staticmethod

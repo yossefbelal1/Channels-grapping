@@ -441,7 +441,7 @@ class TestCopilotE2EWorkflow(unittest.IsolatedAsyncioTestCase):
             # 2. Simulate nuanced objection -> MUST call real AI (explicit rejections are 0-token DNC fast-path!)
             await bot.handle_update({"message": {"from": {"id": 378431580}, "chat": {"id": 378431580}, "text": "محتاج أفكر شوية الأول"}})
             self.assertIn("DECLINE_FIRM", self.sent_msgs[-1]["text"])
-            self.assertIn("gemini-3.5-flash-lite", self.sent_msgs[-1]["text"])
+            self.assertIn("gemini-helium", self.sent_msgs[-1]["text"])
 
             # 3. Tap [✏️ علّمه رد أحسن]
             await bot.handle_update({
@@ -612,8 +612,8 @@ class TestCopilotE2EWorkflow(unittest.IsolatedAsyncioTestCase):
                 recent_messages=[{"sender_role": "lead", "content_text": "تمام"}],
                 force_ai=True,
             )
-        self.assertEqual(calls, ["gemini-3.5-flash-lite", "gemini-3.5-flash-lite", "gemini-3.6-flash"])
-        self.assertEqual(out.model_used, "gemini-3.6-flash")
+        self.assertEqual(calls, ["gemini-helium", "gemini-helium", "gemini-3.5-flash-lite"])
+        self.assertEqual(out.model_used, "gemini-3.5-flash-lite")
         self.assertEqual(out.route_mode, "llm_ai")
         self.assertEqual(out.updated_summary, "العميل موافق ومستني نبدأ.")
 
@@ -776,25 +776,26 @@ class TestCopilotE2EWorkflow(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.engine.brain.max_output_tokens, 2048)
 
     async def test_cheap_flash_default_timeout_failover_and_settings_model_switch(self):
-        from app.sales_copilot.gemini_sales_brain import GeminiSalesBrain, estimate_cost
+        from app.sales_copilot.gemini_sales_brain import GeminiSalesBrain, estimate_cost, get_primary_model_chain
 
-        with patch.dict(os.environ, {"COPILOT_MODEL": "", "COPILOT_FALLBACK_MODEL": ""}):
+        with patch.dict(os.environ, {"COPILOT_MODEL": "", "COPILOT_PRIMARY_MODELS": "", "COPILOT_FALLBACK_MODEL": ""}):
             fresh_brain = GeminiSalesBrain(config_store=self.engine.config_store, router=self.engine.router)
-        self.assertEqual(fresh_brain.get_active_model(), "gemini-3.5-flash-lite")
-        cascade = [fresh_brain.model, fresh_brain.fallback_model] + list(fresh_brain.extra_fallbacks)
-        self.assertNotIn("gemini-helium", cascade)
+        self.assertEqual(fresh_brain.get_active_model(), "gemini-helium")
+        self.assertEqual(get_primary_model_chain(), ["gemini-helium", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"])
 
         flash_lite_cost = estimate_cost("gemini-3.5-flash-lite", 1125, 0, 310)
+        lite31_cost = estimate_cost("gemini-3.1-flash-lite", 1_000_000, 0, 1_000_000)
         helium_cost = estimate_cost("gemini-helium", 1478, 0, 396)
+        self.assertAlmostEqual(lite31_cost, 1.75, places=2)
         self.assertLess(flash_lite_cost, 0.0015)
         self.assertGreater(helium_cost / flash_lite_cost, 4.0)
 
-        # Timeout failover: flash-lite hangs -> cleanly retries once then fails over to 3.6-flash
+        # Timeout failover: gemini-helium hangs -> retries once then fails over to gemini-3.5-flash-lite
         fresh_brain.per_model_timeout_sec = 0.05
         fresh_brain.primary_retry_backoff_sec = 0.01
 
         async def _slow_then_ok(api_key, system_instruction, user_prompt, thinking_level, model_name=None):
-            if model_name == "gemini-3.5-flash-lite":
+            if model_name == "gemini-helium":
                 await asyncio.sleep(0.2)
             return (
                 {
@@ -822,7 +823,7 @@ class TestCopilotE2EWorkflow(unittest.IsolatedAsyncioTestCase):
                 recent_messages=[{"sender_role": "lead", "content_text": "السعر غالي"}],
                 force_ai=True,
             )
-        self.assertEqual(out.model_used, "gemini-3.6-flash")
+        self.assertEqual(out.model_used, "gemini-3.5-flash-lite")
 
         # Live settings model switcher updates Redis and active model
         bot = self.engine.control_bot
