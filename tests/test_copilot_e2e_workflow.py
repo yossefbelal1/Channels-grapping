@@ -612,7 +612,7 @@ class TestCopilotE2EWorkflow(unittest.IsolatedAsyncioTestCase):
                 recent_messages=[{"sender_role": "lead", "content_text": "تمام"}],
                 force_ai=True,
             )
-        self.assertEqual(calls, ["gemini-helium", "gemini-helium", "gemini-3.5-flash-lite"])
+        self.assertEqual(calls, ["gemini-helium", "gemini-3.5-flash-lite"])
         self.assertEqual(out.model_used, "gemini-3.5-flash-lite")
         self.assertEqual(out.route_mode, "llm_ai")
         self.assertEqual(out.updated_summary, "العميل موافق ومستني نبدأ.")

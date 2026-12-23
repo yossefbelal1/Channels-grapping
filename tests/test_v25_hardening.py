@@ -558,9 +558,9 @@ class TestV25Hardening(unittest.IsolatedAsyncioTestCase):
 
         brain._call_gemini = _flaky
         parsed, _, _, _, used = await brain._call_gemini_with_failover("fake", "sys", [{"role": "user", "text": "hi"}], "low")
-        # Retried primary model once BEFORE escalating!
-        self.assertEqual(calls, ["gemini-helium", "gemini-helium"])
-        self.assertEqual(used, "gemini-helium")
+        # Immediate failover with ZERO double-wait when another healthy fallback model exists!
+        self.assertEqual(calls, ["gemini-helium", "gemini-3.5-flash-lite"])
+        self.assertEqual(used, "gemini-3.5-flash-lite")
 
         # Non-retryable ClientError skips retry and escalates straight to gemini-3.5-flash-lite (NOT deprecated 3.5-flash!)
         calls.clear()
@@ -1612,7 +1612,7 @@ class TestV25Hardening(unittest.IsolatedAsyncioTestCase):
                 r1 = await brain.distill_coaching_feedback("ملاحظة", "عميل", "مسودة", "سياق", [])
                 self.assertEqual(calls, ["gemini-3.8-flash", "gemini-3.5-flash-lite"])
                 self.assertEqual(r1.model_used, "gemini-3.5-flash-lite")
-                self.assertEqual(fake_r.ttls.get(f"{MODEL_CB_PREFIX}gemini-3.8-flash"), 300)
+                self.assertEqual(fake_r.ttls.get(f"{MODEL_CB_PREFIX}global:gemini-3.8-flash"), 300)
 
                 # Call #2 while cooldown active: skips primary in 0ms (NOT called!) -> straight to secondary
                 calls.clear()
@@ -1638,7 +1638,7 @@ class TestV25Hardening(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(brain.trip_model_cb("m429", RuntimeError("429 quota exceeded")), 900)
                 self.assertEqual(fake_r.ttls.get(f"{MODEL_CB_PREFIX}m429"), 900)
                 self.assertEqual(brain.trip_model_cb("m404", RuntimeError("404 NOT_FOUND")), 86400)
-                self.assertEqual(fake_r.ttls.get(f"{MODEL_CB_PREFIX}m404"), 86400)
+                self.assertEqual(fake_r.ttls.get(f"{MODEL_CB_PREFIX}global:m404"), 86400)
 
         asyncio.run(_run())
 
@@ -1727,6 +1727,153 @@ class TestV25Hardening(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(seen[-1], ("gemini-helium", "low"))
 
         asyncio.run(_run())
+
+    def test_multi_key_split_cb_helium_output_floor_and_env_rotation(self):
+        from app.sales_copilot.gemini_sales_brain import (
+            CB_TTL_DAILY_QUOTA,
+            CB_TTL_RATE_LIMIT,
+            CB_TTL_TIMEOUT_OR_5XX,
+            MODEL_CB_PREFIX,
+            classify_model_cb_scope_and_ttl,
+            get_gemini_api_key_pool,
+            key_fingerprint,
+        )
+        from scripts.set_vps_gemini_key import rotate_gemini_keys_env
+
+        # 1. Split scope classification
+        self.assertEqual(classify_model_cb_scope_and_ttl(RuntimeError("429 RESOURCE_EXHAUSTED")), ("key", CB_TTL_RATE_LIMIT))
+        self.assertEqual(classify_model_cb_scope_and_ttl(RuntimeError("429 GenerateRequestsPerDayPerProjectPerModel")), ("key", CB_TTL_DAILY_QUOTA))
+        self.assertEqual(classify_model_cb_scope_and_ttl(RuntimeError("401 UNAUTHENTICATED")), ("key", CB_TTL_RATE_LIMIT))
+        self.assertEqual(classify_model_cb_scope_and_ttl(RuntimeError("503 UNAVAILABLE")), ("global", CB_TTL_TIMEOUT_OR_5XX))
+        self.assertEqual(classify_model_cb_scope_and_ttl(RuntimeError("404 NOT_FOUND")), ("global", 86400))
+
+        # 2. Key pool deduplication + fingerprint safety (NO raw keys!)
+        raw_k1 = "AIzaSyFakeKeyOne_SECRET1111"
+        raw_k2 = "AIzaSyFakeKeyTwo_SECRET2222"
+        with patch.dict(os.environ, {"GEMINI_API_KEY": raw_k1, "GEMINI_API_KEY_BACKUP": raw_k2, "GEMINI_API_KEYS": f"{raw_k1},{raw_k2}"}):
+            pool = get_gemini_api_key_pool()
+            self.assertEqual(len(pool), 2)
+            fp0, _ = pool[0]
+            fp1, _ = pool[1]
+            self.assertTrue(fp0.startswith("k0_"))
+            self.assertTrue(fp1.startswith("k1_"))
+            self.assertNotIn("SECRET", fp0 + fp1)
+
+        class FakeSplitRedis:
+            def __init__(self):
+                self.data = {}
+                self.ttls = {}
+
+            def get(self, k):
+                return self.data.get(k)
+
+            def set(self, k, v, ex=None):
+                self.data[k] = v
+                self.ttls[k] = int(ex) if ex is not None else -1
+                return True
+
+            def ttl(self, k):
+                return self.ttls.get(k, -2)
+
+            def incrbyfloat(self, k, amt):
+                v = float(self.data.get(k, 0.0)) + float(amt)
+                self.data[k] = str(v)
+                return v
+
+            def expire(self, k, s):
+                self.ttls[k] = int(s)
+                return 1
+
+        async def _run():
+            fake_r = FakeSplitRedis()
+            brain = GeminiSalesBrain(config_store=CopilotConfigStore(), redis_conn=fake_r)
+            seen = []
+
+            async def _fake_429(api_key, system_instruction, user_prompt, thinking_level, model_name=None):
+                seen.append((api_key, model_name))
+                if api_key == raw_k1 and model_name == "gemini-helium":
+                    raise RuntimeError("429 RESOURCE_EXHAUSTED PerDay quota exceeded")
+                return ({"reply": {"text": "تمام", "action_tag": "NONE", "should_pin": False}}, 100, 0, 50)
+
+            brain._call_gemini = _fake_429
+            with patch.dict(os.environ, {"GEMINI_API_KEY": raw_k1, "GEMINI_API_KEY_BACKUP": raw_k2}):
+                _, _, _, _, used = await brain._call_gemini_with_failover(raw_k1, "sys", [{"role": "user", "text": "hi"}], "low")
+                # Key 1 tripped ONLY (k0, gemini-helium) -> Key 2 succeeded immediately on SAME model gemini-helium!
+                self.assertEqual(used, "gemini-helium")
+                self.assertEqual(seen, [(raw_k1, "gemini-helium"), (raw_k2, "gemini-helium")])
+                self.assertEqual(fake_r.ttls.get(f"{MODEL_CB_PREFIX}{fp0}:gemini-helium"), 3600)
+                self.assertIsNone(fake_r.get(f"{MODEL_CB_PREFIX}global:gemini-helium"))
+                # Verify raw key NEVER appears in any Redis key or value!
+                joined_redis = " ".join(list(fake_r.data.keys()) + [str(v) for v in fake_r.data.values()])
+                self.assertNotIn("SECRET1111", joined_redis)
+                self.assertNotIn("SECRET2222", joined_redis)
+
+                # Now 503 on Key 1 trips global:gemini-helium -> jumps straight to gemini-3.5-flash-lite with NO double-wait!
+                fake_r.data.clear()
+                fake_r.ttls.clear()
+                seen.clear()
+
+                async def _fake_503(api_key, system_instruction, user_prompt, thinking_level, model_name=None):
+                    seen.append((api_key, model_name))
+                    if model_name == "gemini-helium":
+                        raise RuntimeError("503 UNAVAILABLE")
+                    return ({"reply": {"text": "ok", "action_tag": "NONE", "should_pin": False}}, 100, 0, 50)
+
+                brain._call_gemini = _fake_503
+                _, _, _, _, used2 = await brain._call_gemini_with_failover(raw_k1, "sys", [{"role": "user", "text": "hi"}], "low")
+                self.assertEqual(used2, "gemini-3.5-flash-lite")
+                self.assertEqual(seen, [(raw_k1, "gemini-helium"), (raw_k1, "gemini-3.5-flash-lite")])
+                self.assertEqual(fake_r.ttls.get(f"{MODEL_CB_PREFIX}global:gemini-helium"), 300)
+
+        asyncio.run(_run())
+
+        # 3. Verify gemini-helium max_output_tokens floor (2048 low / 4096 medium) & no top_k
+        captured_cfg = {}
+
+        class FakeModels:
+            def generate_content(self, model, contents, config):
+                captured_cfg["model"] = model
+                captured_cfg["max_output_tokens"] = getattr(config, "max_output_tokens", None)
+                captured_cfg["top_k"] = getattr(config, "top_k", None)
+                return SimpleNamespace(text='{"reply":{"text":"hi"}}', usage_metadata=SimpleNamespace(prompt_token_count=10, cached_content_token_count=0, candidates_token_count=5, thoughts_token_count=20))
+
+        class FakeClient:
+            def __init__(self, **kw):
+                self.models = FakeModels()
+
+        import sys
+        fake_types = SimpleNamespace(
+            HttpRetryOptions=lambda **kw: kw,
+            HttpOptions=lambda **kw: kw,
+            ThinkingConfig=lambda **kw: kw,
+            Content=lambda **kw: kw,
+            Part=SimpleNamespace(from_text=lambda text="": text),
+            GenerateContentConfig=lambda **kw: SimpleNamespace(**kw),
+        )
+        fake_genai = SimpleNamespace(Client=FakeClient, types=fake_types)
+        with patch.dict(sys.modules, {"google.genai": fake_genai, "google.genai.types": fake_types, "google": SimpleNamespace(genai=fake_genai)}):
+            b = GeminiSalesBrain(config_store=CopilotConfigStore())
+            b.max_output_tokens = 512  # Even if configured low, helium enforces floor!
+            _, _, _, out_toks = asyncio.run(b._call_gemini("fk", "sys", "hi", "low", model_name="gemini-helium"))
+            self.assertGreaterEqual(captured_cfg["max_output_tokens"], 2048)
+            self.assertIsNone(captured_cfg["top_k"])
+            self.assertEqual(out_toks, 25)  # 5 candidates + 20 thoughts
+            asyncio.run(b._call_gemini("fk", "sys", "hi", "medium", model_name="gemini-helium"))
+            self.assertGreaterEqual(captured_cfg["max_output_tokens"], 4096)
+
+        # 4. Secure .env rotation helper (promotes new key -> PRIMARY, old key -> BACKUP, refuses duplicate/empty)
+        sample_env = "COPILOT_DRY_RUN=true\nGEMINI_API_KEY=old_primary_123456\nOTHER_VAR=keep_me\n"
+        updated, p_fp, b_fp = rotate_gemini_keys_env(sample_env, "new_primary_987654")
+        self.assertIn("COPILOT_DRY_RUN=true", updated)
+        self.assertIn("OTHER_VAR=keep_me", updated)
+        self.assertIn("GEMINI_API_KEY=new_primary_987654", updated)
+        self.assertIn("GEMINI_API_KEY_BACKUP=old_primary_123456", updated)
+        self.assertEqual(p_fp, key_fingerprint(0, "new_primary_987654"))
+        self.assertEqual(b_fp, key_fingerprint(1, "old_primary_123456"))
+        with self.assertRaises(ValueError):
+            rotate_gemini_keys_env(sample_env, "old_primary_123456")
+        with self.assertRaises(ValueError):
+            rotate_gemini_keys_env("COPILOT_DRY_RUN=true\n", "new_primary_987654")
 
 
 if __name__ == "__main__":

@@ -8,6 +8,7 @@ and graceful zero-token fallback.
 import asyncio
 import contextvars
 import datetime
+import hashlib
 import json
 import logging
 import os
@@ -72,6 +73,7 @@ COPILOT_MODEL_REDIS_KEY = "copilot:model"
 MODEL_CB_PREFIX = "copilot:model_cb:"
 CB_TTL_TIMEOUT_OR_5XX = 300
 CB_TTL_RATE_LIMIT = 900
+CB_TTL_DAILY_QUOTA = 3600
 CB_TTL_NOT_FOUND = 86400
 _HTTP_TIMEOUT_OVERRIDE_SEC: contextvars.ContextVar[Optional[float]] = contextvars.ContextVar(
     "_HTTP_TIMEOUT_OVERRIDE_SEC", default=None
@@ -159,24 +161,71 @@ def _current_spend_key(now_dt: Optional[datetime.datetime] = None) -> Tuple[str,
     return (ym, f"{SPEND_KEY_PREFIX}{ym}")
 
 
-def classify_model_cb_ttl(exc: Exception) -> Optional[int]:
-    """Map Gemini API error types/codes to Redis circuit-breaker cooldown TTL in seconds."""
+def key_fingerprint(idx: int, raw_key: str) -> str:
+    """Return non-sensitive short SHA-256 fingerprint for an API key (NEVER exposes raw key)."""
+    digest = hashlib.sha256((raw_key or "").encode("utf-8")).hexdigest()[:6]
+    return f"k{idx}_{digest}"
+
+
+def get_gemini_api_key_pool() -> List[Tuple[str, str]]:
+    """
+    Load Gemini API keys in strict priority order while deduplicating:
+      1) GEMINI_API_KEY (Primary)
+      2) GEMINI_API_KEY_BACKUP (Backup)
+      3) GEMINI_API_KEYS (optional comma-separated pool)
+    Returns [(key_fp, raw_key), ...]. Never prints or logs raw keys.
+    """
+    raw_keys: List[str] = []
+    seen = set()
+
+    def _add(val: str) -> None:
+        cleaned = (val or "").strip()
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            raw_keys.append(cleaned)
+
+    _add(os.getenv("GEMINI_API_KEY", ""))
+    _add(os.getenv("GEMINI_API_KEY_BACKUP", ""))
+    extra = os.getenv("GEMINI_API_KEYS", "")
+    if extra:
+        for part in extra.split(","):
+            _add(part)
+
+    return [(key_fingerprint(i, k), k) for i, k in enumerate(raw_keys)]
+
+
+def classify_model_cb_scope_and_ttl(exc: Exception) -> Tuple[Optional[str], Optional[int]]:
+    """
+    Split Circuit Breaker classification:
+      - Quota / Auth (429, RESOURCE_EXHAUSTED, 401, 403): ('key', 900s or 3600s if PerDay)
+      - Server / Timeout / Unsupported (5xx, Timeout, 404): ('global', 300s or 86400s for 404)
+      - Caller 400 INVALID_ARGUMENT / parse errors: (None, None)
+    """
     cls_name = exc.__class__.__name__.lower()
     msg = str(exc or "").lower()
-    # Never trip model breaker on caller/config 400 INVALID_ARGUMENT errors (even if message contains 'deadline')
     if "400" in msg or "invalid_argument" in msg:
-        return None
+        return (None, None)
     if any(k in msg for k in ("404", "not_found", "not found", "unsupported model", "no longer available")):
-        return CB_TTL_NOT_FOUND
+        return ("global", CB_TTL_NOT_FOUND)
+    if any(k in msg for k in ("401", "403", "unauthenticated", "api key not valid", "permission_denied", "invalid api key")):
+        return ("key", CB_TTL_RATE_LIMIT)
     if any(k in msg for k in ("429", "resource_exhausted", "quota", "rate limit", "too many requests")):
-        return CB_TTL_RATE_LIMIT
+        if any(d in msg for d in ("perday", "per day", "requests per day", "perprojectpermodel")):
+            return ("key", CB_TTL_DAILY_QUOTA)
+        return ("key", CB_TTL_RATE_LIMIT)
     if (
         isinstance(exc, (TimeoutError, asyncio.TimeoutError))
         or any(k in cls_name for k in ("timeout", "servererror"))
         or any(k in msg for k in ("500", "502", "503", "504", "unavailable", "deadline_exceeded", "deadline exceeded", "internal error"))
     ):
-        return CB_TTL_TIMEOUT_OR_5XX
-    return None
+        return ("global", CB_TTL_TIMEOUT_OR_5XX)
+    return (None, None)
+
+
+def classify_model_cb_ttl(exc: Exception) -> Optional[int]:
+    """Map Gemini API error types/codes to Redis circuit-breaker cooldown TTL in seconds."""
+    _, ttl = classify_model_cb_scope_and_ttl(exc)
+    return ttl
 
 
 def get_coach_model_chain() -> List[str]:
@@ -601,13 +650,11 @@ class GeminiSalesBrain:
                 pass
         return clean
 
-    # ── Redis-Backed Per-Model Circuit Breaker (Fail-Open) ────────────────────
+    # ── Redis-Backed Split Per-(Key, Model) & Global Circuit Breaker ──────────
 
-    def is_model_tripped(self, model_name: str) -> Tuple[bool, int]:
-        """Return (is_tripped, ttl_remaining_sec). Fail-open if Redis is unavailable."""
-        if self.redis_conn is None or not model_name:
+    def _read_cb_key(self, key: str) -> Tuple[bool, int]:
+        if self.redis_conn is None:
             return (False, 0)
-        key = f"{MODEL_CB_PREFIX}{model_name}"
         try:
             exists = self.redis_conn.get(key)
             if not exists:
@@ -620,33 +667,55 @@ class GeminiSalesBrain:
                 ttl = 0
             return (True, max(0, ttl))
         except Exception as exc:
-            logger.debug(f"ModelCB: Redis read failed for {model_name} (fail-open): {exc}")
+            logger.debug(f"ModelCB: Redis read failed for {key} (fail-open): {exc}")
             return (False, 0)
 
-    def trip_model_cb(self, model_name: str, exc: Exception) -> Optional[int]:
-        """Trip Redis cooldown key with error-specific TTL. Returns TTL set or None."""
-        ttl = classify_model_cb_ttl(exc)
-        if ttl is None or not model_name:
+    def is_model_tripped(self, model_name: str, key_fp: Optional[str] = None) -> Tuple[bool, int]:
+        """Return (is_tripped, ttl_remaining_sec) checking global model CB (and key-scoped CB if key_fp given)."""
+        if self.redis_conn is None or not model_name:
+            return (False, 0)
+        tripped_g, ttl_g = self._read_cb_key(f"{MODEL_CB_PREFIX}global:{model_name}")
+        if tripped_g:
+            return (True, ttl_g)
+        if key_fp:
+            tripped_k, ttl_k = self._read_cb_key(f"{MODEL_CB_PREFIX}{key_fp}:{model_name}")
+            if tripped_k:
+                return (True, ttl_k)
+        return self._read_cb_key(f"{MODEL_CB_PREFIX}{model_name}")
+
+    def trip_model_cb(self, model_name: str, exc: Exception, key_fp: Optional[str] = None) -> Optional[int]:
+        """
+        Trip Redis cooldown key using split scoping:
+          - Quota / Auth (429, 401, 403): copilot:model_cb:<key_fp>:<model>
+          - Server / Timeout / 404:       copilot:model_cb:global:<model>
+        Returns TTL set or None. NEVER stores raw API keys.
+        """
+        scope, ttl = classify_model_cb_scope_and_ttl(exc)
+        if scope is None or ttl is None or not model_name:
             return None
-        key = f"{MODEL_CB_PREFIX}{model_name}"
+        if scope == "key" and key_fp:
+            key = f"{MODEL_CB_PREFIX}{key_fp}:{model_name}"
+        elif scope == "global":
+            key = f"{MODEL_CB_PREFIX}global:{model_name}"
+        else:
+            key = f"{MODEL_CB_PREFIX}{model_name}"
         if self.redis_conn is not None:
             try:
                 self.redis_conn.set(key, f"{type(exc).__name__}", ex=ttl)
-                logger.warning(f"ModelCB: tripped '{model_name}' for {ttl}s ({type(exc).__name__}).")
+                logger.warning(f"ModelCB: tripped '{key}' for {ttl}s ({type(exc).__name__}).")
             except Exception as r_exc:
-                logger.debug(f"ModelCB: Redis write failed for {model_name} (ignored): {r_exc}")
+                logger.debug(f"ModelCB: Redis write failed for {key} (ignored): {r_exc}")
         return ttl
 
-    def select_healthy_chain(self, ordered_models: List[str]) -> Tuple[List[str], bool]:
+    def select_healthy_chain(self, ordered_models: List[str], key_fp: Optional[str] = None) -> Tuple[List[str], bool]:
         """
-        Filter out models currently in Redis cooldown (0ms skip).
+        Filter out models currently in global Redis cooldown (0ms skip).
         If ALL models are tripped, bypass the breaker and return the fastest fallback
         so the bot never dead-ends.
-        Returns (models_to_try, all_tripped_override).
         """
         healthy: List[str] = []
         for m in ordered_models:
-            tripped, rem_ttl = self.is_model_tripped(m)
+            tripped, rem_ttl = self.is_model_tripped(m, key_fp=key_fp)
             if tripped:
                 logger.info(f"ModelCB: skipping '{m}' (cooldown active, ttl={rem_ttl}s).")
                 continue
@@ -655,7 +724,6 @@ class GeminiSalesBrain:
             return (healthy, False)
         if not ordered_models:
             return ([], True)
-        # All tripped: prefer fastest reliable fallback (gemini-3.5-flash-lite) first, then rest
         fallback_first = (
             DEFAULT_FALLBACK_MODEL
             if DEFAULT_FALLBACK_MODEL in ordered_models
@@ -664,6 +732,43 @@ class GeminiSalesBrain:
         bypass = [fallback_first] + [m for m in ordered_models if m != fallback_first]
         logger.warning(f"ModelCB: ALL models tripped {ordered_models}; bypassing breaker -> trying {bypass[0]} first.")
         return (bypass, True)
+
+    def select_healthy_pairs(
+        self,
+        ordered_models: List[str],
+        key_pool: List[Tuple[str, str]],
+    ) -> Tuple[List[Tuple[str, str, str]], bool]:
+        """
+        Build healthy (model_name, key_fp, raw_key) attempts in strict order:
+          all healthy keys on model[0] -> all healthy keys on model[1] -> ...
+        Skips tripped global models and tripped (key_fp, model) pairs in 0ms.
+        If all pairs are tripped, bypasses breaker and starts with gemini-3.5-flash-lite.
+        """
+        pairs: List[Tuple[str, str, str]] = []
+        for m in ordered_models:
+            g_tripped, g_ttl = self._read_cb_key(f"{MODEL_CB_PREFIX}global:{m}")
+            if not g_tripped:
+                g_tripped, g_ttl = self._read_cb_key(f"{MODEL_CB_PREFIX}{m}")
+            if g_tripped:
+                logger.info(f"ModelCB: skipping global model '{m}' (ttl={g_ttl}s).")
+                continue
+            for kfp, raw_k in key_pool:
+                k_tripped, k_ttl = self._read_cb_key(f"{MODEL_CB_PREFIX}{kfp}:{m}")
+                if k_tripped:
+                    logger.info(f"ModelCB: skipping ({kfp}, '{m}') (ttl={k_ttl}s).")
+                    continue
+                pairs.append((m, kfp, raw_k))
+        if pairs:
+            return (pairs, False)
+        if not ordered_models or not key_pool:
+            return ([], True)
+        fallback_model = DEFAULT_FALLBACK_MODEL if DEFAULT_FALLBACK_MODEL in ordered_models else ordered_models[-1]
+        bypass_models = [fallback_model] + [m for m in ordered_models if m != fallback_model]
+        bypass_pairs = [(m, kfp, raw_k) for m in bypass_models for kfp, raw_k in key_pool]
+        logger.warning(
+            f"ModelCB: ALL (key, model) pairs tripped; bypassing breaker -> trying ({bypass_pairs[0][1]}, '{bypass_pairs[0][0]}') first."
+        )
+        return (bypass_pairs, True)
 
     # ── Redis Monthly Budget Guard ($5.00 Ceiling, Fail-Open) ─────────────────
 
@@ -1119,10 +1224,9 @@ class GeminiSalesBrain:
                 estimated_cost_usd=0.0,
             )
 
-        # 100% AI-First: always call Gemini when API key is configured.
-        # On missing key or timeout/outage, route to human review (never auto-send unapproved text).
-        api_key = os.getenv("GEMINI_API_KEY", "").strip()
-        if not api_key:
+        # 100% AI-First: always call Gemini when at least one API key is configured.
+        key_pool = get_gemini_api_key_pool()
+        if not key_pool:
             return BrainOutput(
                 detected_intent=decision.intent,
                 suggested_stage=current_stage,
@@ -1133,6 +1237,7 @@ class GeminiSalesBrain:
                 model_used="human_review_required",
                 thinking_level="none",
             )
+        api_key = key_pool[0][1]
 
         rag_examples = retrieved_examples
         if rag_examples is None and self.style_memory is not None:
@@ -1338,11 +1443,11 @@ class GeminiSalesBrain:
           - rewrite_directive (sanitized internal directive for reply regeneration)
         Uses COPILOT_COACH_MODEL (default: gemini-3.8-flash) with safe fallback to flash-lite.
         """
-        api_key = os.getenv("GEMINI_API_KEY", "").strip()
+        key_pool = get_gemini_api_key_pool()
         raw_clean = str(raw_feedback or "").strip()
-        if not api_key or not raw_clean:
+        if not key_pool or not raw_clean:
             return CoachDistillResult(
-                owner_ack="وصلتني ملاحظتك — هعيد صياغة الرد الحالي بدون حفظ قاعدة عامة خام (مفتاح AI غير متاح)." if not api_key else "الملاحظة فاضية.",
+                owner_ack="وصلتني ملاحظتك — هعيد صياغة الرد الحالي بدون حفظ قاعدة عامة خام (مفتاح AI غير متاح)." if not key_pool else "الملاحظة فاضية.",
                 scope="this_chat_only",
                 used_fallback=True,
             )
@@ -1388,7 +1493,7 @@ class GeminiSalesBrain:
         )
 
         ordered_chain = get_coach_model_chain()
-        candidates, _ = self.select_healthy_chain(ordered_chain)
+        pairs, _ = self.select_healthy_pairs(ordered_chain, key_pool)
         tier, coach_thinking = select_thinking_tier(is_coach=True)
         throttled, _, _ = self.is_budget_throttled()
         if throttled:
@@ -1396,14 +1501,17 @@ class GeminiSalesBrain:
         coach_timeout = get_timeout_for_thinking_level(coach_thinking)
 
         import time as _t_mod
+        skipped_global = set()
         last_exc: Optional[Exception] = None
-        for model_name in candidates:
+        for model_name, key_fp, active_key in pairs:
+            if model_name in skipped_global:
+                continue
             tok = _HTTP_TIMEOUT_OVERRIDE_SEC.set(coach_timeout)
             t0 = _t_mod.monotonic()
             try:
                 parsed, in_t, c_t, out_t = await asyncio.wait_for(
                     self._call_gemini(
-                        api_key=api_key,
+                        api_key=active_key,
                         system_instruction=coach_sys,
                         user_prompt=coach_user,
                         thinking_level=coach_thinking,
@@ -1415,7 +1523,7 @@ class GeminiSalesBrain:
                 est_cost = estimate_cost(model_name, in_t, c_t, out_t)
                 self.record_spend_usd(est_cost)
                 logger.info(
-                    f"CoachDistiller: TIER={tier} MODEL={model_name} THINKING_LEVEL={coach_thinking} "
+                    f"CoachDistiller: TIER={tier} KEY={key_fp} MODEL={model_name} THINKING_LEVEL={coach_thinking} "
                     f"LATENCY={latency_s:.2f}s EST_COST_USD=${est_cost:.6f} "
                     f"(in={in_t}, out={out_t}, throttled={throttled})"
                 )
@@ -1445,13 +1553,16 @@ class GeminiSalesBrain:
                     model_used=model_name,
                     input_tokens=in_t,
                     output_tokens=out_t,
-                    estimated_cost_usd=estimate_cost(model_name, in_t, c_t, out_t),
+                    estimated_cost_usd=est_cost,
                     used_fallback=False,
                 )
             except Exception as exc:
                 last_exc = exc
-                self.trip_model_cb(model_name, exc)
-                logger.warning(f"CoachDistiller: {model_name} failed ({type(exc).__name__}: {exc})")
+                cb_scope, _ = classify_model_cb_scope_and_ttl(exc)
+                self.trip_model_cb(model_name, exc, key_fp=key_fp)
+                if cb_scope == "global":
+                    skipped_global.add(model_name)
+                logger.warning(f"CoachDistiller: ({key_fp}, {model_name}) failed ({type(exc).__name__}: {exc})")
             finally:
                 _HTTP_TIMEOUT_OVERRIDE_SEC.reset(tok)
 
@@ -1474,7 +1585,12 @@ class GeminiSalesBrain:
         thinking_level: str,
         chain_override: Optional[List[str]] = None,
     ) -> Tuple[Dict[str, Any], int, int, int, str]:
-        """Adaptive-thinking resilient cascade with Redis CB (0ms skip) and strict per-tier timeouts."""
+        """
+        Multi-key adaptive-thinking cascade with Split Redis CB (0ms skip) and immediate failover:
+          all healthy keys on model[0] -> all healthy keys on model[1] -> ...
+        - Quota/Auth (429/401/403): trips (key_fp, model) and immediately tries next healthy key on SAME model.
+        - Server/Timeout/404:       trips global:<model> and immediately moves to next model (NO double-wait!).
+        """
         raw_candidates: List[str] = []
         source_chain = chain_override if chain_override is not None else (
             [self.get_active_model()] + get_primary_model_chain() + [self.fallback_model] + list(self.extra_fallbacks)
@@ -1483,27 +1599,39 @@ class GeminiSalesBrain:
             clean_m = _DEPRECATED_MODEL_MAP.get(m, m)
             if clean_m and clean_m not in raw_candidates:
                 raw_candidates.append(clean_m)
-        candidates, _ = self.select_healthy_chain(raw_candidates)
 
+        key_pool = get_gemini_api_key_pool()
+        if not key_pool and api_key:
+            key_pool = [(key_fingerprint(0, api_key), api_key)]
+        elif api_key and all(k != api_key for _, k in key_pool):
+            key_pool.insert(0, (key_fingerprint(0, api_key), api_key))
+
+        pairs, _ = self.select_healthy_pairs(raw_candidates, key_pool)
         loop = asyncio.get_running_loop()
         tier_timeout = get_timeout_for_thinking_level(thinking_level)
         eff_total_timeout = self.total_timeout_sec
         deadline = loop.time() + eff_total_timeout
         last_exc: Optional[Exception] = None
-        for idx, model_name in enumerate(candidates):
-            max_attempts = 2 if idx == 0 else 1  # 1 short retry on primary transient 503/ServerError
+        skipped_global = set()
+
+        for idx, (model_name, key_fp, active_key) in enumerate(pairs):
+            if model_name in skipped_global:
+                continue
+            has_alternative = any(m != model_name and m not in skipped_global for m, _, _ in pairs[idx + 1 :]) or any(
+                m == model_name for m, _, _ in pairs[idx + 1 :]
+            )
+            max_attempts = 1 if has_alternative else 2  # Zero double-wait when another key/model exists!
             for attempt in range(max_attempts):
                 remaining = deadline - loop.time()
                 if remaining <= 0.2:
                     raise asyncio.TimeoutError(f"Total fallback timeout ({eff_total_timeout}s) exceeded")
-                # Allow short unit-test overrides via self.per_model_timeout_sec when < 10s
                 base_call_t = self.per_model_timeout_sec if self.per_model_timeout_sec < MIN_GEMINI_HTTP_TIMEOUT_SEC else tier_timeout
                 per_call_timeout = min(base_call_t, remaining)
                 tok = _HTTP_TIMEOUT_OVERRIDE_SEC.set(per_call_timeout)
                 try:
                     parsed, in_t, c_t, out_t = await asyncio.wait_for(
                         self._call_gemini(
-                            api_key=api_key,
+                            api_key=active_key,
                             system_instruction=system_instruction,
                             user_prompt=user_prompt,
                             thinking_level=thinking_level,
@@ -1517,22 +1645,24 @@ class GeminiSalesBrain:
                     retryable = _is_retryable_error(exc)
                     if retryable and attempt + 1 < max_attempts and (deadline - loop.time()) > (self.primary_retry_backoff_sec + 0.5):
                         logger.warning(
-                            f"GeminiSalesBrain: {model_name} transient {type(exc).__name__}; "
+                            f"GeminiSalesBrain: ({key_fp}, {model_name}) transient {type(exc).__name__}; "
                             f"retrying once after {self.primary_retry_backoff_sec:.1f}s..."
                         )
                         await asyncio.sleep(self.primary_retry_backoff_sec)
                         continue
-                    self.trip_model_cb(model_name, exc)
-                    if idx + 1 < len(candidates) and (deadline - loop.time()) > 0.5:
+                    cb_scope, _ = classify_model_cb_scope_and_ttl(exc)
+                    self.trip_model_cb(model_name, exc, key_fp=key_fp)
+                    if cb_scope == "global":
+                        skipped_global.add(model_name)
+                    if has_alternative and (deadline - loop.time()) > 0.3:
                         logger.warning(
-                            f"GeminiSalesBrain: {model_name} failed ({type(exc).__name__}); "
-                            f"failing over to {candidates[idx + 1]}..."
+                            f"GeminiSalesBrain: ({key_fp}, {model_name}) failed ({type(exc).__name__}, scope={cb_scope}); "
+                            f"failing over immediately..."
                         )
-                        await asyncio.sleep(0.3)
                     break
                 finally:
                     _HTTP_TIMEOUT_OVERRIDE_SEC.reset(tok)
-        raise last_exc or RuntimeError("All Gemini models failed")
+        raise last_exc or RuntimeError("All Gemini keys/models failed")
 
     async def _call_gemini(
         self,
@@ -1567,9 +1697,12 @@ class GeminiSalesBrain:
             "max_output_tokens": self.max_output_tokens,
             "temperature": 0.4,
         }
-        # Only pass thinking_level (never thinking_budget, never 'minimal') on Gemini 4/helium models
+        # Only pass thinking_level (never thinking_budget, never 'minimal', never top_k) on Gemini 4/helium models
         if "helium" in target_model.lower():
             safe_lvl = "medium" if str(thinking_level or "low").lower().strip() == "medium" else "low"
+            min_out_toks = 4096 if safe_lvl == "medium" else 2048
+            cfg_kwargs["max_output_tokens"] = max(int(self.max_output_tokens), min_out_toks)
+            cfg_kwargs.pop("top_k", None)
             try:
                 cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level=safe_lvl)
             except Exception:
