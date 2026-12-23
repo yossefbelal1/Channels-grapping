@@ -141,10 +141,15 @@ if new_key == old_key:
     print("ERROR: New key matches current PRIMARY key; refusing to overwrite BACKUP.", file=sys.stderr)
     sys.exit(4)
 
+orig_stat = os.stat(env_path)
 ts = datetime.datetime.utcnow().strftime("%Y%m%d_%H%M%S")
 bak_path = f"{env_path}.bak.{ts}"
 shutil.copy2(env_path, bak_path)
 os.chmod(bak_path, 0o600)
+try:
+    os.chown(bak_path, orig_stat.st_uid, orig_stat.st_gid)
+except Exception:
+    pass
 
 updates = {"GEMINI_API_KEY": new_key, "GEMINI_API_KEY_BACKUP": old_key}
 out_lines, seen = [], set()
@@ -170,12 +175,20 @@ try:
     with os.fdopen(fd, "w", encoding="utf-8") as tf:
         tf.write(new_content)
     os.chmod(tmp_path, 0o600)
+    try:
+        os.chown(tmp_path, orig_stat.st_uid, orig_stat.st_gid)
+    except Exception:
+        pass
     os.replace(tmp_path, env_path)
 finally:
     if os.path.exists(tmp_path):
         os.remove(tmp_path)
 
 os.chmod(env_path, 0o600)
+try:
+    os.chown(env_path, orig_stat.st_uid, orig_stat.st_gid)
+except Exception:
+    pass
 dry_run = extract(new_content, "COPILOT_DRY_RUN") or "unknown"
 
 # Clear stale model circuit breaker keys in Redis
