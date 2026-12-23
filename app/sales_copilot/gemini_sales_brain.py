@@ -609,7 +609,7 @@ class GeminiSalesBrain:
 
         sys_parts.append(
             f"OWNED_CHANNELS_URL={net_url} (قنواتنا الخاصة فقط — في سطر لوحده بدون نقطة بعده). "
-            f"PARTNER_TOTAL={PERMANENT_NETWORK_TOTAL_CHANNELS} قناة (مع شبكة شركائنا، مش كلها جوه الرابط)."
+            f"PARTNER_TOTAL={PERMANENT_NETWORK_TOTAL_CHANNELS} قناة (مع شبكة معلنين متعاونين معانا، مش كلها جوه الرابط)."
         )
         if effective_allow_trial:
             sys_parts.append(
@@ -627,7 +627,7 @@ class GeminiSalesBrain:
                 'ممتاز:\n'
                 'دي قنواتنا الخاصة اللي بننشر عليها:\n'
                 f'{net_url}\n'
-                f'وبعيد عن القائمة دي، بننشر كمان مع شبكة معلنين وشركاء تانيين فالإجمالي بيعدي {PERMANENT_NETWORK_TOTAL_CHANNELS} قناة في المجال.\n'
+                f'وبعيد عن القائمة دي، بننشر كمان مع شبكة معلنين متعاونين تانيين فالإجمالي بيعدي {PERMANENT_NETWORK_TOTAL_CHANNELS} قناة في المجال.\n'
                 'حابب تزود مشتركين جدد ولا تركز على التفاعل والمشاهدات؟'
             )
 

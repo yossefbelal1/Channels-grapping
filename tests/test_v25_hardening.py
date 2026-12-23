@@ -1330,6 +1330,14 @@ class TestV25Hardening(unittest.IsolatedAsyncioTestCase):
             )
         )
 
+        # 5. Mixed Arabic/Latin corrupted token guard (flags 'شركating', allows 'الـVIP' / 'XAUUSD' / URLs)
+        self.assertFalse(hyd.validate_text("وعندنا شبكة شركating ومعلنين").is_safe_for_autopilot)
+        self.assertTrue(
+            hyd.validate_text(
+                f"دي قنواتنا الخاصة:\n{url}\nوبننشر في قنوات الـVIP وتوصيات XAUUSD بأكتر من 200+ قناة."
+            ).is_safe_for_autopilot
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

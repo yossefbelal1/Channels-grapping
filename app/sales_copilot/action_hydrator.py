@@ -75,6 +75,10 @@ _AWKWARD_ADMIN_PHRASE_RE = re.compile(r"ابعتلي\s+[أا]رفعني", re.IGN
 
 _BANNED_CHEESY_EMOJIS_RE = re.compile(r"[🤝❤️❤🔥🚀]+")
 
+_MIXED_SCRIPT_GLITCH_RE = re.compile(
+    r"[\u0621-\u063A\u0641-\u064A]+[a-z]{2,}|[a-z]{2,}[\u0621-\u063A\u0641-\u064A]+"
+)
+
 _BANNED_AI_CLICHES_RE = re.compile(
     r"(?:متخصصة\s*جداً|متخصصة\s*جدا|أعضاء\s*متفاعلين\s*صح|اعضاء\s*متفاعلين\s*صح|"
     r"هتشوف\s*الشغل\s*المختلف\s*على\s*أصله|الشغل\s*المختلف\s*على\s*أصله)",
@@ -230,6 +234,11 @@ class ActionHydrator:
 
         if _BANNED_AI_CLICHES_RE.search(text):
             res.warnings.append("صياغة AI مرفوضة: عبارة تسويقية مكررة")
+            res.is_safe_for_autopilot = False
+
+        mixed_hits = _MIXED_SCRIPT_GLITCH_RE.findall(text)
+        if mixed_hits:
+            res.warnings.append(f"تشويه إملائي مختلط (عربي/لاتيني): {', '.join(dict.fromkeys(mixed_hits))}")
             res.is_safe_for_autopilot = False
 
         net_url = (
