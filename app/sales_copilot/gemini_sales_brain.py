@@ -1671,7 +1671,8 @@ class GeminiSalesBrain:
             "قواعد صارمة:\n"
             "- ممنوع حفظ أسماء أشخاص أو أرقام محافظ أو روابط خاصة أو مجاملات شخصية كأمثلة أو قواعد عامة.\n"
             "- لو الشات شكله شخصي أو مع صديق أو استثناء لمرة واحدة، اكتب تحذيراً واضحاً في pii_or_oneoff_warning وقلل أو ألغِ proposed_rule.\n"
-            "- في golden_examples استخرج من 1 إلى 3 أزواج نظيفة فقط (client_turn -> owner_reply) تستحق فعلاً التقليد في المبيعات.\n"
+            "- في golden_examples استخرج من 1 إلى 3 أزواج حقيقية فقط (client_turn -> owner_reply) تستحق التقليد في المبيعات. يجب أن يكون owner_reply هو النص الفعلي اللي كتبه تامر حرفياً (منقّح فقط من الأسماء/الروابط الخاصة)، وممنوع تماماً كتابة وصف مثل «عرض التفاصيل وتقديم...»!\n"
+            "- حقل intent يجب أن يكون قيمة واحدة فقط من القائمة القياسية الإنجليزية: NETWORK_CHANNELS_ASK | ASK_WORK_METHOD | RATE_CARD_ASK | TRIAL_ASK | PRICE_OBJECTION | TRUST_OBJECTION | AD_FREQUENCY_OBJECTION | STOP_SERVICE | GENERAL_NEGOTIATION | OWNER_REFERRAL.\n"
             "- proposed_rule تكون null إلا إذا ظهرت قاعدة بيع عامة متكررة تستحق التعميم. لو اقترحت قاعدة وتعارضت مع رقم قاعدة قديمة، ضعه في deactivate_rule_ids.\n"
             "- لا تذكر كلمة AutoTele أبداً.\n"
             "أرجع JSON فقط بهذا الشكل الدقيق:\n"
@@ -1734,10 +1735,13 @@ class GeminiSalesBrain:
                     ct = str(ex.get("client_turn") or "").strip()[:360]
                     or_ = str(ex.get("owner_reply") or "").strip()[:480]
                     if ct and or_:
+                        raw_int = str(ex.get("intent") or "").upper().strip()
+                        if not re.fullmatch(r"[A-Z][A-Z0-9_]{2,40}", raw_int):
+                            raw_int = self.router.route(ct).intent
                         clean_examples.append({
                             "client_turn": ct,
                             "owner_reply": or_,
-                            "intent": str(ex.get("intent") or "GENERAL_NEGOTIATION").upper().strip()[:48],
+                            "intent": raw_int[:48],
                             "scenario_note": str(ex.get("scenario_note") or "").strip()[:180],
                         })
 
