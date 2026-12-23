@@ -70,3 +70,15 @@ python dashboard.py
   - `Wait > 60s`: Account automatically placed in COOLDOWN; health score drops by 15.
   - `Auth / Key Errors`: Account immediately quarantined to prevent session bans.
 - **Failover**: `TelegramManager.execute_request` automatically rotates to the healthiest available session if the active session is rate-limited.
+
+---
+
+## 4. Production Deployment Rule (Git-Only — NO Direct SCP)
+
+- **NEVER** upload or `scp` code files directly to the VPS (`/root/Channels-grapping`).
+- Always deploy via Git:
+  1. Run tests locally (`pytest`)
+  2. `git add ... && git commit ... && git push origin dev`
+  3. On VPS: `git fetch origin && git status && git checkout dev && git pull --ff-only origin dev`
+  4. Restart affected container (e.g., `docker restart worker_validator`) and verify logs/tests.
+- Never overwrite `.env`, SQLite/session volumes, or VPS-only untracked artifacts (`config/copilot/holdout_eval_15.json`, `config/copilot/mined_episodes_v2.jsonl`, `scripts/inspect_tamer_dialogs.py`).
