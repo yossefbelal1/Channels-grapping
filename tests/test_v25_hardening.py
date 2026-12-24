@@ -2280,6 +2280,165 @@ class TestV25Hardening(unittest.IsolatedAsyncioTestCase):
 
         asyncio.run(_run())
 
+    def test_safe_7day_autopilot_gates_alerts_killswitch_and_floodwait_guard(self):
+        from app.sales_copilot.dispatch_queue import (
+            AUTOPILOT_DAILY_CAP_KEY,
+            AUTOPILOT_UNTIL_KEY,
+            FLOODWAIT_UNTIL_KEY,
+            disable_autopilot,
+            enable_autopilot,
+            evaluate_autopilot_eligibility,
+            get_autopilot_status,
+            is_floodwait_active,
+        )
+        from app.sales_copilot.gemini_sales_brain import BrainOption, BrainOutput
+
+        class FakeAPRedis:
+            def __init__(self):
+                self.kv = {}
+                self.ttls = {}
+
+            def get(self, k):
+                return self.kv.get(k)
+
+            def set(self, k, v, ex=None):
+                self.kv[k] = str(v)
+                if ex is not None:
+                    self.ttls[k] = ex
+                return True
+
+            def delete(self, k):
+                self.kv.pop(k, None)
+                return 1
+
+            def incr(self, k):
+                val = int(self.kv.get(k, "0")) + 1
+                self.kv[k] = str(val)
+                return val
+
+            def expire(self, k, ex):
+                self.ttls[k] = ex
+                return True
+
+            def sismember(self, k, m):
+                return False
+
+        r = FakeAPRedis()
+        r.set("copilot:enabled", "true")
+        r.set("copilot:dry_run", "false")
+
+        # 1. Inactive by default (fail-closed)
+        self.assertFalse(get_autopilot_status(r)["active"])
+        ok0, _ = evaluate_autopilot_eligibility(
+            r, "GREETING", "GREETING", "INQUIRY", {"text": "أهلاً", "action_tag": "NONE"}, True, []
+        )
+        self.assertFalse(ok0)
+
+        # 2. Enable 7-day trial -> TTL ~604800s and daily cap set
+        until_ts = enable_autopilot(r, days=7, daily_cap=2)
+        self.assertGreater(until_ts, time.time() + 6 * 86400)
+        self.assertEqual(r.ttls[AUTOPILOT_UNTIL_KEY], 7 * 86400)
+        self.assertEqual(r.kv[AUTOPILOT_DAILY_CAP_KEY], "2")
+
+        # Allowed routine intents pass
+        for intent in ("GREETING", "NETWORK_CHANNELS_ASK", "ASK_WORK_METHOD", "HOW_IT_WORKS", "RATE_CARD_ASK"):
+            ok, reason = evaluate_autopilot_eligibility(
+                r, intent, intent, "INQUIRY", {"text": "تمام", "action_tag": "NONE"}, True, []
+            )
+            self.assertTrue(ok, f"{intent} should pass: {reason}")
+
+        # Forbidden intents, actions, warnings, leaks, photos, >6 turns, fallback, expired MUST be blocked
+        blocked_cases = [
+            ("STOP_SERVICE", "STOP_SERVICE", "INQUIRY", {"text": "آسف", "action_tag": "NONE"}, True, [], 0, False, "", None),
+            ("PAYMENT_VERIFY", "PAYMENT_VERIFY", "PAYMENT_VERIFY", {"text": "وصل", "action_tag": "NONE"}, True, [], 0, False, "", None),
+            ("RATE_CARD_ASK", "RATE_CARD_ASK", "INQUIRY", {"text": "تفضل", "action_tag": "SEND_BINANCE_PAYMENT"}, True, [], 0, False, "", None),
+            ("ASK_WORK_METHOD", "ASK_WORK_METHOD", "INQUIRY", {"text": "ارفعني", "action_tag": "REQUEST_ADMIN_EXTERNAL"}, True, [], 0, False, "", None),
+            ("GREETING", "GREETING", "INQUIRY", {"text": "أهلاً", "action_tag": "NONE"}, False, ["warn"], 0, False, "", None),
+            ("GREETING", "GREETING", "INQUIRY", {"text": "أهلاً", "action_tag": "NONE"}, True, [], 0, False, "", "leak"),
+            ("GREETING", "GREETING", "INQUIRY", {"text": "أهلاً", "action_tag": "NONE"}, True, [], 0, True, "", None),
+            ("GREETING", "GREETING", "INQUIRY", {"text": "أهلاً", "action_tag": "NONE"}, True, [], 6, False, "", None),
+            ("GREETING", "GREETING", "INQUIRY", {"text": "أهلاً", "action_tag": "NONE"}, True, [], 0, False, "human_review_fallback", None),
+        ]
+        for r_int, d_int, stg, opt, safe, warns, turns, photo, model, leak in blocked_cases:
+            ok, _ = evaluate_autopilot_eligibility(
+                r, r_int, d_int, stg, opt, safe, warns, ai_turn_count=turns, has_photo=photo, model_used=model, leak_reason=leak
+            )
+            self.assertFalse(ok, f"Expected blocked for {(r_int, d_int, opt, safe, warns, turns, photo, model, leak)}")
+
+        # 3. End-to-end _process_debounced_turn: routine auto-queues with cancel + killswitch; STOP_SERVICE holds manual card
+        async def _run():
+            eng = SalesCopilotEngine(user_client=MagicMock(), redis_conn=r, db_conn=None)
+            eng.ensure_chat_history_synced = AsyncMock(side_effect=lambda c: c)
+            eng.get_conversation_history = MagicMock(return_value=[])
+            eng.update_conversation = MagicMock()
+            eng.channel_auditor = MagicMock()
+            eng.channel_auditor.audit_from_message = AsyncMock(return_value=None)
+            eng.learner = MagicMock()
+            eng.learner.get_recent_corrections.return_value = []
+            eng.learner.get_active_instructions.return_value = []
+            eng.learner.create_pending_card.return_value = 701
+            eng.learner.claim_card_atomic.return_value = True
+            eng.outbox = MagicMock()
+            eng.outbox.enqueue.return_value = {"id": 88, "queue_position": 1, "eta_seconds": 120, "duplicate": False}
+            eng.outbox.count_queued.return_value = 1
+            eng.control_bot = MagicMock()
+            eng.control_bot.broadcast_message = AsyncMock(return_value={378431580: 99})
+            eng.control_bot.send_message = AsyncMock()
+            eng.get_conversation_by_id = MagicMock(return_value={
+                "id": 20, "telegram_user_id": 555, "contact_username": "lead_ok", "stage": "INQUIRY", "mode": "copilot", "ai_turn_count": 1
+            })
+            eng.brain.generate = AsyncMock(return_value=BrainOutput(
+                detected_intent="NETWORK_CHANNELS_ASK",
+                suggested_stage="INQUIRY",
+                updated_summary="",
+                coach_tip="",
+                options=[BrainOption(text="دي قنواتنا الخاصة:\nhttps://t.me/addlist/veXQwtsAr8QyM2M0\nإيه هدفك؟", action_tag="SEND_NETWORK_FOLDER")],
+                route_mode="llm_low",
+                model_used="gemini-helium",
+            ))
+
+            from app.sales_copilot.debouncer import BufferedMessage
+            await eng._process_debounced_turn(20, [BufferedMessage(text="ايه القنوات اللي بتشتغلها؟")])
+            eng.outbox.enqueue.assert_called_once()
+            self.assertEqual(eng.outbox.enqueue.call_args.kwargs["idempotency_key"], "fb:701:auto")
+            alert_txt = eng.control_bot.broadcast_message.call_args[0][0]
+            alert_kb = str(eng.control_bot.broadcast_message.call_args.kwargs["reply_markup"])
+            self.assertIn("أوتوبيلوت — تم جدولة رد تلقائي", alert_txt)
+            self.assertIn("sc:q:cancel:88", alert_kb)
+            self.assertIn("sc:autopilot:off", alert_kb)
+            self.assertEqual(get_autopilot_status(r)["sent_today"], 1)
+
+            # High-stakes STOP_SERVICE -> MUST NOT auto-enqueue; sends manual card with hold badge
+            eng.outbox.enqueue.reset_mock()
+            eng.learner.create_pending_card.return_value = 702
+            eng.brain.generate = AsyncMock(return_value=BrainOutput(
+                detected_intent="STOP_SERVICE",
+                suggested_stage="INQUIRY",
+                updated_summary="",
+                coach_tip="هدّي العميل.",
+                options=[BrainOption(text="حقك عليا", action_tag="NONE")],
+                route_mode="llm_medium",
+                model_used="gemini-helium",
+            ))
+            await eng._process_debounced_turn(20, [BufferedMessage(text="هنوقف شغل احسن")])
+            eng.outbox.enqueue.assert_not_called()
+            hold_txt = eng.control_bot.broadcast_message.call_args[0][0]
+            self.assertIn("موقوف عن الإرسال التلقائي", hold_txt)
+
+            # Kill switch button sc:autopilot:off disarms immediately
+            await eng._handle_bot_callback("sc:autopilot:off", {"message": {"message_id": 1, "chat": {"id": 378431580}}})
+            self.assertFalse(get_autopilot_status(r)["active"])
+
+            # FloodWait guard skips ResolveUsernameRequest (user_client.get_entity)
+            r.set(FLOODWAIT_UNTIL_KEY, str(time.time() + 3600), ex=3600)
+            self.assertTrue(is_floodwait_active(r)[0])
+            eng.user_client.get_entity = AsyncMock()
+            ref_res = await eng.resolve_and_validate_referral("some_owner", {"id": 20, "lead_id": "L1"})
+            self.assertEqual(ref_res["target_status"], "floodwait")
+            eng.user_client.get_entity.assert_not_awaited()
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

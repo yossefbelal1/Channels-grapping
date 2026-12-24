@@ -2255,6 +2255,16 @@ class LeadValidator:
             if self.is_all_sessions_rate_limited():
                 logging.warning(f"All sessions rate-limited. Skipping Telegram API validation for @{identifier}.")
                 return
+
+            # V2.6 FloodWait guard: never hammer ResolveUsernameRequest while account cooldown is active
+            try:
+                from app.sales_copilot.dispatch_queue import is_floodwait_active
+                _fw_active, _fw_rem = is_floodwait_active(self.redis_conn)
+                if _fw_active:
+                    logging.info(f"FloodWait Governor active ({_fw_rem}s left). Skipping Telethon resolution for @{identifier}.")
+                    return
+            except Exception:
+                pass
                 
             # Resolve channel/group entity using get_entity_safe or worker spider joiner for private links
             if link_type == 'private' and identifier:
@@ -3489,6 +3499,12 @@ class LeadValidator:
                     # Check if the error is a Telethon FloodWaitError or similar rate limit
                     is_rate_limit = isinstance(e, errors.FloodWaitError) or "wait" in str(e).lower() or "flood" in str(e).lower() or "limit" in str(e).lower()
                     if is_rate_limit:
+                        if isinstance(e, errors.FloodWaitError):
+                            try:
+                                from app.sales_copilot.dispatch_queue import record_account_floodwait
+                                record_account_floodwait(self.redis_conn, seconds=int(e.seconds), cooldown_minutes=60)
+                            except Exception:
+                                pass
                         logging.info(f"Rate limit / FloodWait error hit for @{identifier} during Telethon request. Updating last_scan to cool down.")
                         self.db_helper.check_connection()
                         with self.db_helper.conn.cursor() as cur:

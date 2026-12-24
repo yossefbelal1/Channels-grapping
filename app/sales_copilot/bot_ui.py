@@ -175,6 +175,20 @@ def format_eta(seconds: int) -> str:
     return f"{mins} د {rem} ث" if rem else f"{mins} د"
 
 
+def format_remaining_ar(seconds: int) -> str:
+    sec = max(0, int(seconds or 0))
+    if sec <= 0:
+        return "منتهي"
+    days, rem = divmod(sec, 86400)
+    hours, rem = divmod(rem, 3600)
+    mins = rem // 60
+    if days > 0:
+        return f"{days} ي {hours} س"
+    if hours > 0:
+        return f"{hours} س {mins} د"
+    return f"{max(1, mins)} د"
+
+
 def render_home_screen(
     enabled: bool,
     dry_run: bool,
@@ -185,15 +199,22 @@ def render_home_screen(
     kill_switch: bool = False,
     queued_count: int = 0,
     grace_sec: int = 60,
+    autopilot_status: Optional[Dict[str, Any]] = None,
 ) -> str:
+    ap = autopilot_status or {}
     if kill_switch:
         mode_line = "🔴 إيقاف طوارئ مفعّل (Kill Switch)"
     elif not enabled:
         mode_line = "⚪ المساعد متوقف (Paused)"
     elif dry_run:
         mode_line = "🟡 تجريبي آمن (DRY_RUN — لا يرسل فعلياً)"
+    elif ap.get("active"):
+        mode_line = (
+            f"🤖 أوتوبيلوت آمن نشط (متبقي <b>{format_remaining_ar(int(ap.get('remaining_sec', 0)))}</b>"
+            f" · اليوم {int(ap.get('sent_today', 0))}/{int(ap.get('daily_cap', 20))})"
+        )
     else:
-        mode_line = "🟢 تشغيل مباشر (LIVE — إرسال مجدول)"
+        mode_line = "🟢 تشغيل مباشر (LIVE — بموافقتك)"
 
     pending = int(stats.get("pending", 0) or 0)
     acc = float(stats.get("acceptance_rate_pct", 0.0) or 0.0)
@@ -947,13 +968,26 @@ def render_settings_screen(
     grace_sec: int = 60,
     send_gap_min_sec: int = 60,
     send_gap_max_sec: int = 180,
+    autopilot_status: Optional[Dict[str, Any]] = None,
 ) -> tuple:
+    ap = autopilot_status or {}
+    ap_active = bool(ap.get("active"))
     owners_txt = "\n".join(f"  • <code>{uid}</code>" for uid in owner_ids) or "  • (غير محدد)"
     en_btn = {"text": "⚪ إيقاف المساعد" if enabled else "🟢 تشغيل المساعد", "callback_data": "sc:set:toggle_en"}
     mode_btn = (
         {"text": "🟢 تفعيل الإرسال الفعلي (LIVE)", "callback_data": "sc:set:live_ask"}
         if dry_run
         else {"text": "🟡 العودة للوضع التجريبي (DRY_RUN)", "callback_data": "sc:set:dry_on"}
+    )
+    ap_btn = (
+        {"text": "⏸️ إيقاف الأوتوبيلوت فوراً", "callback_data": "sc:autopilot:off"}
+        if ap_active
+        else {"text": "🤖 تفعيل أوتوبيلوت آمن (7 أيام)", "callback_data": "sc:autopilot:on7"}
+    )
+    ap_line = (
+        f"• الأوتوبيلوت الآمن: <b>🤖 نشط (متبقي {format_remaining_ar(int(ap.get('remaining_sec', 0)))} · اليوم {int(ap.get('sent_today', 0))}/{int(ap.get('daily_cap', 20))})</b>\n"
+        if ap_active
+        else "• الأوتوبيلوت الآمن: <b>⚪ متوقف (موافقة يدوية)</b>\n"
     )
     grace_mins = max(1, int(grace_sec) // 60)
     grace_row = [
@@ -980,6 +1014,7 @@ def render_settings_screen(
         "━━━━━━━━━━━━━━━━━━\n"
         f"• التشغيل: <b>{'🟢 مفعّل' if enabled else '⚪ متوقف'}</b>\n"
         f"• وضع الإرسال: <b>{'🟡 تجريبي آمن (DRY_RUN)' if dry_run else '🟢 إرسال فعلي مجدول (LIVE)'}</b>\n"
+        f"{ap_line}"
         f"• فترة انتظارك قبل تدخّل AI: <b>{grace_mins} دقيقة</b>\n"
         f"• فاصل الطابور المجدول: <b>{send_gap_min_sec // 60}–{send_gap_max_sec // 60} دقائق بين كل عميل</b>\n"
         f"• إيقاف الطوارئ (Kill Switch): <b>{'🔴 نشط' if kill_switch else '🟢 سليم'}</b>\n"
@@ -991,6 +1026,7 @@ def render_settings_screen(
     kb = {"inline_keyboard": [
         [en_btn],
         [mode_btn],
+        [ap_btn],
         grace_row,
         model_row,
         [{"text": "🔄 تحديث ملف المهارة", "callback_data": "sc:learn:reload"}, {"text": "🔙 الرئيسية", "callback_data": "sc:nav:home"}],

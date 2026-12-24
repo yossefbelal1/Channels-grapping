@@ -29,6 +29,207 @@ OUTBOX_LOCK_KEY = "account_outbox_lock:user_session"
 FLOODWAIT_UNTIL_KEY = "account_governor:floodwait_until:user_session"
 OUTBOX_QUEUED_GAUGE_KEY = "copilot:outbox:queued_count"
 
+AUTOPILOT_UNTIL_KEY = "copilot:autopilot_until"
+AUTOPILOT_DAILY_CAP_KEY = "copilot:autopilot_daily_cap"
+AUTOPILOT_DAILY_SENT_PREFIX = "copilot:autopilot_sent:"
+AUTOPILOT_DEFAULT_DAILY_CAP = int(os.getenv("COPILOT_AUTOPILOT_DAILY_CAP", "20"))
+AUTOPILOT_MAX_TURNS_PER_LEAD = 6
+
+AUTOPILOT_ALLOWED_INTENTS = frozenset({
+    "GREETING",
+    "NETWORK_CHANNELS_ASK",
+    "ASK_WORK_METHOD",
+    "HOW_IT_WORKS",
+    "RATE_CARD_ASK",
+})
+AUTOPILOT_FORBIDDEN_INTENTS = frozenset({
+    "SEND_BINANCE_PAYMENT",
+    "PAYMENT_VERIFY",
+    "ALERT_TAMER_PAYMENT",
+    "STOP_SERVICE",
+    "OWNER_REFERRAL",
+    "DECLINED",
+    "DO_NOT_CONTACT",
+    "TRUST_OBJECTION",
+    "PRICE_OBJECTION",
+})
+AUTOPILOT_FORBIDDEN_ACTIONS = frozenset({
+    "SEND_BINANCE_PAYMENT",
+    "REQUEST_ADMIN_EXTERNAL",
+    "REQUEST_ADMIN_EXCHANGE",
+    "REQUEST_ADMIN",
+    "ALERT_TAMER_PAYMENT",
+    "MARK_DECLINED",
+})
+AUTOPILOT_BLOCKED_STAGES = frozenset({
+    "PAYMENT_PENDING",
+    "PAYMENT_VERIFY",
+    "ADMIN_PENDING",
+    "ADMIN_GRANTED",
+    "REFERRED_TO_OWNER",
+    "CLOSED_WON",
+    "DECLINED",
+    "DO_NOT_CONTACT",
+    "HUMAN_HANDOFF",
+})
+
+
+def _autopilot_today_key(now_ts: Optional[float] = None) -> str:
+    import datetime as _dt
+    ts = time.time() if now_ts is None else float(now_ts)
+    return AUTOPILOT_DAILY_SENT_PREFIX + _dt.datetime.fromtimestamp(ts, tz=_dt.timezone.utc).strftime("%Y-%m-%d")
+
+
+def is_floodwait_active(redis_conn) -> Tuple[bool, int]:
+    """Return (is_active, remaining_seconds) for account_governor FloodWait cooldown."""
+    if redis_conn is None:
+        return False, 0
+    try:
+        raw_fw = redis_conn.get(FLOODWAIT_UNTIL_KEY)
+        if raw_fw is not None:
+            val = raw_fw.decode() if isinstance(raw_fw, bytes) else str(raw_fw)
+            rem = int(float(val.strip()) - time.time())
+            if rem > 0:
+                return True, rem
+    except Exception:
+        pass
+    return False, 0
+
+
+def get_autopilot_status(redis_conn, now_ts: Optional[float] = None) -> dict:
+    """Return live 7-day Autopilot trial state (fail-closed: inactive if Redis unavailable)."""
+    now = time.time() if now_ts is None else float(now_ts)
+    status = {
+        "active": False,
+        "until_ts": 0.0,
+        "remaining_sec": 0,
+        "daily_cap": AUTOPILOT_DEFAULT_DAILY_CAP,
+        "sent_today": 0,
+    }
+    if redis_conn is None:
+        return status
+    try:
+        raw_until = redis_conn.get(AUTOPILOT_UNTIL_KEY)
+        if raw_until is not None:
+            u_str = raw_until.decode() if isinstance(raw_until, bytes) else str(raw_until)
+            until_ts = float(u_str.strip())
+            rem = int(until_ts - now)
+            if rem > 0:
+                status["active"] = True
+                status["until_ts"] = until_ts
+                status["remaining_sec"] = rem
+        raw_cap = redis_conn.get(AUTOPILOT_DAILY_CAP_KEY)
+        if raw_cap is not None:
+            c_str = raw_cap.decode() if isinstance(raw_cap, bytes) else str(raw_cap)
+            status["daily_cap"] = max(1, int(float(c_str.strip())))
+        raw_sent = redis_conn.get(_autopilot_today_key(now))
+        if raw_sent is not None:
+            s_str = raw_sent.decode() if isinstance(raw_sent, bytes) else str(raw_sent)
+            status["sent_today"] = max(0, int(float(s_str.strip())))
+    except Exception:
+        return {**status, "active": False, "remaining_sec": 0}
+    return status
+
+
+def enable_autopilot(redis_conn, days: int = 7, daily_cap: int = AUTOPILOT_DEFAULT_DAILY_CAP) -> float:
+    """Activate auto-expiring Autopilot trial for `days` days. Returns target epoch timestamp."""
+    dur_sec = max(3600, int(days) * 86400)
+    until_ts = time.time() + dur_sec
+    if redis_conn is not None:
+        redis_conn.set(AUTOPILOT_UNTIL_KEY, str(int(until_ts)), ex=dur_sec)
+        redis_conn.set(AUTOPILOT_DAILY_CAP_KEY, str(max(1, int(daily_cap))), ex=dur_sec)
+    return until_ts
+
+
+def disable_autopilot(redis_conn) -> None:
+    """Immediately disarm Autopilot kill switch."""
+    if redis_conn is not None:
+        try:
+            redis_conn.delete(AUTOPILOT_UNTIL_KEY)
+        except Exception:
+            pass
+
+
+def increment_autopilot_daily_sent(redis_conn, now_ts: Optional[float] = None) -> int:
+    """Atomically increment UTC daily autopilot counter with 48h TTL."""
+    if redis_conn is None:
+        return 0
+    key = _autopilot_today_key(now_ts)
+    try:
+        cnt = int(redis_conn.incr(key))
+        if hasattr(redis_conn, "expire"):
+            redis_conn.expire(key, 48 * 3600)
+        return cnt
+    except Exception:
+        return 0
+
+
+def evaluate_autopilot_eligibility(
+    redis_conn,
+    router_intent: str,
+    detected_intent: str,
+    suggested_stage: str,
+    option: Optional[dict],
+    is_safe_for_autopilot: bool,
+    warnings: Optional[list] = None,
+    ai_turn_count: int = 0,
+    has_photo: bool = False,
+    route_mode: str = "",
+    model_used: str = "",
+    leak_reason: Optional[str] = None,
+    now_ts: Optional[float] = None,
+) -> Tuple[bool, str]:
+    """
+    Fail-closed gate deciding whether a generated Copilot draft may be auto-queued without owner tap.
+    Returns (True, 'eligible') or (False, short_arabic_reason).
+    """
+    ap = get_autopilot_status(redis_conn, now_ts=now_ts)
+    if not ap["active"]:
+        return False, "الأوتوبيلوت متوقف"
+    blocked, _ = is_kill_switch_active(redis_conn)
+    if blocked:
+        return False, "إيقاف طوارئ مفعّل"
+    if not is_copilot_enabled(redis_conn):
+        return False, "المساعد متوقف"
+    if is_copilot_dry_run(redis_conn):
+        return False, "وضع DRY_RUN"
+    if has_photo:
+        return False, "رسالة تحتوي صورة/إيصال"
+    if int(ai_turn_count or 0) >= AUTOPILOT_MAX_TURNS_PER_LEAD:
+        return False, f"تجاوز حد الردود التلقائية للعميل ({AUTOPILOT_MAX_TURNS_PER_LEAD})"
+
+    r_int = str(router_intent or "").upper().strip()
+    d_int = str(detected_intent or "").upper().strip()
+    if r_int in AUTOPILOT_FORBIDDEN_INTENTS or d_int in AUTOPILOT_FORBIDDEN_INTENTS:
+        return False, f"نية حساسة ({d_int or r_int})"
+    if d_int not in AUTOPILOT_ALLOWED_INTENTS:
+        return False, f"نية خارج النطاق التلقائي ({d_int or 'UNKNOWN'})"
+
+    stg = str(suggested_stage or "").upper().strip()
+    if stg in AUTOPILOT_BLOCKED_STAGES:
+        return False, f"مرحلة حساسة ({stg})"
+
+    if not option or not str(option.get("text") or "").strip():
+        return False, "مسودة فارغة"
+    opt_act = str(option.get("action_tag") or "NONE").upper().strip()
+    if opt_act in AUTOPILOT_FORBIDDEN_ACTIONS:
+        return False, f"إجراء حساس ({opt_act})"
+
+    rm = str(route_mode or "").lower()
+    mu = str(model_used or "").lower()
+    if "fallback" in rm or "fallback" in mu or "human_review" in mu:
+        return False, "نموذج احتياطي/مراجعة بشرية"
+
+    if not is_safe_for_autopilot or (warnings and len(warnings) > 0):
+        return False, "تحذير Guardrail"
+    if leak_reason:
+        return False, "احتمال تسريب توجيه داخلي"
+
+    if ap["sent_today"] >= ap["daily_cap"]:
+        return False, f"وصل السقف اليومي ({ap['sent_today']}/{ap['daily_cap']})"
+
+    return True, "eligible"
+
 
 def record_account_floodwait(redis_conn, seconds: int = 0, cooldown_minutes: int = 60) -> None:
     """Record a 60m (or longer) Anti-Ban cooldown pausing background outreach & scraping."""
@@ -78,14 +279,9 @@ def should_pause_background_work(
         return True, f"ram_high_{ram_pct:.1f}pct"
 
     if redis_conn is not None:
-        try:
-            raw_fw = redis_conn.get(FLOODWAIT_UNTIL_KEY)
-            if raw_fw is not None:
-                val = raw_fw.decode() if isinstance(raw_fw, bytes) else str(raw_fw)
-                if float(val.strip()) > time.time():
-                    return True, "floodwait_cooldown_60m"
-        except Exception:
-            pass
+        fw_active, _ = is_floodwait_active(redis_conn)
+        if fw_active:
+            return True, "floodwait_cooldown_60m"
         try:
             raw_q = redis_conn.get(OUTBOX_QUEUED_GAUGE_KEY)
             if raw_q is not None:

@@ -35,6 +35,7 @@ from app.sales_copilot.bot_ui import (
     render_inbox_screen,
     render_learning_center_screen,
     render_manual_study_card,
+    format_remaining_ar,
     render_queue_screen,
     render_recent_manual_picker,
     render_referral_handoff_card,
@@ -51,8 +52,14 @@ from app.sales_copilot.control_bot import CopilotControlBot
 from app.sales_copilot.debouncer import BufferedMessage, MessageDebouncer
 from app.sales_copilot.dispatch_queue import (
     AccountDispatchQueue,
+    disable_autopilot,
+    enable_autopilot,
+    evaluate_autopilot_eligibility,
+    get_autopilot_status,
+    increment_autopilot_daily_sent,
     is_copilot_dry_run,
     is_copilot_enabled,
+    is_floodwait_active,
 )
 from app.sales_copilot.feedback_learner import FeedbackLearner
 from app.sales_copilot.gemini_sales_brain import GeminiSalesBrain
@@ -2138,6 +2145,12 @@ class SalesCopilotEngine:
         if self.user_client is None:
             return result
 
+        fw_active, fw_rem = is_floodwait_active(self.redis_conn)
+        if fw_active:
+            result["target_status"] = "floodwait"
+            result["status_badge_ar"] = f"⏳ FloodWait ({fw_rem}ث — تم تجنب ResolveUsername)"
+            return result
+
         try:
             entity = await self.user_client.get_entity(handle)
         except Exception as exc:
@@ -2520,13 +2533,86 @@ class SalesCopilotEngine:
             estimated_cost_usd=brain_out.estimated_cost_usd,
         )
 
+        # Safe 7-day Autopilot auto-send gate (routine intents only, 0 warnings, 0 leaks, under daily cap)
+        ap_status = get_autopilot_status(self.redis_conn)
+        primary_opt = opt_dicts[0] if opt_dicts else None
+        primary_leak = (
+            detect_coaching_leak(str(primary_opt.get("text") or ""))
+            if primary_opt
+            else None
+        )
+        auto_ok, auto_reason = evaluate_autopilot_eligibility(
+            redis_conn=self.redis_conn,
+            router_intent=decision.intent,
+            detected_intent=brain_out.detected_intent,
+            suggested_stage=brain_out.suggested_stage,
+            option=primary_opt,
+            is_safe_for_autopilot=validation.is_safe_for_autopilot,
+            warnings=validation.warnings,
+            ai_turn_count=int(conv.get("ai_turn_count") or 0),
+            has_photo=has_photo,
+            route_mode=brain_out.route_mode,
+            model_used=brain_out.model_used,
+            leak_reason=primary_leak,
+        )
+
         lead_label = f"@{conv.get('contact_username')}" if conv.get("contact_username") else str(conv.get("telegram_user_id"))
+        if auto_ok and primary_opt:
+            reply_text = str(primary_opt.get("text") or "").strip()
+            opt_action = str(primary_opt.get("action_tag") or "NONE").upper()
+            claimed = self.learner.claim_card_atomic(
+                feedback_id,
+                decision="autopilot_queued",
+                final_sent_text=reply_text,
+                was_edited=False,
+                did_pin=False,
+            )
+            if claimed:
+                q_info = self.outbox.enqueue(
+                    conversation_id=conversation_id,
+                    feedback_id=feedback_id,
+                    telegram_user_id=conv.get("telegram_user_id"),
+                    contact_username=conv.get("contact_username"),
+                    message_text=reply_text,
+                    secondary_bubble=None,
+                    should_pin=False,
+                    opt_action=opt_action,
+                    was_edited=False,
+                    idempotency_key=f"fb:{feedback_id}:auto",
+                )
+                if not q_info.get("duplicate"):
+                    sent_today = increment_autopilot_daily_sent(self.redis_conn)
+                    eta_txt = format_eta(int(q_info.get("eta_seconds", 0) or 0))
+                    rem_txt = format_remaining_ar(int(ap_status.get("remaining_sec", 0) or 0))
+                    await self.control_bot.broadcast_message(
+                        f"🤖 <b>أوتوبيلوت — تم جدولة رد تلقائي لـ {esc(lead_label)}</b>\n"
+                        f"🏷️ <code>{esc(brain_out.detected_intent)}</code>  |  🗓️ #{q_info['queue_position']} (خلال {eta_txt})\n"
+                        f"📊 اليوم: <b>{sent_today}/{ap_status['daily_cap']}</b>  |  ⏳ متبقي بالتجربة: <b>{rem_txt}</b>\n"
+                        "━━━━━━━━━━━━━━━━━━\n"
+                        f"<b>📩 رسالة العميل:</b>\n<blockquote>{esc(combined_text, 220)}</blockquote>\n"
+                        f"<b>🤖 الرد المجدول:</b>\n<blockquote>{esc(reply_text, 340)}</blockquote>\n"
+                        "<i>(تقدر تلغيه قبل ما يتبعت أو توقف الأوتوبيلوت فوراً من الأزرار تحت)</i>",
+                        reply_markup={"inline_keyboard": [
+                            [
+                                {"text": "❌ إلغاء قبل الإرسال", "callback_data": f"sc:q:cancel:{q_info['id']}"},
+                                {"text": "✋ يدوي", "callback_data": f"sc:chat_pause:{conversation_id}"},
+                            ],
+                            [{"text": "⏸️ إيقاف الأوتوبيلوت فوراً", "callback_data": "sc:autopilot:off"}],
+                        ]},
+                    )
+                    return
+
+        coach_tip_display = brain_out.coach_tip
+        if ap_status.get("active") and not auto_ok:
+            prefix = f"🛡️ موقوف عن الإرسال التلقائي — يحتاج موافقتك ({auto_reason})."
+            coach_tip_display = f"{prefix}\n{coach_tip_display}" if coach_tip_display else prefix
+
         card_text = render_suggestion_card(
             lead_label=lead_label,
             stage=brain_out.suggested_stage,
             route_mode=brain_out.route_mode,
             incoming_text=combined_text,
-            coach_tip=brain_out.coach_tip,
+            coach_tip=coach_tip_display,
             options=opt_dicts,
             guardrail_warning=validation.warning_badge,
             pinned_text=conv.get("pinned_message_text"),
@@ -2615,6 +2701,7 @@ class SalesCopilotEngine:
             kill_switch=bool(blocked),
             queued_count=self.outbox.count_queued(),
             grace_sec=get_grace_window_sec(self.redis_conn),
+            autopilot_status=get_autopilot_status(self.redis_conn),
         )
         return text, build_home_keyboard()
 
@@ -2940,6 +3027,7 @@ class SalesCopilotEngine:
                 grace_sec=get_grace_window_sec(self.redis_conn),
                 send_gap_min_sec=gap_lo,
                 send_gap_max_sec=gap_hi,
+                autopilot_status=get_autopilot_status(self.redis_conn),
             )
         elif section == "test":
             self.control_bot.set_chat_state(chat_id, {"mode": "simulate"})
@@ -3690,6 +3778,27 @@ class SalesCopilotEngine:
                 )
             return
 
+        # Autopilot Kill Switch & 7-Day Trial Toggle
+        if action == "autopilot" and len(parts) >= 3:
+            sub = parts[2]
+            if sub == "off":
+                disable_autopilot(self.redis_conn)
+                q_rem = self.outbox.count_queued()
+                await self.control_bot.send_message(
+                    f"⏸️ <b>تم إيقاف الأوتوبيلوت فوراً!</b>\n"
+                    f"كل الردود القادمة ستعود لموافقتك اليدوية.\n"
+                    f"• الرسائل المتبقية حالياً في الطابور: <b>{q_rem}</b>",
+                    reply_markup={"inline_keyboard": [
+                        [{"text": "🗓️ مراجعة/إلغاء الطابور", "callback_data": "sc:nav:queue"}],
+                        [{"text": "⚙️ الإعدادات", "callback_data": "sc:nav:settings"}],
+                    ]},
+                    chat_id=chat_id,
+                )
+            elif sub == "on7":
+                enable_autopilot(self.redis_conn, days=7)
+                await self._show_section(chat_id, "settings", edit_msg_id=bot_msg_id)
+            return
+
         # Settings actions (with 2-step confirmation before LIVE)
         if action == "set" and len(parts) >= 3:
             sub = parts[2]
@@ -4241,6 +4350,22 @@ class SalesCopilotEngine:
             return None
         if cmd == "/settings":
             await self._show_section(target, "settings")
+            return None
+        if cmd == "/autopilot":
+            ap = get_autopilot_status(self.redis_conn)
+            if ap["active"]:
+                msg = (
+                    f"🤖 <b>الأوتوبيلوت الآمن نشط</b>\n"
+                    f"• المتبقي بالتجربة: <b>{format_remaining_ar(ap['remaining_sec'])}</b>\n"
+                    f"• المرسل اليوم: <b>{ap['sent_today']}/{ap['daily_cap']}</b>\n"
+                    "• النطاق التلقائي: استفسارات روتينية فقط (0 تحذيرات)\n"
+                    "• محجوز لموافقتك: الدفع، الشكاوى، الإحالات، أو &gt;6 ردود."
+                )
+                kb = {"inline_keyboard": [[{"text": "⏸️ إيقاف الأوتوبيلوت فوراً", "callback_data": "sc:autopilot:off"}]]}
+            else:
+                msg = "⚪ <b>الأوتوبيلوت متوقف حالياً</b> (كل الردود بموافقتك اليدوية)."
+                kb = {"inline_keyboard": [[{"text": "🤖 تفعيل أوتوبيلوت آمن (7 أيام)", "callback_data": "sc:autopilot:on7"}]]}
+            await self.control_bot.send_message(msg, reply_markup=kb, chat_id=target)
             return None
         if cmd == "/status":
             text, kb = self._build_home_payload()
