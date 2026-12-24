@@ -276,8 +276,13 @@ class ChannelAutoAuditor:
         audit["audit_card"] = format_anonymized_card(audit)
         return audit
 
-    async def _fetch_telethon_metrics(self, user_client, username: str) -> Optional[Dict[str, Any]]:
+    async def _fetch_telethon_metrics(self, user_client, username: str, redis_conn=None) -> Optional[Dict[str, Any]]:
         if user_client is None or not username or username.startswith("+"):
+            return None
+        from app.sales_copilot.dispatch_queue import is_method_floodwait_active, record_method_floodwait
+        fw_active, fw_rem = is_method_floodwait_active(redis_conn, "resolve_username")
+        if fw_active:
+            logger.info(f"ChannelAutoAuditor: resolve_username cooldown active ({fw_rem}s); using DB fallback for {username}.")
             return None
         try:
             from telethon import errors
@@ -321,7 +326,8 @@ class ChannelAutoAuditor:
             audit["audit_card"] = format_anonymized_card(audit)
             return audit
         except errors.FloodWaitError as fw:
-            logger.warning(f"ChannelAutoAuditor: FloodWait {fw.seconds}s on {username}; skipping live audit.")
+            record_method_floodwait(redis_conn, "resolve_username", int(getattr(fw, "seconds", 0) or 0))
+            logger.warning(f"ChannelAutoAuditor: FloodWait {fw.seconds}s on {username}; cooldown recorded, skipping live audit.")
             return None
         except Exception as exc:
             logger.debug(f"ChannelAutoAuditor: live audit skipped for {username}: {type(exc).__name__}")
@@ -346,7 +352,7 @@ class ChannelAutoAuditor:
             if cached is not None:
                 return cached
 
-            live = await self._fetch_telethon_metrics(user_client, tgt)
+            live = await self._fetch_telethon_metrics(user_client, tgt, redis_conn=redis_conn)
             if live is not None:
                 enrich = self._fetch_lead_enrichment(db_conn, norm)
                 if enrich:

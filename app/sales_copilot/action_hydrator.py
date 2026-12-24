@@ -47,6 +47,133 @@ _EXTERNAL_POST_EXCEPTION_RE = re.compile(
     re.IGNORECASE,
 )
 
+_PREMATURE_ACTIVATION_RE = re.compile(
+    r"(?:تم\s*التفعيل|بدأنا\s*النشر|بدانا\s*النشر|شغلنا\s*ال[إا]علان|هنبد[أا]\s*النشر\s*حال|"
+    r"جار[يٍ]?\s*التفعيل|campaign\s+is\s+live|activated\s+your\s+campaign|started\s+posting\s+now)",
+    re.IGNORECASE,
+)
+
+
+def compute_post_agreement_handoff(
+    deal_facts: Optional[dict],
+    channel_known: bool = False,
+    owner_in_channel: bool = False,
+) -> dict:
+    """
+    Deterministic post-agreement handoff policy:
+      - Not agreed yet -> requires_handoff=False.
+      - Agreed & external paid posting & payment NOT verified_by_human:
+          * ALWAYS requires_manual_approval=True (NEVER auto-send / NEVER auto-confirm activation!).
+          * If owner not in channel & channel unknown -> REQUEST_CHANNEL_LINK (mention 0-permission admin + prepaid).
+          * If owner not in channel & channel known -> REQUEST_ADMIN_EXTERNAL_PREPAID (0 permissions + prepaid gate).
+          * If owner in channel -> AWAITING_PREPAID_VERIFICATION.
+      - Agreed & exchange (تبادل):
+          * If owner not in channel & channel unknown -> REQUEST_CHANNEL_LINK (post+delete admin + confirm schedule).
+          * If owner not in channel & channel known -> REQUEST_ADMIN_EXCHANGE (post+delete admin + confirm schedule).
+          * If owner in channel -> READY_TO_ACTIVATE (confirm schedule/terms).
+    """
+    df = deal_facts if isinstance(deal_facts, dict) else {}
+    ag_status = str(df.get("agreement_status") or "negotiating").lower().strip()
+    if ag_status != "accepted":
+        return {
+            "requires_handoff": False,
+            "deal_type": str(df.get("deal_type") or ""),
+            "requires_manual_approval": False,
+            "handoff_action": "NONE",
+            "prompt_directive_ar": "",
+        }
+
+    terms = str(df.get("agreed_terms") or "")
+    raw_type = str(df.get("deal_type") or "").lower().strip()
+    if raw_type in ("external", "paid_external") or "خارجي" in terms or "external" in terms.lower():
+        deal_type = "external"
+    elif raw_type == "exchange" or "تبادل" in terms or "exchange" in terms.lower():
+        deal_type = "exchange"
+    else:
+        deal_type = raw_type
+
+    pay_status = str(df.get("payment_status") or "none").lower().strip()
+    ch_known = bool(channel_known or df.get("channel_shared") or df.get("public_channel_shared") or df.get("invite_link_shared"))
+    in_ch = bool(owner_in_channel or df.get("owner_in_channel") or str(df.get("admin_status") or "").lower() == "granted")
+    sched = str(df.get("agreed_schedule") or "").strip()
+
+    if deal_type == "external":
+        prepaid_ok = pay_status == "verified_by_human"
+        if not prepaid_ok:
+            if not in_ch and not ch_known:
+                return {
+                    "requires_handoff": True,
+                    "deal_type": "external",
+                    "requires_manual_approval": True,
+                    "handoff_action": "REQUEST_CHANNEL_LINK",
+                    "prompt_directive_ar": (
+                        "تم الاتفاق على نشر خارجي مدفوع ولم يُؤكَّد الدفع المقدم بعد ولم نكن داخل القناة. "
+                        "اطلب رابط/يوزر القناة وأبلغه برفعك أدمن مع قفل كل الصلاحيات 100% (صفر صلاحيات: بدون نشر أو حذف أو تعديل)، "
+                        "ووضّح إن التفعيل يبدأ بعد تأكيد الدفع المقدم فقط (ممنوع تماماً قول تم التفعيل أو بدأنا النشر)."
+                    ),
+                }
+            if not in_ch and ch_known:
+                return {
+                    "requires_handoff": True,
+                    "deal_type": "external",
+                    "requires_manual_approval": True,
+                    "handoff_action": "REQUEST_ADMIN_EXTERNAL_PREPAID",
+                    "prompt_directive_ar": (
+                        "تم الاتفاق على نشر خارجي مدفوع، القناة معروفة لكن لسه مش أدمن فيها، ولم يُؤكَّد الدفع المقدم بعد. "
+                        "اطلب رفعه أدمن مع قفل كل الصلاحيات 100% (صفر صلاحيات: لا نشر ولا حذف ولا تعديل)، "
+                        "ووضّح إن التفعيل يبدأ فور تأكيد الدفع المقدم فقط (ممنوع تأكيد التفعيل قبل الدفع)."
+                    ),
+                }
+            return {
+                "requires_handoff": True,
+                "deal_type": "external",
+                "requires_manual_approval": True,
+                "handoff_action": "AWAITING_PREPAID_VERIFICATION",
+                "prompt_directive_ar": (
+                    "نشر خارجي مدفوع — الدفع المقدم لم يُؤكَّد بشرياً بعد. "
+                    "ممنوع تأكيد التفعيل أو بدء النشر قبل التحقق من الدفع المقدم."
+                ),
+            }
+        return {
+            "requires_handoff": True,
+            "deal_type": "external",
+            "requires_manual_approval": False,
+            "handoff_action": "READY_TO_ACTIVATE",
+            "prompt_directive_ar": "تم تأكيد الدفع المقدم للنشر الخارجي — أكّد بدء التنفيذ بهدوء.",
+        }
+
+    # Exchange (تبادل) or unspecified agreed deal
+    sched_note = f" (الجدول المسجّل: {sched})" if sched else " واسأل لتثبيت الموعد/عدد الإعلانات اليومي"
+    if not in_ch and not ch_known:
+        return {
+            "requires_handoff": True,
+            "deal_type": deal_type or "exchange",
+            "requires_manual_approval": False,
+            "handoff_action": "REQUEST_CHANNEL_LINK",
+            "prompt_directive_ar": (
+                f"تم الاتفاق على التبادل ولسه مش موجود في قناة العميل. اطلب رابط/يوزر القناة "
+                f"ورفعك أدمن بصلاحية النشر والحذف فقط (بدون صلاحيات إضافية){sched_note}."
+            ),
+        }
+    if not in_ch and ch_known:
+        return {
+            "requires_handoff": True,
+            "deal_type": deal_type or "exchange",
+            "requires_manual_approval": False,
+            "handoff_action": "REQUEST_ADMIN_EXCHANGE",
+            "prompt_directive_ar": (
+                f"تم الاتفاق على التبادل والقناة معروفة لكن لسه مش أدمن فيها. اطلب رفعك أدمن "
+                f"بصلاحية النشر والحذف فقط{sched_note}."
+            ),
+        }
+    return {
+        "requires_handoff": True,
+        "deal_type": deal_type or "exchange",
+        "requires_manual_approval": False,
+        "handoff_action": "READY_TO_ACTIVATE",
+        "prompt_directive_ar": f"أنت بالفعل داخل القناة كأدمن — أكّد شروط التبادل والجدول{sched_note}.",
+    }
+
 _FREE_TRIAL_RE = re.compile(
     r"(?:فترة\s*تجريبية|تجربة\s*مجاني|شهر\s*مجان|أسبوع\s*مجان|free\s*trial)",
     re.IGNORECASE,
@@ -377,6 +504,13 @@ class ActionHydrator:
             if forbid_trial and _FREE_TRIAL_RE.search(txt):
                 reason = "allow_trial_offer=False — البيع المدفوع أولاً" if allow_trial_offer is False else "prepaid_only / تجربة مستهلكة"
                 res.warnings.append(f"خيار {idx}: ممنوع عرض تجربة مجانية ({reason})")
+                res.is_safe_for_autopilot = False
+            terms_str = str(facts.get("agreed_terms") or "")
+            d_type = str(facts.get("deal_type") or "").lower()
+            pay_st = str(facts.get("payment_status") or "none").lower()
+            is_unverified_external = (d_type == "external" or "خارجي" in terms_str) and pay_st != "verified_by_human"
+            if is_unverified_external and _PREMATURE_ACTIVATION_RE.search(txt):
+                res.warnings.append(f"خيار {idx}: ممنوع تأكيد تفعيل/بدء النشر الخارجي قبل التحقق من الدفع المقدم")
                 res.is_safe_for_autopilot = False
             leak_reason = detect_coaching_leak(txt, owner_raw_feedback=owner_raw_feedback)
             if leak_reason:

@@ -27,6 +27,8 @@ logger = logging.getLogger(__name__)
 SELF_SENT_REDIS_KEY = "copilot:self_sent_ids"
 OUTBOX_LOCK_KEY = "account_outbox_lock:user_session"
 FLOODWAIT_UNTIL_KEY = "account_governor:floodwait_until:user_session"
+FW_METHOD_PREFIX = "account_governor:fw_method:"
+FW_GLOBAL_METHODS = frozenset({"resolve_username", "channel_scan"})
 OUTBOX_QUEUED_GAUGE_KEY = "copilot:outbox:queued_count"
 
 AUTOPILOT_UNTIL_KEY = "copilot:autopilot_until"
@@ -94,6 +96,56 @@ def is_floodwait_active(redis_conn) -> Tuple[bool, int]:
     except Exception:
         pass
     return False, 0
+
+
+def record_method_floodwait(
+    redis_conn,
+    method: str,
+    seconds: int,
+    jitter_sec: int = 30,
+    max_cooldown_sec: int = 90000,
+) -> int:
+    """Record a bounded per-method FloodWait cooldown + small jitter (NO unbounded retry loops)."""
+    if redis_conn is None:
+        return 0
+    m_key = str(method or "generic").strip().lower()
+    base = max(60, int(seconds or 0))
+    jit = random.randint(0, max(0, int(jitter_sec))) if jitter_sec > 0 else 0
+    dur = min(int(max_cooldown_sec), base + jit)
+    until_ts = int(time.time()) + dur
+    try:
+        redis_conn.set(f"{FW_METHOD_PREFIX}{m_key}:user_session", str(until_ts), ex=dur)
+    except Exception:
+        pass
+    if m_key in FW_GLOBAL_METHODS and int(seconds or 0) >= 300:
+        record_account_floodwait(redis_conn, seconds=dur, cooldown_minutes=60)
+    return dur
+
+
+def is_method_floodwait_active(redis_conn, method: str) -> Tuple[bool, int]:
+    """
+    Check per-method Redis FloodWait cooldown.
+    - 'resolve_username' / 'channel_scan' also honor global account FloodWait.
+    - 'get_dialogs' stays isolated so unread dialog reads can still run using user_id fallback.
+    """
+    if redis_conn is None:
+        return False, 0
+    m_key = str(method or "generic").strip().lower()
+    rem_max = 0
+    try:
+        raw = redis_conn.get(f"{FW_METHOD_PREFIX}{m_key}:user_session")
+        if raw is not None:
+            val = raw.decode() if isinstance(raw, bytes) else str(raw)
+            rem = int(float(val.strip()) - time.time())
+            if rem > 0:
+                rem_max = max(rem_max, rem)
+    except Exception:
+        pass
+    if m_key in FW_GLOBAL_METHODS:
+        g_act, g_rem = is_floodwait_active(redis_conn)
+        if g_act:
+            rem_max = max(rem_max, g_rem)
+    return (rem_max > 0, rem_max)
 
 
 def get_autopilot_status(redis_conn, now_ts: Optional[float] = None) -> dict:
@@ -178,6 +230,9 @@ def evaluate_autopilot_eligibility(
     model_used: str = "",
     leak_reason: Optional[str] = None,
     now_ts: Optional[float] = None,
+    context_verified: bool = True,
+    deal_facts: Optional[dict] = None,
+    force_manual_approval: bool = False,
 ) -> Tuple[bool, str]:
     """
     Fail-closed gate deciding whether a generated Copilot draft may be auto-queued without owner tap.
@@ -193,6 +248,17 @@ def evaluate_autopilot_eligibility(
         return False, "المساعد متوقف"
     if is_copilot_dry_run(redis_conn):
         return False, "وضع DRY_RUN"
+    if not context_verified:
+        return False, "لم يكتمل تحميل السياق الكامل"
+    if force_manual_approval:
+        return False, "اتفاق/نشر خارجي يتطلب مراجعة يدوية"
+    df = deal_facts if isinstance(deal_facts, dict) else {}
+    ag_status = str(df.get("agreement_status") or "").lower()
+    d_type = str(df.get("deal_type") or "").lower()
+    a_terms = str(df.get("agreed_terms") or "").lower()
+    pay_st = str(df.get("payment_status") or "none").lower()
+    if ag_status == "accepted" and (d_type == "external" or "خارجي" in a_terms) and pay_st != "verified_by_human":
+        return False, "نشر خارجي — يتطلب تأكيد الدفع المقدم يدوياً"
     if has_photo:
         return False, "رسالة تحتوي صورة/إيصال"
     if int(ai_turn_count or 0) >= AUTOPILOT_MAX_TURNS_PER_LEAD:

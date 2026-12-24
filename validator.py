@@ -3765,10 +3765,31 @@ class LeadValidator:
 
         while not self.shutdown_event.is_set():
             try:
+                # Per-method FloodWait containment before scanning dialogs (no hammering!)
+                try:
+                    from app.sales_copilot.dispatch_queue import is_method_floodwait_active, record_method_floodwait
+                    _dg_fw, _dg_rem = is_method_floodwait_active(self.redis_conn, "get_dialogs")
+                    _cs_fw, _cs_rem = is_method_floodwait_active(self.redis_conn, "channel_scan")
+                    if _dg_fw or _cs_fw:
+                        _wait = min(300, max(60, _dg_rem or _cs_rem))
+                        logging.info(f"Auto Dialog Scanner: FloodWait cooldown active (get_dialogs={_dg_rem}s, channel_scan={_cs_rem}s). Sleeping {_wait}s.")
+                        await asyncio.sleep(_wait)
+                        continue
+                except Exception:
+                    pass
                 logging.info("Auto Dialog Scanner: Starting scan of Tamer Ads account dialogs (including archive)...")
-                # Fetch active dialogs (guard transient Telethon RpcCallFailError / ValueError)
+                # Fetch active dialogs (guard transient Telethon RpcCallFailError / ValueError / FloodWaitError)
                 try:
                     dialogs_active = await self.user_client.get_dialogs(limit=None)
+                except errors.FloodWaitError as dg_fw:
+                    try:
+                        from app.sales_copilot.dispatch_queue import record_method_floodwait
+                        record_method_floodwait(self.redis_conn, "get_dialogs", int(getattr(dg_fw, "seconds", 60) or 60))
+                    except Exception:
+                        pass
+                    logging.warning(f"Auto Dialog Scanner: FloodWait {dg_fw.seconds}s on get_dialogs — cooldown recorded, skipping cycle.")
+                    await asyncio.sleep(min(300, max(60, int(getattr(dg_fw, "seconds", 60) or 60))))
+                    continue
                 except ValueError as dg_val_err:
                     if "request was unsuccessful" in str(dg_val_err).lower():
                         logging.warning(f"Auto Dialog Scanner: Transient Telegram GetDialogs failure ({dg_val_err}). Skipping this cycle.")
@@ -4060,9 +4081,14 @@ class LeadValidator:
                                         pinned_text = p_msg.text
                                 except Exception:
                                     pass
-                    except errors.FloodWaitError as fwe:
-                        logging.warning(f"Auto Dialog Scanner: FloodWait on {title}: sleeping {fwe.seconds}s")
-                        await asyncio.sleep(fwe.seconds + 1)
+                    except errors.FloodWaitError as fw:
+                        try:
+                            from app.sales_copilot.dispatch_queue import record_method_floodwait
+                            record_method_floodwait(self.redis_conn, "channel_scan", int(getattr(fw, "seconds", 60) or 60))
+                        except Exception:
+                            pass
+                        logging.warning(f"Auto Dialog Scanner: FloodWait on {title}: {fw.seconds}s — cooldown recorded, breaking scan (no blocking sleep).")
+                        break
                     except Exception as fe:
                         logging.debug(f"Auto Dialog Scanner: GetFullChannel note for {title}: {fe}")
 
@@ -4074,8 +4100,13 @@ class LeadValidator:
                         msg_texts = [m.text for m in msgs if getattr(m, 'text', None)]
                         recent_text = "\n".join(msg_texts)
                     except errors.FloodWaitError as fwe:
-                        logging.warning(f"Auto Dialog Scanner: FloodWait on msgs for {title}: sleeping {fwe.seconds}s")
-                        await asyncio.sleep(fwe.seconds + 1)
+                        try:
+                            from app.sales_copilot.dispatch_queue import record_method_floodwait
+                            record_method_floodwait(self.redis_conn, "channel_scan", int(getattr(fwe, "seconds", 60) or 60))
+                        except Exception:
+                            pass
+                        logging.warning(f"Auto Dialog Scanner: FloodWait on msgs for {title}: {fwe.seconds}s — cooldown recorded, breaking scan (no blocking sleep).")
+                        break
                     except Exception as me:
                         logging.debug(f"Auto Dialog Scanner: get_messages note for {title}: {me}")
 
@@ -4828,7 +4859,20 @@ class LeadValidator:
                     dispatch_text = apply_natural_greeting_variation(message_text)
 
                     try:
-                        peer = await user_client.get_entity(target_username)
+                        _peer_uid = log.get('telegram_user_id') if isinstance(log, dict) else None
+                        peer = None
+                        if _peer_uid:
+                            try:
+                                peer = await user_client.get_entity(int(_peer_uid))
+                            except Exception:
+                                peer = None
+                        if peer is None:
+                            from app.sales_copilot.dispatch_queue import is_method_floodwait_active
+                            _rw_act, _rw_rem = is_method_floodwait_active(self.redis_conn, "resolve_username")
+                            if _rw_act:
+                                logging.info(f"Campaign Dispatcher: resolve_username cooldown ({_rw_rem}s) — skipping @{target_username} without hammering Telegram.")
+                                continue
+                            peer = await user_client.get_entity(target_username)
                         from telethon.tl.types import User as TelethonUser
                         if not isinstance(peer, TelethonUser):
                             logging.warning(f"Campaign Dispatcher: @{target_username} is not a User entity ({type(peer).__name__}). Skipping to protect account.")
@@ -5126,7 +5170,20 @@ class LeadValidator:
 
                     # 3. Check chat history: strictly verify that the other party never replied and no back-and-forth conversation occurred!
                     try:
-                        peer = await user_client.get_input_entity(target_username)
+                        _fu_uid = row.get('telegram_user_id') if isinstance(row, dict) else None
+                        peer = None
+                        if _fu_uid:
+                            try:
+                                peer = await user_client.get_input_entity(int(_fu_uid))
+                            except Exception:
+                                peer = None
+                        if peer is None:
+                            from app.sales_copilot.dispatch_queue import is_method_floodwait_active
+                            _rw_act_f, _rw_rem_f = is_method_floodwait_active(self.redis_conn, "resolve_username")
+                            if _rw_act_f:
+                                logging.info(f"Follow-up Dispatcher: resolve_username cooldown ({_rw_rem_f}s) — skipping @{target_username}.")
+                                continue
+                            peer = await user_client.get_input_entity(target_username)
                         msgs = await user_client.get_messages(peer, limit=25)
                         if msgs:
                             has_incoming = any(not getattr(m, 'out', True) for m in msgs)

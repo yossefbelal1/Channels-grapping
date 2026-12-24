@@ -345,6 +345,7 @@ class UnreadLeadScanner:
         db_conn,
         filter_mode: str = "non_contacts",
         limit_dialogs: Optional[int] = None,
+        redis_conn=None,
     ) -> List[Dict[str, Any]]:
         """
         Scan non-archived dialogs read-only (0 LLM tokens).
@@ -355,13 +356,20 @@ class UnreadLeadScanner:
         if not user_client or db_conn is None:
             return []
 
+        from app.sales_copilot.dispatch_queue import is_method_floodwait_active, record_method_floodwait
+        fw_act, fw_rem = is_method_floodwait_active(redis_conn, "get_dialogs")
+        if fw_act:
+            raise TelegramTemporaryError(
+                f"تهدئة مؤقتة لـ GetDialogs ({fw_rem} ث) — جرّب بعد قليل."
+            )
+
         by_id, by_user, excluded_ids = self.load_eligible_leads_map(db_conn)
         if filter_mode == "campaign_only" and not by_id and not by_user:
             return []
 
         # Use iter_dialogs(archived=False) when available (real Telethon paginates ALL dialogs!).
         # Fallback to get_dialogs() for simple unit test fakes.
-        # Guard against transient Telethon ValueError('Request was unsuccessful N time(s)') / RpcCallFailError.
+        # Guard against transient Telethon ValueError('Request was unsuccessful N time(s)') / FloodWaitError.
         dialogs: List[Any] = []
         last_tg_err: Optional[Exception] = None
         for attempt in range(2):
@@ -380,6 +388,11 @@ class UnreadLeadScanner:
                 last_tg_err = None
                 break
             except Exception as exc:
+                if exc.__class__.__name__ == "FloodWaitError" or hasattr(exc, "seconds"):
+                    record_method_floodwait(redis_conn, "get_dialogs", int(getattr(exc, "seconds", 60) or 60))
+                    raise TelegramTemporaryError(
+                        f"تيليجرام فرض تهدئة على GetDialogs ({getattr(exc, 'seconds', 60)} ث)."
+                    ) from exc
                 if not is_transient_telegram_error(exc):
                     raise
                 last_tg_err = exc
@@ -504,8 +517,10 @@ class UnreadLeadScanner:
         telegram_user_id: int,
         username: str = "",
         transcriber=None,
+        redis_conn=None,
     ) -> Dict[str, Any]:
-        """Lazily fetch strictly last 5 messages + pinned message for ONE lead (read-only)."""
+        """Lazily fetch full recent context (up to 60 msgs + pinned) for ONE lead, preferring user_id over username."""
+        from app.sales_copilot.dispatch_queue import is_method_floodwait_active, record_method_floodwait
         peer = None
         if telegram_user_id:
             try:
@@ -513,9 +528,16 @@ class UnreadLeadScanner:
             except Exception:
                 peer = None
         if peer is None and username:
-            peer = await user_client.get_input_entity(username.strip().lstrip("@"))
+            fw_act, _ = is_method_floodwait_active(redis_conn, "resolve_username")
+            if not fw_act:
+                try:
+                    peer = await user_client.get_input_entity(username.strip().lstrip("@"))
+                except Exception as exc:
+                    if exc.__class__.__name__ == "FloodWaitError" or hasattr(exc, "seconds"):
+                        record_method_floodwait(redis_conn, "resolve_username", int(getattr(exc, "seconds", 60) or 60))
+                    peer = None
         if peer is None:
-            raise ValueError("تعذر الوصول لحساب العميل في تيليجرام.")
+            raise ValueError("تعذر الوصول لحساب العميل في تيليجرام (قد تكون تهدئة ResolveUsername نشطة).")
 
         pinned_id = None
         pinned_text = None

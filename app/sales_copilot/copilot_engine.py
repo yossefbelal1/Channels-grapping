@@ -20,7 +20,11 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 from psycopg2.extras import RealDictCursor
 
-from app.sales_copilot.action_hydrator import ActionHydrator, detect_coaching_leak
+from app.sales_copilot.action_hydrator import (
+    ActionHydrator,
+    compute_post_agreement_handoff,
+    detect_coaching_leak,
+)
 from app.sales_copilot.bot_ui import (
     build_home_keyboard,
     build_main_reply_keyboard,
@@ -60,6 +64,8 @@ from app.sales_copilot.dispatch_queue import (
     is_copilot_dry_run,
     is_copilot_enabled,
     is_floodwait_active,
+    is_method_floodwait_active,
+    record_method_floodwait,
 )
 from app.sales_copilot.feedback_learner import FeedbackLearner
 from app.sales_copilot.gemini_sales_brain import GeminiSalesBrain
@@ -542,7 +548,10 @@ class SalesCopilotEngine:
                         pass
 
         # 2. Cold-start / explicit refresh backfill from Telethon iter_dialogs(limit=50, archived=False)
-        need_backfill = (len(by_uid) < int(limit) or bool(force_refresh)) and self.user_client is not None
+        gd_fw, gd_rem = is_method_floodwait_active(self.redis_conn, "get_dialogs")
+        if gd_fw:
+            logger.info(f"get_recent_manual_chats: get_dialogs cooldown active ({gd_rem}s); returning cached/DB items.")
+        need_backfill = (not gd_fw) and (len(by_uid) < int(limit) or bool(force_refresh)) and self.user_client is not None
         if need_backfill:
             dialogs: List[Any] = []
             last_err: Optional[Exception] = None
@@ -562,6 +571,10 @@ class SalesCopilotEngine:
                     last_err = None
                     break
                 except Exception as exc:
+                    if exc.__class__.__name__ == "FloodWaitError" or hasattr(exc, "seconds"):
+                        record_method_floodwait(self.redis_conn, "get_dialogs", int(getattr(exc, "seconds", 60) or 60))
+                        last_err = exc
+                        break
                     if not is_transient_telegram_error(exc):
                         raise
                     last_err = exc
@@ -856,48 +869,54 @@ class SalesCopilotEngine:
                 entity_ref: Any = int(conv["telegram_user_id"]) if (conv and conv.get("telegram_user_id")) else (
                     int(clean_target) if clean_target.isdigit() else clean_target
                 )
-                try:
-                    entity = await self.user_client.get_entity(entity_ref)
-                    if getattr(entity, "broadcast", False) or getattr(entity, "megagroup", False) or getattr(entity, "bot", False):
-                        await self.control_bot.send_message(
-                            f"⚠️ <b>{esc(target_label)}</b> ليست محادثة شخصية مع عميل (قناة/جروب/بوت) — اختر حساب عميل شخصي.",
-                            chat_id=chat_id,
-                        )
-                        return None
-                    if getattr(entity, "username", None):
-                        target_label = f"@{entity.username}"
-                    elif clean_target.isdigit():
-                        fn = str(getattr(entity, "first_name", "") or "").strip()
-                        ln = str(getattr(entity, "last_name", "") or "").strip()
-                        full_nm = " ".join(p for p in (fn, ln) if p).strip()
-                        if full_nm:
-                            target_label = full_nm
-                    tg_msgs = await self.user_client.get_messages(entity, limit=25)
-                    for m in reversed(list(tg_msgs or [])):
-                        txt = (getattr(m, "raw_text", None) or getattr(m, "message", None) or "").strip()
-                        if not txt:
-                            continue
-                        is_out = bool(getattr(m, "out", False))
-                        if is_out:
-                            is_auto = is_automated_outreach_or_bot_message(
-                                txt,
-                                telegram_msg_id=getattr(m, "id", None),
-                                known_auto_msg_ids=known_auto_ids,
-                                known_auto_texts=known_auto_texts,
-                                dispatch_queue=self.dispatch_queue,
+                rw_blocked, rw_rem = is_method_floodwait_active(self.redis_conn, "resolve_username")
+                if isinstance(entity_ref, str) and rw_blocked:
+                    logger.info(f"ManualChatStudy: resolve_username cooldown ({rw_rem}s) — using DB history only for {target_label}.")
+                else:
+                    try:
+                        entity = await self.user_client.get_entity(entity_ref)
+                        if getattr(entity, "broadcast", False) or getattr(entity, "megagroup", False) or getattr(entity, "bot", False):
+                            await self.control_bot.send_message(
+                                f"⚠️ <b>{esc(target_label)}</b> ليست محادثة شخصية مع عميل (قناة/جروب/بوت) — اختر حساب عميل شخصي.",
+                                chat_id=chat_id,
                             )
-                            s_role = "automated_outreach" if is_auto else "tamer_human"
-                        else:
-                            is_auto = False
-                            s_role = "lead"
-                        raw_msgs.append({
-                            "sender_role": s_role,
-                            "is_automated": is_auto,
-                            "content_text": txt,
-                            "created_at": str(getattr(m, "date", "") or ""),
-                        })
-                except Exception as tg_err:
-                    logger.warning(f"ManualChatStudy: Telethon read failed for {target_label}: {type(tg_err).__name__}: {tg_err}")
+                            return None
+                        if getattr(entity, "username", None):
+                            target_label = f"@{entity.username}"
+                        elif clean_target.isdigit():
+                            fn = str(getattr(entity, "first_name", "") or "").strip()
+                            ln = str(getattr(entity, "last_name", "") or "").strip()
+                            full_nm = " ".join(p for p in (fn, ln) if p).strip()
+                            if full_nm:
+                                target_label = full_nm
+                        tg_msgs = await self.user_client.get_messages(entity, limit=25)
+                        for m in reversed(list(tg_msgs or [])):
+                            txt = (getattr(m, "raw_text", None) or getattr(m, "message", None) or "").strip()
+                            if not txt:
+                                continue
+                            is_out = bool(getattr(m, "out", False))
+                            if is_out:
+                                is_auto = is_automated_outreach_or_bot_message(
+                                    txt,
+                                    telegram_msg_id=getattr(m, "id", None),
+                                    known_auto_msg_ids=known_auto_ids,
+                                    known_auto_texts=known_auto_texts,
+                                    dispatch_queue=self.dispatch_queue,
+                                )
+                                s_role = "automated_outreach" if is_auto else "tamer_human"
+                            else:
+                                is_auto = False
+                                s_role = "lead"
+                            raw_msgs.append({
+                                "sender_role": s_role,
+                                "is_automated": is_auto,
+                                "content_text": txt,
+                                "created_at": str(getattr(m, "date", "") or ""),
+                            })
+                    except Exception as tg_err:
+                        if tg_err.__class__.__name__ == "FloodWaitError" or hasattr(tg_err, "seconds"):
+                            record_method_floodwait(self.redis_conn, "resolve_username", int(getattr(tg_err, "seconds", 60) or 60))
+                        logger.warning(f"ManualChatStudy: Telethon read failed for {target_label}: {type(tg_err).__name__}: {tg_err}")
 
             if not raw_msgs and conv_id:
                 for hm in self.get_conversation_history(int(conv_id), max_messages=25):
@@ -1688,7 +1707,8 @@ class SalesCopilotEngine:
                     if conv.get("telegram_user_id"):
                         peer = await self.user_client.get_input_entity(int(conv["telegram_user_id"]))
                     elif conv.get("contact_username"):
-                        peer = await self.user_client.get_input_entity(str(conv["contact_username"]).strip().lstrip("@"))
+                        if not is_method_floodwait_active(self.redis_conn, "resolve_username")[0]:
+                            peer = await self.user_client.get_input_entity(str(conv["contact_username"]).strip().lstrip("@"))
                 except Exception:
                     return conv
             if peer is None:
@@ -1739,7 +1759,8 @@ class SalesCopilotEngine:
                 if tg_id:
                     peer = await self.user_client.get_input_entity(int(tg_id))
                 elif uname:
-                    peer = await self.user_client.get_input_entity(uname)
+                    if not is_method_floodwait_active(self.redis_conn, "resolve_username")[0]:
+                        peer = await self.user_client.get_input_entity(uname)
             except Exception as exc:
                 logger.debug(f"ensure_chat_history_synced: peer lookup skipped for conv {conv_id}: {exc}")
                 return conv
@@ -2415,6 +2436,71 @@ class SalesCopilotEngine:
                 except Exception:
                     pass
 
+    def _is_owner_in_client_channel(self, conv: Dict[str, Any], channel_username: Optional[str] = None) -> bool:
+        """Read-only check whether Tamer is already Admin/in client's channel (0 Telegram RPC calls)."""
+        if str(conv.get("stage") or "").upper() in ("ADMIN_GRANTED", "CLOSED_WON"):
+            return True
+        df = conv.get("deal_facts") if isinstance(conv.get("deal_facts"), dict) else {}
+        if df.get("owner_in_channel") or str(df.get("admin_status") or "").lower() == "granted":
+            return True
+        ch = str(channel_username or conv.get("channel_username") or "").strip().lstrip("@").lower()
+        if not ch:
+            return False
+        conn = self._conn()
+        if conn is not None:
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT in_my_channels FROM leads WHERE LOWER(REPLACE(COALESCE(channel_username, ''), '@', '')) = %s LIMIT 1;",
+                        (ch,),
+                    )
+                    row = cur.fetchone()
+                    if row is not None:
+                        val = row.get("in_my_channels") if isinstance(row, dict) else row[0]
+                        if bool(val):
+                            return True
+            except Exception:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+        return False
+
+    async def hydrate_full_conversation_context(
+        self,
+        conv: Dict[str, Any],
+        peer=None,
+        raw_fallback: Optional[List[Dict[str, Any]]] = None,
+        channel_username: Optional[str] = None,
+    ) -> Tuple[Dict[str, Any], List[Dict[str, Any]], List[Dict[str, Any]], Dict[str, Any], bool]:
+        """
+        Verify and load full merged conversation history + active deal_facts BEFORE drafting or auto-sending.
+        Returns (conv, full_history, merged_turns, active_deal_facts, context_verified).
+        """
+        conv_id = int(conv["id"])
+        conv = await self.ensure_chat_history_synced(conv, peer=peer, max_messages=60)
+        full_history = self.get_conversation_history(conv_id, max_messages=200) or list(raw_fallback or [])
+        merged_turns = merge_messages_into_turns(full_history, max_turns=40)
+
+        existing_df = conv.get("deal_facts")
+        if isinstance(existing_df, str) and existing_df.strip():
+            try:
+                existing_df = json.loads(existing_df)
+            except Exception:
+                existing_df = {}
+        elif not isinstance(existing_df, dict):
+            existing_df = {}
+
+        from app.sales_copilot.gemini_sales_brain import extract_deal_facts
+        active_df = extract_deal_facts(merged_turns, existing_facts=existing_df)
+        owner_in_ch = self._is_owner_in_client_channel(conv, channel_username=channel_username)
+        active_df["owner_in_channel"] = owner_in_ch
+        if conv.get("stage") == "PAYMENT_VERIFY" and active_df.get("payment_status") == "none":
+            active_df["payment_status"] = "receipt_sent_unverified"
+        conv["deal_facts"] = active_df
+        context_verified = bool(full_history or merged_turns)
+        return conv, full_history, merged_turns, active_df, context_verified
+
     # ── Debounced Turn Processing ───────────────────────────────────────────
     async def _process_debounced_turn(self, conversation_id: int, batch: List[BufferedMessage]) -> None:
         conv = self.get_conversation_by_id(conversation_id)
@@ -2440,8 +2526,10 @@ class SalesCopilotEngine:
             )
             return
 
-        conv = await self.ensure_chat_history_synced(conv)
-        recent_msgs = self.get_conversation_history(conversation_id, max_messages=200)
+        conv, recent_msgs, merged_turns, active_df, context_verified = await self.hydrate_full_conversation_context(
+            conv,
+            channel_username=conv.get("channel_username"),
+        )
         recent_corrections = self.learner.get_recent_corrections(decision.intent, limit=3)
         saved_instructions = self.learner.get_active_instructions(limit=8)
 
@@ -2476,7 +2564,7 @@ class SalesCopilotEngine:
         allow_trial = compute_allow_trial_offer(
             latest_message=combined_text,
             recent_messages=recent_msgs,
-            deal_facts=conv.get("deal_facts") if isinstance(conv.get("deal_facts"), dict) else None,
+            deal_facts=active_df,
             decision_intent=decision.intent,
             channel_tier=ch_tier,
         )
@@ -2494,22 +2582,32 @@ class SalesCopilotEngine:
             },
             saved_instructions=saved_instructions,
             channel_audit_card=(ch_audit.get("audit_card") if ch_audit else None),
-            deal_facts=conv.get("deal_facts"),
+            deal_facts=active_df,
             channel_known_from_leads=bool(ch_audit),
             allow_trial_offer=allow_trial,
             channel_tier=ch_tier,
         )
 
         opt_dicts = brain_out.to_option_dicts()
+        merged_out_df = dict(active_df)
+        if isinstance(brain_out.deal_facts_update, dict):
+            merged_out_df.update(brain_out.deal_facts_update)
+        merged_out_df["owner_in_channel"] = bool(active_df.get("owner_in_channel", False))
+        handoff = compute_post_agreement_handoff(
+            merged_out_df,
+            channel_known=bool(ch_audit or merged_out_df.get("channel_shared")),
+            owner_in_channel=bool(merged_out_df.get("owner_in_channel", False)),
+        )
+        merged_out_df["handoff_status"] = handoff["handoff_action"].lower()
         validation = self.hydrator.enforce_option_guards(
             opt_dicts,
-            deal_facts=brain_out.deal_facts_update,
+            deal_facts=merged_out_df,
             channel_tier=ch_tier,
             allow_trial_offer=allow_trial,
         )
 
-        if brain_out.deal_facts_update:
-            self.update_conversation(conversation_id, deal_facts=json.dumps(brain_out.deal_facts_update, ensure_ascii=False))
+        if merged_out_df:
+            self.update_conversation(conversation_id, deal_facts=json.dumps(merged_out_df, ensure_ascii=False))
         if brain_out.updated_summary:
             self.update_conversation(conversation_id, summary_notes=brain_out.updated_summary, language=decision.language)
         if brain_out.suggested_stage != conv.get("stage") and brain_out.suggested_stage == "PAYMENT_VERIFY":
@@ -2533,7 +2631,7 @@ class SalesCopilotEngine:
             estimated_cost_usd=brain_out.estimated_cost_usd,
         )
 
-        # Safe 7-day Autopilot auto-send gate (routine intents only, 0 warnings, 0 leaks, under daily cap)
+        # Safe 7-day Autopilot auto-send gate (routine intents only, full context verified, prepaid gate, 0 warnings)
         ap_status = get_autopilot_status(self.redis_conn)
         primary_opt = opt_dicts[0] if opt_dicts else None
         primary_leak = (
@@ -2554,6 +2652,9 @@ class SalesCopilotEngine:
             route_mode=brain_out.route_mode,
             model_used=brain_out.model_used,
             leak_reason=primary_leak,
+            context_verified=context_verified,
+            deal_facts=merged_out_df,
+            force_manual_approval=bool(handoff.get("requires_manual_approval")),
         )
 
         lead_label = f"@{conv.get('contact_username')}" if conv.get("contact_username") else str(conv.get("telegram_user_id"))
@@ -2766,22 +2867,26 @@ class SalesCopilotEngine:
                 chat_id=chat_id,
             )
 
+        ctx: Dict[str, Any] = {}
+        tg_fetch_err: Optional[Exception] = None
         try:
             ctx = await self.unread_scanner.fetch_single_lead_context(
-                self.user_client, telegram_user_id=tg_id, username=uname, transcriber=self.transcriber
+                self.user_client, telegram_user_id=tg_id, username=uname, transcriber=self.transcriber, redis_conn=self.redis_conn
             )
         except Exception as exc:
-            await self.control_bot.send_message(
-                f"⚠️ تعذر قراءة محادثة <b>{esc(lead_label)}</b>: <code>{esc(exc)}</code>",
-                reply_markup={"inline_keyboard": [
-                    [{"text": "⏭️ تخطي للعميل التالي", "callback_data": f"sc:unread:skip:{idx}"}],
-                ]},
-                chat_id=chat_id,
-            )
-            return
+            tg_fetch_err = exc
 
         conv = self.lookup_or_create_conversation(tg_id, uname)
         if conv is None:
+            if tg_fetch_err is not None:
+                await self.control_bot.send_message(
+                    f"⚠️ تعذر قراءة محادثة <b>{esc(lead_label)}</b>: <code>{esc(tg_fetch_err)}</code>",
+                    reply_markup={"inline_keyboard": [
+                        [{"text": "⏭️ تخطي للعميل التالي", "callback_data": f"sc:unread:skip:{idx}"}],
+                    ]},
+                    chat_id=chat_id,
+                )
+                return
             # Ensure manually matched/active lead exists cleanly
             conn = self._conn()
             with conn.cursor(cursor_factory=RealDictCursor) as cur:
@@ -2802,10 +2907,26 @@ class SalesCopilotEngine:
             return
 
         conv_id = conv["id"]
-        conv = await self.ensure_chat_history_synced(conv, peer=ctx.get("peer"), max_messages=60)
-        msgs = ctx.get("messages") or []
-        full_history = self.get_conversation_history(conv_id, max_messages=200) or ctx.get("raw_messages") or msgs
-        latest_text = ctx.get("latest_lead_text") or item.get("last_msg_preview") or ""
+        ch_name = item.get("channel_username") or conv.get("channel_username")
+        conv, full_history, merged_turns, active_df, _ctx_ok = await self.hydrate_full_conversation_context(
+            conv,
+            peer=ctx.get("peer"),
+            raw_fallback=ctx.get("raw_messages") or ctx.get("messages") or [],
+            channel_username=ch_name,
+        )
+        if tg_fetch_err is not None and not full_history:
+            await self.control_bot.send_message(
+                f"⚠️ تعذر قراءة محادثة <b>{esc(lead_label)}</b>: <code>{esc(tg_fetch_err)}</code>",
+                reply_markup={"inline_keyboard": [
+                    [{"text": "⏭️ تخطي للعميل التالي", "callback_data": f"sc:unread:skip:{idx}"}],
+                ]},
+                chat_id=chat_id,
+            )
+            return
+        msgs = merged_turns[-5:]
+        latest_text = ctx.get("latest_lead_text") or (
+            next((str(m.get("content_text") or "") for m in reversed(merged_turns) if str(m.get("sender_role") or "").lower() == "lead"), "")
+        ) or item.get("last_msg_preview") or ""
         msg_type = ctx.get("latest_msg_type") or "text"
 
         if ctx.get("pinned_text"):
@@ -2980,7 +3101,7 @@ class SalesCopilotEngine:
                 if not q:
                     try:
                         items_nc = await self.unread_scanner.scan_unread_leads(
-                            self.user_client, self._conn(), filter_mode="non_contacts"
+                            self.user_client, self._conn(), filter_mode="non_contacts", redis_conn=self.redis_conn
                         )
                         self._save_unread_queue(items_nc, mode="non_contacts")
                         items_cp = [x for x in items_nc if x.get("source_tag") == "campaign"]
@@ -3554,7 +3675,7 @@ class SalesCopilotEngine:
                         await self.control_bot.edit_message_text(bot_msg_id, "🔍 جارٍ فحص كل الرسائل غير المقروءة (0 توكنز — يستبعد أصحابك 100%)...", chat_id=chat_id)
                     try:
                         items_nc = await self.unread_scanner.scan_unread_leads(
-                            self.user_client, self._conn(), filter_mode="non_contacts"
+                            self.user_client, self._conn(), filter_mode="non_contacts", redis_conn=self.redis_conn
                         )
                         self._save_unread_queue(items_nc, mode="non_contacts")
                         items_cp = [x for x in items_nc if x.get("source_tag") == "campaign"]

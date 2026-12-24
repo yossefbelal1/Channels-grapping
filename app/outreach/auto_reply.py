@@ -331,9 +331,14 @@ class AutoReplyEngine:
                     logging.info(f"Auto-Reply Engine: Successfully sent 2nd message to @{raw_username} (ID: {sender_id}, log: {log_id})!")
 
             except errors.FloodWaitError as fw:
-                logging.error(f"🚨 Auto-Reply FloodWait: {fw.seconds}s. TRIPPING EMERGENCY STOP TO PROTECT ACCOUNT!")
+                logging.error(f"🚨 Auto-Reply FloodWait: {fw.seconds}s. RECORDING COOLDOWN & TRIPPING EMERGENCY STOP (no blocking sleep)!")
+                try:
+                    from app.sales_copilot.dispatch_queue import record_method_floodwait
+                    record_method_floodwait(self.redis_conn, "resolve_username", int(getattr(fw, "seconds", 60) or 60))
+                except Exception:
+                    pass
                 emergency_stop(self.redis_conn)
-                await asyncio.sleep(fw.seconds)
+                return
             except errors.PeerFloodError as pf:
                 logging.error(f"🚨🚨 Auto-Reply PeerFloodError: {pf}. TRIPPING EMERGENCY STOP TO PROTECT ACCOUNT!")
                 emergency_stop(self.redis_conn)
@@ -446,17 +451,27 @@ class AutoReplyEngine:
                                 continue
 
                             peer = None
-                            if clean_username:
-                                try:
-                                    peer = await self.user_client.get_input_entity(clean_username)
-                                except Exception as u_err:
-                                    logging.debug(f"Auto-Reply Fallback: Resolve by username @{contact_username} failed: {u_err}")
-
-                            if not peer and telegram_user_id:
+                            if telegram_user_id:
                                 try:
                                     peer = await self.user_client.get_input_entity(int(telegram_user_id))
                                 except Exception as id_err:
                                     logging.debug(f"Auto-Reply Fallback: Resolve by user_id {telegram_user_id} failed: {id_err}")
+
+                            if not peer and clean_username:
+                                _fw_blocked = False
+                                try:
+                                    from app.sales_copilot.dispatch_queue import is_method_floodwait_active
+                                    _fw_blocked, _ = is_method_floodwait_active(self.redis_conn, "resolve_username")
+                                except Exception:
+                                    _fw_blocked = False
+                                if not _fw_blocked:
+                                    try:
+                                        peer = await self.user_client.get_input_entity(clean_username)
+                                    except errors.FloodWaitError as fw_u:
+                                        from app.sales_copilot.dispatch_queue import record_method_floodwait
+                                        record_method_floodwait(self.redis_conn, "resolve_username", int(getattr(fw_u, "seconds", 60) or 60))
+                                    except Exception as u_err:
+                                        logging.debug(f"Auto-Reply Fallback: Resolve by username @{contact_username} failed: {u_err}")
 
                             if not peer:
                                 logging.warning(f"Auto-Reply Fallback: Could not resolve peer for log {log_id} (@{contact_username}, ID:{telegram_user_id})")
@@ -563,8 +578,12 @@ class AutoReplyEngine:
                             await asyncio.sleep(random.randint(5, 10))
 
                         except errors.FloodWaitError as fw:
-                            logging.warning(f"Auto-Reply Fallback FloodWait: {fw.seconds}s.")
-                            await asyncio.sleep(fw.seconds)
+                            logging.warning(f"Auto-Reply Fallback FloodWait: {fw.seconds}s — recording cooldown (no blocking sleep).")
+                            try:
+                                from app.sales_copilot.dispatch_queue import record_method_floodwait
+                                record_method_floodwait(self.redis_conn, "resolve_username", int(getattr(fw, "seconds", 60) or 60))
+                            except Exception:
+                                pass
                             break
                         except Exception as send_err:
                             logging.error(f"Auto-Reply Fallback error sending to @{contact_username} / {telegram_user_id}: {send_err}")

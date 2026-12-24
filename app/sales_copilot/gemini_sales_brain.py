@@ -602,6 +602,10 @@ def extract_deal_facts(
         "channel_tier": str(base.get("channel_tier") or ""),
         "admin_status": str(base.get("admin_status") or "none"),
         "agreed_terms": str(base.get("agreed_terms") or ""),
+        "deal_type": str(base.get("deal_type") or ""),
+        "agreed_schedule": str(base.get("agreed_schedule") or ""),
+        "owner_in_channel": bool(base.get("owner_in_channel", False)),
+        "handoff_status": str(base.get("handoff_status") or "none"),
         "past_objections": list(base.get("past_objections") or []),
         "is_partial_history": bool(base.get("is_partial_history", False) or is_partial_history),
         "source_message_id": base.get("source_message_id"),
@@ -685,8 +689,13 @@ def extract_deal_facts(
 
         if "نشر خارجي" in low and "نشر خارجي" not in facts["agreed_terms"]:
             facts["agreed_terms"] = (facts["agreed_terms"] + " | نشر خارجي").strip(" |")
+            facts["deal_type"] = "external"
         elif "تبادل" in low and "تبادل" not in facts["agreed_terms"] and is_accept:
             facts["agreed_terms"] = (facts["agreed_terms"] + " | تبادل").strip(" |")
+            facts["deal_type"] = "exchange"
+        sched_m = re.search(r"((?:كل\s*يوم|يومياً|يوميا|أسبوع|اسبوع|شهر|\d+\s*(?:بوست|إعلان|اعلان|مرات|مرة)))", txt)
+        if sched_m and facts.get("agreement_status") == "accepted" and not facts["agreed_schedule"]:
+            facts["agreed_schedule"] = sched_m.group(1)[:60]
 
     facts["past_objections"] = facts["past_objections"][-6:]
     facts["agreed_terms"] = facts["agreed_terms"][:160]
@@ -1159,6 +1168,16 @@ class GeminiSalesBrain:
                 "CHANNEL_ALREADY_KNOWN=True: أنت بالفعل فحصت قناة العميل (أرقامها فوق). "
                 "ممنوع تسأل «ابعتلي رابط قناتك»! أشر طبيعياً لنشاط قناته وانتقل للتجربة أو الخطوة التالية."
             )
+
+        from app.sales_copilot.action_hydrator import compute_post_agreement_handoff
+        _handoff = compute_post_agreement_handoff(
+            merged_facts,
+            channel_known=bool(channel_known_from_leads or (channel_audit_card and str(channel_audit_card).strip())),
+            owner_in_channel=bool(merged_facts.get("owner_in_channel", False)),
+        )
+        if _handoff["requires_handoff"] and _handoff["prompt_directive_ar"]:
+            merged_facts["handoff_status"] = _handoff["handoff_action"].lower()
+            sys_parts.append(f"POST_AGREEMENT_HANDOFF ({_handoff['handoff_action']}): {_handoff['prompt_directive_ar']}")
 
         if turn_mode == "outbound_followup_nudge":
             hrs_int = int(round(float(hours_since_last_outbound or 24.0)))

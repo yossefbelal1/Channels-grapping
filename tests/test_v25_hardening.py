@@ -2368,8 +2368,8 @@ class TestV25Hardening(unittest.IsolatedAsyncioTestCase):
         # 3. End-to-end _process_debounced_turn: routine auto-queues with cancel + killswitch; STOP_SERVICE holds manual card
         async def _run():
             eng = SalesCopilotEngine(user_client=MagicMock(), redis_conn=r, db_conn=None)
-            eng.ensure_chat_history_synced = AsyncMock(side_effect=lambda c: c)
-            eng.get_conversation_history = MagicMock(return_value=[])
+            eng.ensure_chat_history_synced = AsyncMock(side_effect=lambda c, **kw: c)
+            eng.get_conversation_history = MagicMock(return_value=[{"sender_role": "lead", "content_text": "ايه القنوات اللي بتشتغلها؟"}])
             eng.update_conversation = MagicMock()
             eng.channel_auditor = MagicMock()
             eng.channel_auditor.audit_from_message = AsyncMock(return_value=None)
@@ -2438,6 +2438,158 @@ class TestV25Hardening(unittest.IsolatedAsyncioTestCase):
             eng.user_client.get_entity.assert_not_awaited()
 
         asyncio.run(_run())
+
+    def test_per_method_floodwait_isolation_full_context_and_post_agreement_prepaid_gate(self):
+        import pathlib
+        from app.sales_copilot.action_hydrator import ActionHydrator, compute_post_agreement_handoff
+        from app.sales_copilot.channel_auditor import ChannelAutoAuditor
+        from app.sales_copilot.dispatch_queue import (
+            FW_METHOD_PREFIX,
+            evaluate_autopilot_eligibility,
+            enable_autopilot,
+            is_method_floodwait_active,
+            record_method_floodwait,
+        )
+        from app.sales_copilot.gemini_sales_brain import extract_deal_facts
+        from app.sales_copilot.unread_scanner import TelegramTemporaryError, UnreadLeadScanner
+
+        class FakeFWRedis:
+            def __init__(self):
+                self.kv = {}
+
+            def get(self, k):
+                return self.kv.get(k)
+
+            def set(self, k, v, ex=None):
+                self.kv[k] = str(v)
+                return True
+
+            def delete(self, k):
+                self.kv.pop(k, None)
+                return 1
+
+            def sismember(self, k, m):
+                return False
+
+        # 1. Per-method FloodWait isolation + jitter
+        r = FakeFWRedis()
+        dur = record_method_floodwait(r, "resolve_username", 77967, jitter_sec=10)
+        self.assertGreaterEqual(dur, 77967)
+        self.assertLessEqual(dur, 77977)
+        self.assertTrue(is_method_floodwait_active(r, "resolve_username")[0])
+        self.assertTrue(is_method_floodwait_active(r, "channel_scan")[0])
+        # get_dialogs MUST stay isolated from resolve_username FloodWait!
+        self.assertFalse(is_method_floodwait_active(r, "get_dialogs")[0])
+        record_method_floodwait(r, "get_dialogs", 45, jitter_sec=5)
+        self.assertTrue(is_method_floodwait_active(r, "get_dialogs")[0])
+        self.assertIn(f"{FW_METHOD_PREFIX}get_dialogs:user_session", r.kv)
+
+        # Offline static audit: NO blocking FloodWait sleeps left in auto_reply.py or validator.py Auto Dialog Scanner
+        root = pathlib.Path(__file__).resolve().parent.parent
+        ar_txt = (root / "app" / "outreach" / "auto_reply.py").read_text(encoding="utf-8")
+        self.assertNotIn("await asyncio.sleep(fw.seconds)", ar_txt)
+        val_txt = (root / "validator.py").read_text(encoding="utf-8")
+        self.assertNotIn("await asyncio.sleep(fwe.seconds + 1)", val_txt)
+
+        # 2. ChannelAutoAuditor & UnreadLeadScanner respect per-method cooldowns & prefer user_id
+        async def _run_fw():
+            aud = ChannelAutoAuditor()
+            uc = MagicMock()
+            uc.get_entity = AsyncMock()
+            res = await aud._fetch_telethon_metrics(uc, "some_ch", redis_conn=r)
+            self.assertIsNone(res)
+            uc.get_entity.assert_not_awaited()
+
+            sc = UnreadLeadScanner()
+            with self.assertRaises(TelegramTemporaryError):
+                await sc.scan_unread_leads(uc, MagicMock(), redis_conn=r)
+            uc.get_input_entity = AsyncMock(return_value=SimpleNamespace(id=42))
+            uc.get_messages = AsyncMock(return_value=[])
+            ctx = await sc.fetch_single_lead_context(uc, telegram_user_id=42, username="foo", redis_conn=r)
+            uc.get_input_entity.assert_awaited_once_with(42)
+            self.assertEqual(ctx["peer"].id, 42)
+
+        asyncio.run(_run_fw())
+
+        # 3. Full-context hydration & Autopilot block when context_verified=False
+        async def _run_ctx():
+            eng = SalesCopilotEngine(user_client=None, redis_conn=r, db_conn=None)
+            eng.ensure_chat_history_synced = AsyncMock(side_effect=lambda c, **kw: c)
+            eng.get_conversation_history = MagicMock(return_value=[
+                {"sender_role": "lead", "content_text": "موافق"},
+                {"sender_role": "lead", "content_text": "على التبادل كل يوم"},
+            ])
+            eng._is_owner_in_client_channel = MagicMock(return_value=False)
+            conv_in = {"id": 99, "stage": "INQUIRY", "deal_facts": {}}
+            _, full_h, merged, df, verified = await eng.hydrate_full_conversation_context(conv_in)
+            self.assertTrue(verified)
+            self.assertEqual(len(full_h), 2)
+            self.assertEqual(len(merged), 1)
+            self.assertEqual(df["agreement_status"], "accepted")
+            self.assertEqual(df["deal_type"], "exchange")
+            self.assertIn("كل يوم", df["agreed_schedule"])
+
+            # Empty context -> verified=False -> Autopilot blocks auto-send
+            eng.get_conversation_history = MagicMock(return_value=[])
+            _, _, _, _, v_empty = await eng.hydrate_full_conversation_context({"id": 100, "stage": "INQUIRY"})
+            self.assertFalse(v_empty)
+            r.set("copilot:enabled", "true")
+            r.set("copilot:dry_run", "false")
+            enable_autopilot(r, days=7, daily_cap=20)
+            ok_unver, reason_unver = evaluate_autopilot_eligibility(
+                r, "GREETING", "GREETING", "INQUIRY", {"text": "أهلاً", "action_tag": "NONE"}, True, [], context_verified=False
+            )
+            self.assertFalse(ok_unver)
+            self.assertIn("السياق", reason_unver)
+
+        asyncio.run(_run_ctx())
+
+        # 4. Post-agreement channel/admin handoff + external prepaid gate
+        df_ext = extract_deal_facts([
+            {"role": "model", "text": "نشر خارجي 50$ مقدم"},
+            {"role": "user", "text": "موافق يلا نبدأ نشر خارجي"},
+        ])
+        h_ext_no_ch = compute_post_agreement_handoff(df_ext, channel_known=False, owner_in_channel=False)
+        self.assertEqual(h_ext_no_ch["handoff_action"], "REQUEST_CHANNEL_LINK")
+        self.assertTrue(h_ext_no_ch["requires_manual_approval"])
+        self.assertIn("صفر صلاحيات", h_ext_no_ch["prompt_directive_ar"])
+
+        h_ext_ch = compute_post_agreement_handoff(df_ext, channel_known=True, owner_in_channel=False)
+        self.assertEqual(h_ext_ch["handoff_action"], "REQUEST_ADMIN_EXTERNAL_PREPAID")
+        self.assertTrue(h_ext_ch["requires_manual_approval"])
+
+        # Autopilot MUST block unverified external paid deal even on a routine intent!
+        ok_ext, reason_ext = evaluate_autopilot_eligibility(
+            r, "RATE_CARD_ASK", "RATE_CARD_ASK", "INQUIRY", {"text": "تمام", "action_tag": "NONE"}, True, [], deal_facts=df_ext
+        )
+        self.assertFalse(ok_ext)
+        self.assertIn("خارجي", reason_ext)
+
+        # ActionHydrator blocks premature activation claim before payment_status == 'verified_by_human'
+        hyd = ActionHydrator(CopilotConfigStore())
+        v_prem = hyd.enforce_option_guards(
+            [{"text": "تم التفعيل وبدأنا النشر في القنوات دلوقتي", "action_tag": "NONE"}],
+            deal_facts=df_ext,
+        )
+        self.assertFalse(v_prem.is_safe_for_autopilot)
+        self.assertIn("الدفع المقدم", v_prem.warning_badge)
+
+        # Once verified_by_human, external deal unlocks READY_TO_ACTIVATE
+        df_ext_paid = {**df_ext, "payment_status": "verified_by_human"}
+        h_paid = compute_post_agreement_handoff(df_ext_paid, channel_known=True, owner_in_channel=True)
+        self.assertEqual(h_paid["handoff_action"], "READY_TO_ACTIVATE")
+        self.assertFalse(h_paid["requires_manual_approval"])
+
+        # Exchange deal requests channel link + post/delete admin & records schedule
+        df_exch = extract_deal_facts([
+            {"role": "model", "text": "تبادل 30$"},
+            {"role": "user", "text": "موافق تبادل كل يوم"},
+        ])
+        h_exch = compute_post_agreement_handoff(df_exch, channel_known=False, owner_in_channel=False)
+        self.assertEqual(h_exch["handoff_action"], "REQUEST_CHANNEL_LINK")
+        self.assertFalse(h_exch["requires_manual_approval"])
+        self.assertIn("النشر والحذف فقط", h_exch["prompt_directive_ar"])
+        self.assertIn("كل يوم", h_exch["prompt_directive_ar"])
 
 
 if __name__ == "__main__":
